@@ -1,44 +1,89 @@
-//! Sorts that are missing above a projection.
+//! Orders of rows that DataFusion 56 gets wrong. The development version has corrections.
 //!
-//! Rows in the order of a unique column `n` are in the order of `n, k` too, so DataFusion leaves out
-//! this sort. It knows the unique columns by their places. DataFusion 56 does not change the places
-//! if a projection moves the columns: in `SELECT count(*) AS n, k FROM t GROUP BY k` it takes `n`
-//! for unique instead of `k`. The development version has a correction.
+//! It leaves out a sort if it takes the rows for sorted, and it is wrong about that in three cases:
+//!
+//! - Rows in the order of a unique column `n` are in the order of `n, k` too. It knows the unique
+//!   columns by their places, but does not change the places if a projection moves the columns: in
+//!   `SELECT count(*) AS n, k FROM t GROUP BY k` it takes `n` for unique instead of `k`.
+//! - `max(x) OVER (ORDER BY ts)` can only grow, but DataFusion forgets that nulls come first. With
+//!   `ROWS 3 PRECEDING` it can also become smaller.
+//! - If both sides of a join are sorted, the rows that belong to one row on the right have the order
+//!   of the left side. DataFusion takes this for the order of all rows with equal keys.
+//!
+//! And it puts the `LIMIT` of a sort below `count(*) OVER ()`, which then counts only these rows.
 
-use std::fmt;
 use std::sync::Arc;
+use std::{fmt, mem};
 
 use ::datafusion::common::config::ConfigOptions;
 use ::datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use ::datafusion::common::{Constraint, Constraints, Statistics};
+use ::datafusion::common::{Constraint, Constraints, JoinType, Statistics};
 use ::datafusion::error::Result as DfResult;
 use ::datafusion::execution::TaskContext;
-use ::datafusion::physical_expr::PhysicalExpr;
+use ::datafusion::logical_expr::SetMonotonicity;
 use ::datafusion::physical_expr::expressions::Column;
+use ::datafusion::physical_expr::utils::collect_columns;
+use ::datafusion::physical_expr::window::{
+    PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr,
+};
+use ::datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use ::datafusion::physical_optimizer::PhysicalOptimizerRule;
 use ::datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use ::datafusion::physical_plan::aggregates::AggregateExec;
 use ::datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
 };
+use ::datafusion::physical_plan::joins::HashJoinExec;
+use ::datafusion::physical_plan::limit::GlobalLimitExec;
 use ::datafusion::physical_plan::projection::ProjectionExec;
 use ::datafusion::physical_plan::sorts::sort::SortExec;
 use ::datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
+use ::datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use ::datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SendableRecordBatchStream,
 };
 
-/// Hides the unique columns from the parts of a plan that mix them up.
+/// Hides from the next rules what is not true, and moves limits away from window functions.
 #[derive(Debug)]
-pub(super) struct HideMovedKeys;
+pub(super) struct RightOrders;
 
-impl PhysicalOptimizerRule for HideMovedKeys {
+impl PhysicalOptimizerRule for RightOrders {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         _: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let plan = plan.transform_up(|plan| {
+            if let Some(columns) = columns_before_changing_ones(&plan)? {
+                return Ok(Transformed::yes(Hide::above(
+                    plan,
+                    What::OrderFrom(columns),
+                )));
+            }
+            if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+                && matches!(join.join_type(), JoinType::Inner | JoinType::Right)
+                && can_be_sorted(join.left())?
+                && can_be_sorted(join.right())?
+            {
+                let mut is_left = true;
+                return plan.map_children(|input| match mem::take(&mut is_left) {
+                    true => Ok(Transformed::yes(Hide::above(input, What::OrderFrom(0)))),
+                    false => Ok(Transformed::no(input)),
+                });
+            }
+            if let Some(sort) = plan.downcast_ref::<SortExec>()
+                && let Some(rows) = sort.fetch()
+                && has_windows(sort.input())
+            {
+                // A later rule gives it to the sort again.
+                let sort = Arc::new(sort.with_fetch(None));
+                let limit = GlobalLimitExec::new(sort, 0, Some(rows));
+                return Ok(Transformed::yes(Arc::new(limit) as _));
+            }
+            Ok(Transformed::no(plan))
+        })?;
+        let plan = plan.data;
         let mut count = 0;
         plan.apply(|part| {
             count += lengths_of_orders(part).len();
@@ -52,7 +97,7 @@ impl PhysicalOptimizerRule for HideMovedKeys {
     }
 
     fn name(&self) -> &str {
-        "hide_moved_keys"
+        "right_orders"
     }
 
     fn schema_check(&self) -> bool {
@@ -60,7 +105,57 @@ impl PhysicalOptimizerRule for HideMovedKeys {
     }
 }
 
-/// `is_sorted` tells whether a part above needs an order of several columns.
+/// The number of columns before those of window functions, if DataFusion takes one of these for
+/// sorted, but it is not.
+fn columns_before_changing_ones(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<usize>> {
+    let Some(windows) = window_functions(plan) else {
+        return Ok(None);
+    };
+    let mut is_wrong = false;
+    for window in windows {
+        let function = window.as_any();
+        let function = if let Some(plain) = function.downcast_ref::<PlainAggregateWindowExpr>() {
+            // It is the same for all rows, or grows from null.
+            let is_total = plain.get_window_frame().end_bound.is_unbounded();
+            let is_right = is_total || !window.field()?.is_nullable();
+            (!is_right).then(|| plain.get_aggregate_expr())
+        } else {
+            let sliding = function.downcast_ref::<SlidingAggregateWindowExpr>();
+            sliding.map(SlidingAggregateWindowExpr::get_aggregate_expr)
+        };
+        is_wrong |= function
+            .is_some_and(|function| function.set_monotonicity() != SetMonotonicity::NotMonotonic);
+    }
+    let columns = plan.schema().fields().len().checked_sub(windows.len());
+    Ok(columns.filter(|_| is_wrong))
+}
+
+fn window_functions(plan: &Arc<dyn ExecutionPlan>) -> Option<&[Arc<dyn WindowExpr>]> {
+    let bounded = plan.downcast_ref::<BoundedWindowAggExec>();
+    let window = plan.downcast_ref::<WindowAggExec>();
+    bounded
+        .map(BoundedWindowAggExec::window_expr)
+        .or_else(|| window.map(WindowAggExec::window_expr))
+}
+
+/// Whether the rows have an order, or a part of the plan needs one. The sorts for it are not in the
+/// plan yet.
+fn can_be_sorted(plan: &Arc<dyn ExecutionPlan>) -> DfResult<bool> {
+    plan.exists(|part| {
+        let mut needed = part.required_input_ordering().into_iter().flatten();
+        Ok(part.output_ordering().is_some() || needed.next().is_some())
+    })
+}
+
+/// Whether the rows come from window functions, in their order.
+fn has_windows(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let inputs = plan.maintains_input_order().into_iter();
+    let mut inputs = inputs.zip(plan.children());
+    window_functions(plan).is_some() || inputs.any(|(is_kept, input)| is_kept && has_windows(input))
+}
+
+/// Hides the unique columns from the parts of a plan that mix them up. `is_sorted` tells whether a
+/// part above needs an order of several columns.
 fn hide_moved_keys(
     plan: Arc<dyn ExecutionPlan>,
     is_sorted: bool,
@@ -70,7 +165,7 @@ fn hide_moved_keys(
     if !is_sorted || !mixes_up_keys(&plan.data) {
         return Ok(plan);
     }
-    let hide = |input| Ok(Transformed::yes(Arc::new(WithoutKeys::new(input)) as _));
+    let hide = |input| Ok(Transformed::yes(Hide::above(input, What::Keys)));
     plan.data.map_children(hide)
 }
 
@@ -139,30 +234,61 @@ fn places(key: &Constraint) -> &[usize] {
     }
 }
 
-/// Has the rows of its input, and no unique columns.
+/// Has the rows of its input, but hides something that DataFusion knows about them.
 #[derive(Debug)]
-struct WithoutKeys {
+struct Hide {
     input: Arc<dyn ExecutionPlan>,
+    what: What,
     properties: Arc<PlanProperties>,
 }
 
-impl WithoutKeys {
-    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+#[derive(Clone, Copy, Debug)]
+enum What {
+    /// Which columns are unique.
+    Keys,
+    /// The order by the column with this number and by later ones.
+    OrderFrom(usize),
+}
+
+impl Hide {
+    fn above(input: Arc<dyn ExecutionPlan>, what: What) -> Arc<dyn ExecutionPlan> {
         let properties = input.properties().as_ref().clone();
-        let properties = Arc::new(properties.with_constraints(Constraints::default()));
-        Self { input, properties }
+        let properties = Arc::new(match what {
+            What::Keys => properties.with_constraints(Constraints::default()),
+            What::OrderFrom(column) => {
+                let mut equivalences = input.equivalence_properties().clone();
+                let is_before = |part: &&PhysicalSortExpr| {
+                    let mut columns = collect_columns(&part.expr).into_iter();
+                    columns.all(|it| it.index() < column)
+                };
+                let orders = equivalences.oeq_class().iter();
+                let orders = orders.map(|order| order.iter().take_while(is_before).cloned());
+                let orders: Vec<_> = orders.map(Vec::from_iter).collect();
+                equivalences.clear_orderings();
+                equivalences.add_orderings(orders);
+                properties.with_eq_properties(equivalences)
+            }
+        });
+        Arc::new(Self {
+            input,
+            what,
+            properties,
+        })
     }
 }
 
-impl DisplayAs for WithoutKeys {
+impl DisplayAs for Hide {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(self.name())
     }
 }
 
-impl ExecutionPlan for WithoutKeys {
+impl ExecutionPlan for Hide {
     fn name(&self) -> &str {
-        "WithoutKeys"
+        match self.what {
+            What::Keys => "WithoutKeys",
+            What::OrderFrom(_) => "WithoutOrder",
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -173,8 +299,9 @@ impl ExecutionPlan for WithoutKeys {
         vec![&self.input]
     }
 
+    /// Otherwise a part above could ask for the hidden order, or change the order of the input.
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        vec![matches!(self.what, What::Keys)]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -224,7 +351,8 @@ impl ExecutionPlan for WithoutKeys {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let input = children.into_iter().next();
-        Ok(input.map_or(self, |input| Arc::new(Self::new(input))))
+        let what = self.what;
+        Ok(input.map_or(self, |input| Self::above(input, what)))
     }
 
     fn execute(

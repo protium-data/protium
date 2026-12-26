@@ -66,6 +66,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - SQL: columns that are not unique are not taken for unique any more. After a join, a second
   `GROUP BY` lost groups, and `count(*) OVER (ORDER BY …)` was too small. `ORDER BY n, k` did not
   sort by `k` in some queries whose rows were in the order of `n` before.
+- SQL: `ORDER BY m` did not sort if `m` is a `max`, `min` or `count` of the last rows, such as
+  `max(x) OVER (ORDER BY ts ROWS 3 PRECEDING)`, and put nulls first if it is one of all rows so far.
+  `ORDER BY a.x, b.y` did not sort by `b.y` in some joins of two sorted subqueries. With `LIMIT`, the
+  result had the wrong rows, and `count(*) OVER ()` could count only these rows.
 - SQL: `price = 1234567.89` finds this price in a column of decimals, and `coalesce(price, 0.07)`
   has no wrong digits. Next to decimals and texts, a number with more digits than a 64-bit float
   has is an error. It has to be in quotes.

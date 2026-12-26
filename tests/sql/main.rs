@@ -3,6 +3,7 @@
 mod command;
 mod correctness;
 mod keys;
+mod orders;
 mod pruning_equivalence;
 mod pushdown;
 mod pushdown_equality;

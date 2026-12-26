@@ -32,7 +32,7 @@ use ::datafusion::prelude::{SessionConfig, SessionContext};
 
 use self::correlated::Decorrelate;
 use self::keys::{LeaveOutAddedGroups, RightKeys, WithRightKeys};
-use self::order::HideMovedKeys;
+use self::order::RightOrders;
 use self::refused::{KeepOnError, SecondTry};
 use self::totals::CompareTotals;
 use self::values::{RightConversions, RightValues};
@@ -59,6 +59,11 @@ use self::values::{RightConversions, RightValues};
 ///   <https://github.com/apache/datafusion/pull/27307>.
 /// - Subqueries that use columns from outside take another column with the same name, and forget
 ///   conditions after `HAVING`. See <https://github.com/apache/datafusion/issues/28751>.
+/// - `ORDER BY` with `max`, `min` or `count` as a window function does not sort, and neither do some
+///   joins of two sorted subqueries. See <https://github.com/apache/datafusion/issues/27422>
+///   and <https://github.com/apache/datafusion/issues/25052>.
+/// - `count(*) OVER ()` next to another window function counts only the rows of a `LIMIT`. See
+///   <https://github.com/apache/datafusion/issues/26617>.
 /// - `AT TIME ZONE` does not change the time. See
 ///   <https://github.com/apache/datafusion/issues/25941>.
 /// - `price = 99999.99` does not find this price in a column of decimals, and
@@ -240,7 +245,7 @@ fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         .iter()
         .position(|rule| rule.name() == "EnsureRequirements")
     {
-        rules.insert(place, Arc::new(HideMovedKeys));
+        rules.insert(place, Arc::new(RightOrders));
     }
     rules
 }
