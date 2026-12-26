@@ -8,9 +8,11 @@
 
 use std::io::Cursor;
 
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, FieldSpec, LogicalColumn,
-    LogicalType, MinMaxValue, PhysicalColumnStats, ProtiumReader, ProtiumWriter, Schema,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, FieldSpec,
+    LogicalColumn, LogicalType, MinMaxValue, PhysicalColumnStats, ProtiumReader, ProtiumWriter,
+    Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -555,4 +557,78 @@ fn stats_empty_column() {
     let stats = reader.stripe_column_stats(0, "col").expect("stats");
     assert_eq!(stats[0].min, None, "empty column → min is None");
     assert_eq!(stats[0].max, None, "empty column → max is None");
+}
+
+// ---------------------------------------------------------------------------
+// 14. Dictionaries — only the entries that rows use
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stats_of_dictionaries_leave_out_unused_entries() {
+    use LogicalColumn as C;
+    use LogicalType as T;
+    let dictionary = |inner| T::Dictionary {
+        inner: Box::new(inner),
+    };
+    let int = T::Primitive {
+        data_type: DataType::I64,
+    };
+    let ints = |values: &[i64]| C::Primitive(ColumnData::I64(values.to_vec()));
+    let of = |entries, indices: &[u32]| C::Dictionary {
+        dictionary: Box::new(entries),
+        indices: indices.to_vec(),
+    };
+    let first_leaf = |lt: T, column| {
+        let encodings = default_encodings(&lt);
+        let schema = Schema::new(vec![ColumnSpec::new("col", lt, encodings)]);
+        let file = Cursor::new(write_single_col(schema, column));
+        let mut reader = ProtiumReader::new(file, &CoderRegistry::default()).unwrap();
+        let stats = reader.stripe_column_stats(0, "col").unwrap();
+        let mut filters = reader.stripe_column_filter(0, "col").unwrap();
+        (stats, filters.swap_remove(0))
+    };
+    let number = MinMaxValue::I64;
+
+    let numbers = || ints(&[-7, 5, 3, 900, 5]);
+    let many_rows = [2, 4, 2].repeat(20);
+    let (stats, filter) = first_leaf(dictionary(int.clone()), of(numbers(), &many_rows));
+    assert_eq!(stats[0].exact_min(), Some(&number(3)));
+    assert_eq!(stats[0].exact_max(), Some(&number(5)));
+    let expected = ContainmentFilter::DistinctSet(vec![number(3), number(5)]);
+    assert_eq!(filter, Some(expected));
+
+    let (stats, filter) = first_leaf(dictionary(int.clone()), of(numbers(), &[]));
+    assert_eq!((stats[0].exact_min(), filter), (None, None));
+
+    // Nulls in the dictionary are counted in the same way.
+    let nullable = T::Nullable {
+        inner: Box::new(int.clone()),
+    };
+    let entries = || C::Nullable {
+        present: vec![true, false, false, true],
+        value: Box::new(ints(&[1, 9])),
+    };
+    let (stats, _) = first_leaf(dictionary(nullable.clone()), of(entries(), &[3, 1, 3]));
+    assert_eq!(stats[0].null_count, Some(1));
+    assert_eq!(stats[1].exact_min(), Some(&number(9)));
+
+    // A dictionary in a dictionary.
+    let outer = dictionary(dictionary(int.clone()));
+    let inner = of(numbers(), &[0, 1, 3]);
+    let (stats, _) = first_leaf(outer, of(inner, &[1, 1]));
+    assert_eq!(stats[0].exact_min(), Some(&number(5)));
+    assert_eq!(stats[0].exact_max(), Some(&number(5)));
+
+    // Nothing is known about nested entries if some are not used.
+    let list = dictionary(T::List {
+        inner: Box::new(int),
+    });
+    let lists = || C::List {
+        offsets: vec![0, 1, 3],
+        values: Box::new(ints(&[1, 2, 3])),
+    };
+    let (stats, _) = first_leaf(list.clone(), of(lists(), &[1, 0]));
+    assert_eq!(stats[1].exact_max(), Some(&number(3)));
+    let (stats, _) = first_leaf(list, of(lists(), &[0, 0]));
+    assert_eq!(stats[1].exact_max(), None);
 }

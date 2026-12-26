@@ -250,6 +250,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   rows as that one. A refused column changes nothing now, so it can be written again.
 - `ProtiumWriter::finish` failed if no column was ever written, for example because there was no
   data. It writes a file without rows now.
+- The smallest and largest value of a dictionary column, and its set of distinct values, also had
+  entries of the dictionary that no row uses, for example after slicing an Arrow array. So
+  `PhysicalColumnStats::exact_min` could be wrong, and queries skipped less than they can.
 
 ## [0.1.0] - 2026-12-25
 

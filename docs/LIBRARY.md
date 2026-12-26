@@ -532,8 +532,7 @@ fn main() -> protium::Result<()> {
 - To skip data, use `lower_bound()` and `upper_bound()`: no value is outside of them, and `None`
   means that nothing is known. The fields `min` and `max` leave out NaN and infinity, and long texts
   are cut in them.
-- To answer a query such as `min(time)`, use `exact_min()` and `exact_max()`, but not for a
-  `Dictionary`: it can have values that no row uses.
+- To answer a query such as `min(time)`, use `exact_min()` and `exact_max()`.
 - Both functions return an entry for every leaf. The one with the values is `[0]` for numbers, `[1]`
   for texts and for numbers with nulls, and `[2]` for texts with nulls. Entry `[0]` of a column with
   nulls has the `null_count`.
