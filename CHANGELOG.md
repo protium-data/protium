@@ -141,6 +141,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   of the whole column, and the same for lists, maps and unions. It shows none for them now.
 - `protium verify` did not read the smallest and largest values and the null counts of the
   columns, and said OK if they were damaged. Queries use them to skip rows.
+- `protium sql` uses the name of a file as the table name as it is. `Events.protium` was only
+  found as `events`, and `cdr.sGWRecord.protium`, as `convert --split` writes it, not at all.
+  Two files with the same table name are an error that names both.
+- `protium sql` opens files whose path has a `=`, such as `date=2026-01-01/part.protium`.
 
 ## [0.1.0] - 2026-12-25
 

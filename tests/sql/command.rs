@@ -413,3 +413,93 @@ fn sql_ends_quietly_when_nobody_reads_its_output() {
         assert_eq!(out.status.code(), Some(0), "{query}");
     }
 }
+
+/// The number that `query` gives, with files in `dir` as tables.
+fn number_from(dir: &TempDir, query: &str, files: &[&str]) -> String {
+    let mut command = protium_cmd();
+    let out = command.current_dir(dir).args(["sql", query]).args(files);
+    let out = out.assert().success();
+    let out = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let row = out.lines().nth(3).unwrap();
+    row.trim_matches(['|', ' ']).to_owned()
+}
+
+/// What `query` prints as an error, with files in `dir` as tables.
+fn error_from(dir: &TempDir, query: &str, files: &[&str]) -> String {
+    let mut command = protium_cmd();
+    let out = command.current_dir(dir).args(["sql", query]).args(files);
+    let out = out.assert().code(1).stdout("");
+    String::from_utf8(out.get_output().stderr.clone()).unwrap()
+}
+
+/// Also if SQL would need quotes for it, or take it for a table in a schema.
+#[test]
+fn sql_table_name_is_the_name_of_the_file() {
+    let file = write_id_file(7);
+    let dir = TempDir::new().unwrap();
+    for name in ["Events", "cdr.sGWRecord", "a.b.c.d", "day-1", "x"] {
+        copy_to_named(&file, &dir, &format!("{name}.protium"));
+    }
+    for (table, argument) in [
+        ("Events", "Events.protium"),
+        ("\"Events\"", "Events.protium"),
+        ("\"cdr.sGWRecord\"", "cdr.sGWRecord.protium"),
+        ("\"a.b.c.d\"", "a.b.c.d.protium"),
+        ("\"day-1\"", "day-1.protium"),
+        ("Cells", "Cells=x.protium"),
+        ("\"4G.cells\"", "4G.cells=x.protium"),
+    ] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(number_from(&dir, &query, &[argument]), "7", "{argument}");
+    }
+}
+
+#[test]
+fn sql_tells_table_names_in_capital_letters_apart() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_id_file(7), &dir, "seven.protium");
+    copy_to_named(&write_id_file(9), &dir, "nine.protium");
+    let files = ["Cells=seven.protium", "cells=nine.protium"];
+    for (table, rows) in [("Cells", "7"), ("cells", "9")] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(number_from(&dir, &query, &files), rows, "{table}");
+    }
+}
+
+#[test]
+fn sql_names_both_files_with_the_same_table_name() {
+    let file = write_id_file(3);
+    let dir = TempDir::new().unwrap();
+    for day in ["monday", "tuesday"] {
+        fs::create_dir(dir.path().join(day)).unwrap();
+        copy_to_named(&file, &dir, &format!("{day}/cells.protium"));
+    }
+    let files = ["monday/cells.protium", "tuesday/cells.protium"];
+    let error = error_from(&dir, "SELECT count(*) FROM cells", &files);
+    for part in ["'cells'", files[0], files[1], "name=path"] {
+        assert!(error.contains(part), "{part} is missing in {error}");
+    }
+}
+
+/// As in the directories of a table that is split by date.
+#[test]
+fn sql_opens_paths_with_an_equals_sign() {
+    let dir = TempDir::new().unwrap();
+    let day = dir.path().join("date=2026-01-01");
+    fs::create_dir(&day).unwrap();
+    copy_to_named(&write_id_file(6), &dir, "date=2026-01-01/part.protium");
+    let absolute = day.join("part.protium");
+    for (table, argument) in [
+        ("part", "date=2026-01-01/part.protium"),
+        ("part", absolute.to_str().unwrap()),
+        ("x", "x=date=2026-01-01/part.protium"),
+    ] {
+        let query = format!("SELECT count(*) FROM {table}");
+        assert_eq!(number_from(&dir, &query, &[argument]), "6", "{argument}");
+    }
+    let error = error_from(&dir, "SELECT 1", &["date=2026-01-01/no.protium"]);
+    // How the argument was taken, and why it does not work.
+    for part in ["'2026-01-01/no.protium'", "'date'", "No such file"] {
+        assert!(error.contains(part), "{part} is missing in {error}");
+    }
+}

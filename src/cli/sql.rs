@@ -4,14 +4,15 @@
 //! default the table name is derived from the filename stem (e.g. `hits_1.protium`
 //! → `hits_1`). Override with `name=path.protium` syntax.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::sql::TableReference;
 use protium::sql::ProtiumTableProvider;
 
 /// A parsed `name=path.protium` or bare `path.protium` argument.
@@ -23,9 +24,11 @@ struct TableArg {
 /// Parse a single file argument.
 ///
 /// Accepts either `name=path.protium` (explicit table name) or a bare path whose
-/// table name is derived from the file stem.
+/// table name is derived from the file stem. The path of a file that exists can have a `=`.
 fn parse_table_arg(raw: &str) -> anyhow::Result<TableArg> {
-    if let Some((name, path)) = raw.split_once('=') {
+    if let Some((name, path)) = raw.split_once('=')
+        && !Path::new(raw).exists()
+    {
         let name = name.trim();
         if name.is_empty() {
             bail!("table arg '{raw}': empty name before '='");
@@ -62,12 +65,14 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
         .collect::<anyhow::Result<_>>()?;
 
     // Reject duplicate names.
-    let mut seen: HashSet<&str> = HashSet::new();
-    for ta in &table_args {
-        if !seen.insert(ta.name.as_str()) {
+    let mut paths: HashMap<&str, &Path> = HashMap::new();
+    for TableArg { name, path } in &table_args {
+        if let Some(other) = paths.insert(name, path) {
             bail!(
-                "duplicate table name '{}'; use name=path syntax to disambiguate",
-                ta.name
+                "duplicate table name '{name}' for '{}' and '{}'; use name=path to give one of \
+                 them another name",
+                other.display(),
+                path.display()
             );
         }
     }
@@ -85,8 +90,10 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
     let ctx = SessionContext::new_with_config(config);
     for ta in &table_args {
         let provider = ProtiumTableProvider::try_new(&ta.path)
-            .with_context(|| format!("opening '{}' as Protium table", ta.path.display()))?;
-        ctx.register_table(ta.name.as_str(), Arc::new(provider))
+            .with_context(|| format!("opening '{}' as table '{}'", ta.path.display(), ta.name))?;
+        // A string would be parsed: `a.b` is the table `b` in the schema `a`.
+        let name = TableReference::bare(ta.name.as_str());
+        ctx.register_table(name, Arc::new(provider))
             .with_context(|| format!("registering table '{}'", ta.name))?;
     }
 
