@@ -880,10 +880,35 @@ pub fn write_avro_data<P: AsRef<Path>>(
     schema: &Schema,
     columns: &HashMap<String, LogicalColumn>,
 ) -> Result<()> {
-    use apache_avro::{Codec, DeflateSettings, Schema as AvroSchema, Writer as AvroWriter};
-    use std::fs::File;
-
     let path = path.as_ref();
+    write_avro_to(schema, columns, || {
+        std::fs::File::create(path).map_err(|e| {
+            ProtiumError::Format(format!("cannot create Avro file '{}': {e}", path.display()))
+        })
+    })
+}
+
+/// Like [`write_avro_data`], but to any writer.
+///
+/// # Errors
+///
+/// Returns [`ProtiumError::Format`] if a `Map` column has a non-`Utf8` key type or if
+/// `writer` fails.
+pub fn write_avro<W: std::io::Write>(
+    schema: &Schema,
+    columns: &HashMap<String, LogicalColumn>,
+    writer: W,
+) -> Result<()> {
+    write_avro_to(schema, columns, || Ok(writer))
+}
+
+/// Calls `open` only if Avro can hold the schema.
+fn write_avro_to<W: std::io::Write>(
+    schema: &Schema,
+    columns: &HashMap<String, LogicalColumn>,
+    open: impl FnOnce() -> Result<W>,
+) -> Result<()> {
+    use apache_avro::{Codec, DeflateSettings, Schema as AvroSchema, Writer as AvroWriter};
 
     let avsc_json = protium_schema_to_avsc_json(schema)?;
     let avro_schema = AvroSchema::parse_str(&avsc_json).map_err(|e| {
@@ -892,12 +917,8 @@ pub fn write_avro_data<P: AsRef<Path>>(
         ))
     })?;
 
-    let file = File::create(path).map_err(|e| {
-        ProtiumError::Format(format!("cannot create Avro file '{}': {e}", path.display()))
-    })?;
-
     let codec = Codec::Deflate(DeflateSettings::default());
-    let mut writer = AvroWriter::with_codec(&avro_schema, file, codec);
+    let mut writer = AvroWriter::with_codec(&avro_schema, open()?, codec);
 
     let row_count = schema
         .columns

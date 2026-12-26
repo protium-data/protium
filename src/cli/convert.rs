@@ -615,7 +615,8 @@ fn export_protium(
                 bail!("convert: .avsc files have only a schema and no rows; use --to avro");
             }
             Fmt::Avro => {
-                protium::schema::write_avro_data(out.path(), &schema, &columns)
+                let out_file = out.create()?;
+                protium::schema::write_avro(&schema, &columns, out_file)
                     .with_context(|| format!("writing Avro to '{}'", output.display()))?;
             }
             Fmt::Ber => bail!("convert: writing BER is not supported"),

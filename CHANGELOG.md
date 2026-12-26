@@ -32,6 +32,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   save copies, or to stop early.
 - `Pipeline::specs` returns the names and parameters of the coders. Coders of your own that have
   parameters should implement `Coder::spec` for it.
+- `protium::schema::write_avro` writes Avro to any writer, not only to a path.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.

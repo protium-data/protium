@@ -82,5 +82,5 @@ pub mod parquet;
 #[cfg(feature = "schema-avro")]
 pub use avro::{
     avsc_to_logical_type, avsc_to_schema, read_avro_data, read_avro_data_chunked, read_avro_schema,
-    write_avro_data,
+    write_avro, write_avro_data,
 };
