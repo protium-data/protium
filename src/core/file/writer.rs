@@ -386,9 +386,9 @@ impl<W: Write> ProtiumWriter<W> {
     ///
     /// Ask for this on columns with many distinct values that are looked up by
     /// value, such as subscriber or session IDs. Columns with few distinct
-    /// values do not need it: any stripe where a column has at most 256 gets an
-    /// exact set by default. Range predicates use min/max and do not need it
-    /// either.
+    /// values do not need it: a stripe has an exact set of them if there are at
+    /// most 256, and at most one for every 16 rows. Range predicates use min/max
+    /// and do not need it either.
     ///
     /// A filter costs about 1.2 bytes per distinct value per stripe, which on a
     /// well-compressed column can exceed the column itself. It is stored outside

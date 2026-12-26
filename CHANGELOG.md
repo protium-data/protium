@@ -25,6 +25,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
 - `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
   than Arrow allows.
+- Files with few rows are smaller: by half with 100 or 200 rows, and by 5 % with 1,000 rows (medians
+  of 11 5G tables). The different values of a column are stored for filters only if there are 16
+  rows for each. Files with many rows stay the same.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
 - The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not supported.
 - The README is short. [`docs/CLI.md`](docs/CLI.md) describes the program, and

@@ -353,28 +353,28 @@ last three columns keep the schema outside the file:
 
 | rows per file | avro + zstd-3 | parquet zstd-3 | vortex compact | protium | avro records + zstd-3 | vortex compact, no schema | protium, shared schema |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 100 | 6,261 | 19,532 | 25,440 | 8,612 | 5,751 | 24,368 | 7,908 |
-| 1,000 | 59,663 | 66,486 | 45,166 | 23,870 | 59,124 | 44,094 | 23,166 |
+| 100 | 6,261 | 19,532 | 25,440 | 5,383 | 5,751 | 24,368 | 4,679 |
+| 1,000 | 59,663 | 66,486 | 45,166 | 22,647 | 59,124 | 44,094 | 21,943 |
 | 10,000 | 525,076 | 484,451 | 211,132 | 155,304 | 524,440 | 210,060 | 154,600 |
 | 100,000 | 4,748,206 | 4,097,704 | 1,753,088 | 1,331,382 | 4,747,086 | 1,752,016 | 1,330,678 |
 
 - With 100,000 rows per file Protium is 24 % smaller than Vortex, with 1,000 rows
-  47 %, with 100 rows 66 %. The growing difference is per-file overhead.
+  50 %, with 100 rows 79 %. The growing difference is per-file overhead.
 - The encodings here were chosen on a sample of 100,000 rows. For small files, give
   `optimize-schema` some of the files instead of one large sample: it measures them one
-  by one, and dictionaries that pay off in a large file cost space in a small one. With a
-  sample of 100 rows, files of 100 rows are 8 % smaller.
+  by one, and dictionaries that pay off in a large file cost space in a small one. With 20
+  files of 100 rows as the sample, such files are 13 % smaller.
 - Keeping the schema outside saves only about 700 bytes per file, because the
   embedded schema is compressed. It is also not unique to Protium: Vortex can leave
   its schema out too (`exclude_dtype` in Rust). Its Python package cannot, so that
   column subtracts the size of the schema from the file.
 - The first rows of the 11 DoNext tables, converted with the default encodings, against the same CSV
-  file with `zstd -3`: with 100 rows, Protium is 1.7 to 2.3 times as large, with 300 rows 0.7 to 2.0
-  times (median 1.0), with 500 rows 0.6 to 1.2 times (0.75), and with 1,000 rows 0.45 to 0.85 times
-  (0.56).
-- With 100 rows per file, Avro + zstd is smaller than every columnar format. For even fewer rows, a
-  dictionary made with `zstd --train` helps: rows of two DoNext tables as CSV, JSON and Avro got 18
-  to 38 % smaller with it in batches of 10 rows, and 10 to 19 % in batches of 32.
+  file with `zstd -3`: with 100 rows, Protium is 0.8 to 1.8 times as large (median 1.1), with 300
+  rows 0.6 to 0.95 times (0.75), with 500 rows 0.5 to 0.8 times (0.6), and with 1,000 rows 0.45 to
+  0.8 times (0.5).
+- For fewer rows, formats that store one row after the other are better, with a dictionary made with
+  `zstd --train`: rows of two DoNext tables as CSV, JSON and Avro got 18 to 38 % smaller with it in
+  batches of 10 rows, and 10 to 19 % in batches of 32.
 
 ## Drive tests from four other sources
 
@@ -553,7 +553,7 @@ For a 1 M-row × 105-column `.protium` file with default writer settings:
 | Body (encoded column data) | 97.1 MB | > 99 % | Per-column pipeline output |
 | Footer and metadata blocks | 86 KB; 67 KB with one stripe, 0.27 MB with 100 | < 0.3 % | Where the pages are, minima, maxima and small sets of distinct values |
 | Per-stripe min/max stats | included above | — | a few bytes per leaf |
-| Per-stripe distinct values | included above | — | At most 256 values and 8 KB of text per column per stripe |
+| Per-stripe distinct values | included above | — | At most 256 values, one for every 16 rows, and 8 KB of text per column per stripe |
 | Bloom filters | 0 by default | — | Opt-in per column; ~1.2 bytes per distinct value per stripe, between the data and the metadata |
 
 `protium stats` on the file with 100 stripes takes 13 ms: sizes, minima and maxima come from the

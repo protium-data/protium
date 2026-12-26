@@ -156,7 +156,7 @@ fn wide_file_reads_only_what_a_column_needs() {
         let row = |row: usize| (row * (column + 1) + stripe) as i64 * 7919;
         LogicalColumn::Primitive(ColumnData::I64((0..50).map(row).collect()))
     };
-    let stripes = 5;
+    let stripes = 20;
     for stripe in 0..stripes {
         for column in 0..columns {
             writer
@@ -176,7 +176,7 @@ fn wide_file_reads_only_what_a_column_needs() {
     // Per leaf 4 bytes of checksum, and at most as many as the values need for the rest.
     let leaves = (columns * stripes) as u64;
     assert!(footer < leaves * 20, "{footer} bytes for {leaves} leaves");
-    assert!(body > 300_000 && footer > 150_000, "{body} {footer}");
+    assert!(body > 1_200_000 && footer > 400_000, "{body} {footer}");
     for column in [0, 1234, columns - 1] {
         let read = reader.read_column_at_stripe(&name(column), 3).unwrap();
         assert_eq!(read, data(column, 3));
