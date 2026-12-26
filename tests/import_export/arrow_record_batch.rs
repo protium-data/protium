@@ -708,6 +708,44 @@ fn null_dictionary_values_survive() {
         }),
     };
     assert_eq!(from_arrow_array(&array, &lt).unwrap(), expected);
+
+    // The values of a dictionary can be a dictionary too.
+    let array: ArrayRef = Arc::new(DictionaryArray::new(
+        UInt32Array::from(vec![2, 1, 0]),
+        array,
+    ));
+    let lt = LogicalType::Nullable {
+        inner: Box::new(LogicalType::Dictionary {
+            inner: Box::new(LogicalType::Dictionary {
+                inner: Box::new(LogicalType::Utf8),
+            }),
+        }),
+    };
+    let back = to_arrow_array(from_arrow_array(&array, &lt).unwrap(), &lt).unwrap();
+    let texts = to_arrow_array_as(from_arrow_array(&back, &lt).unwrap(), &lt, &DataType::Utf8);
+    assert_eq!(&texts.unwrap(), &strings(&[None, None, Some("b")]));
+
+    // Here, the entries can be null.
+    let entries = LogicalColumn::Dictionary {
+        dictionary: Box::new(LogicalColumn::Nullable {
+            present: vec![false, true],
+            value: Box::new(LogicalColumn::utf8(["a"]).unwrap()),
+        }),
+        indices: vec![1, 0],
+    };
+    let column = LogicalColumn::Dictionary {
+        dictionary: Box::new(entries),
+        indices: vec![0, 1, 0],
+    };
+    let lt = LogicalType::Dictionary {
+        inner: Box::new(LogicalType::Dictionary {
+            inner: Box::new(LogicalType::Nullable {
+                inner: Box::new(LogicalType::Utf8),
+            }),
+        }),
+    };
+    let array = to_arrow_array(column.clone(), &lt).unwrap();
+    assert_eq!(from_arrow_array(&array, &lt).unwrap(), column);
 }
 
 /// Python and SQL get the values that a dictionary stands for. The rows are null, UUID 8, 9,

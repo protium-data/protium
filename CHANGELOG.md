@@ -267,6 +267,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Python and SQL: nulls of a dictionary of UUIDs inside of a list, struct or map, or of two
   `Nullable` types, had the value of its first entry. Such columns come from Arrow. Nulls of a
   dictionary of unions are an error now, because Arrow has none for unions.
+- Arrow arrays with a dictionary of dictionaries could not be written if they have nulls.
 
 ## [0.1.0] - 2026-12-25
 

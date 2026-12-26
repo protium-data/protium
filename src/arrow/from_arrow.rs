@@ -17,6 +17,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
     GenericByteArray, Int32Array, ListArray, MapArray, StructArray, UInt32Array, UnionArray,
 };
+use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::TakeOptions;
 use arrow::datatypes::{
     ArrowPrimitiveType, BinaryType, ByteArrayType, DataType as ArrowDataType, Date32Type,
@@ -28,6 +29,7 @@ use arrow::datatypes::{
     UInt32Type, UInt64Type, UnionMode, Utf8Type,
 };
 
+use super::schema::allows_nulls;
 use crate::core::I256;
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
@@ -232,13 +234,7 @@ fn slices<S: Slice + ?Sized, T: ByteArrayType<Offset = i32, Native: AsRef<S>>>(
 // ---------------------------------------------------------------------------
 
 fn from_arrow_nullable(array: &ArrayRef, inner_lt: &LogicalType) -> Result<LogicalColumn> {
-    // The rows of a dictionary are also null if they refer to a value that is.
-    let nulls = match array.data_type() {
-        ArrowDataType::Dictionary(_, _) => array.logical_nulls(),
-        _ => array.nulls().cloned(),
-    };
-    let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
-    let Some(nulls) = nulls else {
+    let Some(nulls) = nulls_of(array) else {
         return Ok(LogicalColumn::Nullable {
             present: vec![true; array.len()],
             value: Box::new(from_arrow_inner(array, inner_lt)?),
@@ -428,14 +424,15 @@ fn from_arrow_dict(array: &ArrayRef, inner: &LogicalType) -> Result<LogicalColum
 
     let mut indices: Vec<u32> = arr.keys().values().to_vec();
     let mut dict_array: ArrayRef = arr.values().clone();
-    if dict_array.null_count() > 0 && !matches!(inner, LogicalType::Nullable { .. }) {
+    if let Some(nulls) = nulls_of(&dict_array)
+        && !allows_nulls(inner)
+    {
         // Leave out the null values. No row may refer to them.
-        let arrow_err = |e| ProtiumError::Format(format!("reading Arrow dictionary: {e}"));
-        let valid = arrow::compute::is_not_null(&dict_array).map_err(arrow_err)?;
-        dict_array = arrow::compute::filter(&dict_array, &valid).map_err(arrow_err)?;
+        let valid = BooleanArray::new(nulls.inner().clone(), None);
+        dict_array = arrow::compute::filter(&dict_array, &valid)
+            .map_err(|e| ProtiumError::Format(format!("reading Arrow dictionary: {e}")))?;
         let mut next = 0;
-        let new_indices: Vec<Option<u32>> = valid
-            .values()
+        let new_indices: Vec<Option<u32>> = nulls
             .iter()
             .map(|valid| {
                 let index = next;
@@ -460,8 +457,25 @@ fn from_arrow_dict(array: &ArrayRef, inner: &LogicalType) -> Result<LogicalColum
 }
 
 // ---------------------------------------------------------------------------
-// Helper
+// Helpers
 // ---------------------------------------------------------------------------
+
+/// Which rows are null, if any. Those of a dictionary are also null if they refer to a value
+/// that is. A null inside of a union is a value.
+fn nulls_of(array: &ArrayRef) -> Option<NullBuffer> {
+    let nulls = match array.as_dictionary_opt::<UInt32Type>() {
+        Some(dictionary) => match nulls_of(dictionary.values()) {
+            Some(values) => {
+                let rows = dictionary.keys().iter();
+                let present = rows.map(|row| row.is_some_and(|row| values.is_valid(row as usize)));
+                Some(NullBuffer::from(present.collect::<BooleanBuffer>()))
+            }
+            None => dictionary.nulls().cloned(),
+        },
+        None => array.nulls().cloned(),
+    };
+    nulls.filter(|nulls| nulls.null_count() > 0)
+}
 
 fn null_err(array: &ArrayRef) -> ProtiumError {
     ProtiumError::Format(format!(
