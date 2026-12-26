@@ -52,6 +52,18 @@ fn parse_delimiter(s: &str) -> anyhow::Result<u8> {
     }
 }
 
+/// The messages of an error and of its causes. Many errors have the text of their cause in
+/// their own, which is not repeated.
+fn message(error: &anyhow::Error) -> String {
+    let mut message = error.to_string();
+    for cause in error.chain().skip(1).map(ToString::to_string) {
+        if !message.contains(&cause) {
+            message = format!("{message}: {cause}");
+        }
+    }
+    message
+}
+
 // ---------------------------------------------------------------------------
 // Examples for `--help`. In doc comments, clap would join the lines.
 // ---------------------------------------------------------------------------
@@ -501,7 +513,7 @@ fn main() {
 
     match result {
         Err(e) if !cli::stdout::is_closed(&e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", message(&e));
             std::process::exit(1);
         }
         _ => {}

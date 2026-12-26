@@ -503,3 +503,42 @@ fn sql_opens_paths_with_an_equals_sign() {
         assert!(error.contains(part), "{part} is missing in {error}");
     }
 }
+
+/// The errors of DataFusion repeat the text of their causes.
+#[test]
+fn sql_prints_the_message_of_an_error_once() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_labeled_file(3), &dir, "t.protium");
+    fs::write(dir.path().join("text.csv"), "id,label\n1,a\n").unwrap();
+    for (query, file, message) in [
+        (
+            "SELECT ID FROM t",
+            "t.protium",
+            "No field named \"ID\". Valid fields are",
+        ),
+        ("SELECT id FROM cells", "t.protium", "cells' not found"),
+        (
+            "SELECT abc(id) FROM t",
+            "t.protium",
+            "Invalid function 'abc'",
+        ),
+        (
+            "SELEC id FROM t",
+            "t.protium",
+            "found: SELEC at Line: 1, Column: 1",
+        ),
+        (
+            "SELECT CAST(label AS INT) FROM t",
+            "t.protium",
+            "Cannot cast string 'item_",
+        ),
+        ("SELECT 1/(id - id) FROM t", "t.protium", "Divide by zero"),
+        ("SELECT 1", "missing.protium", "No such file or directory"),
+        ("SELECT 1", "text.csv", "not a Protium file"),
+    ] {
+        let error = error_from(&dir, query, &[file]);
+        assert_eq!(error.matches(message).count(), 1, "{message} in {error}");
+        assert!(!error.contains("ProtiumTableProvider"), "{error}");
+        assert!(!error.contains("ParserError"), "{error}");
+    }
+}

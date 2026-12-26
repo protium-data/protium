@@ -112,6 +112,11 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
             batches.push(RecordBatch::new_empty(schema));
             Ok::<_, DataFusionError>(batches)
         })
+        .map_err(|e| match e {
+            // Its own message is easier to read than `ParserError("...")`.
+            DataFusionError::SQL(e, _) => anyhow::Error::new(e),
+            e => e.into(),
+        })
         .context("executing SQL query")?;
 
     // 4. Pretty-print results to stdout.

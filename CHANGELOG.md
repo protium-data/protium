@@ -145,6 +145,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   found as `events`, and `cdr.sGWRecord.protium`, as `convert --split` writes it, not at all.
   Two files with the same table name are an error that names both.
 - `protium sql` opens files whose path has a `=`, such as `date=2026-01-01/part.protium`.
+- `protium sql` printed the text of an error up to three times in one line, and so did other
+  commands for some errors.
 
 ## [0.1.0] - 2026-12-25
 
