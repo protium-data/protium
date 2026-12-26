@@ -898,7 +898,7 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// | `Binary` | JSON string (lowercase hex) |
 /// | `Decimal128`, `Decimal256` | JSON string with all the fractional digits of its scale |
 /// | `Date` | JSON string, `YYYY-MM-DD` |
-/// | `Datetime` | JSON string, `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the column's unit when there are any |
+/// | `Datetime` | JSON string, `YYYY-MM-DDTHH:MM:SS`, with fractional seconds in the column's unit when there are any, and a `Z` at the end if it has a time zone |
 /// | `Time`, `Duration` | JSON string, `HH:MM:SS`, with fractional seconds likewise |
 /// | `Uuid` | JSON string in lower case with hyphens |
 /// | `Nullable<T>` | `null` or T's form |

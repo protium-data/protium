@@ -205,8 +205,9 @@ impl<'a> RowView<'a> {
                 .map(|&v| crate::I256::from(v).to_decimal_string(*scale)),
             (LogicalColumn::Date32 { values }, _) => values.get(row).map(|&v| format_date32(v)),
             (LogicalColumn::Date64 { values }, _) => values.get(row).map(|&v| format_date64(v)),
-            (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, .. }) => {
-                values.get(row).map(|&v| format_datetime(v, *unit))
+            (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, timezone }) => {
+                let zone = if timezone.is_some() { "Z" } else { "" };
+                values.get(row).map(|&v| format_datetime(v, *unit) + zone)
             }
             (LogicalColumn::Time { values }, LogicalType::Time { unit })
             | (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {

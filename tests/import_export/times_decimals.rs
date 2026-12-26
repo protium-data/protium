@@ -25,7 +25,8 @@ fn times(values: Vec<i64>) -> LogicalColumn {
     LogicalColumn::Datetime { values }
 }
 
-/// Name, type, three values, and their text.
+/// Name, type, three values, and their text. Only times with a time zone end with a `Z`: the
+/// others are the time on a local clock.
 fn flat_columns() -> Vec<(&'static str, LogicalType, LogicalColumn, [&'static str; 3])> {
     vec![
         (
@@ -33,9 +34,9 @@ fn flat_columns() -> Vec<(&'static str, LogicalType, LogicalColumn, [&'static st
             datetime(TimeUnit::Seconds, None),
             times(vec![DAY, -1, 0]),
             [
-                "2024-05-01T00:00:00Z",
-                "1969-12-31T23:59:59Z",
-                "1970-01-01T00:00:00Z",
+                "2024-05-01T00:00:00",
+                "1969-12-31T23:59:59",
+                "1970-01-01T00:00:00",
             ],
         ),
         (
@@ -53,9 +54,9 @@ fn flat_columns() -> Vec<(&'static str, LogicalType, LogicalColumn, [&'static st
             datetime(TimeUnit::Micros, None),
             times(vec![DAY * 1_000_000 + 7, -1, 0]),
             [
-                "2024-05-01T00:00:00.000007Z",
-                "1969-12-31T23:59:59.999999Z",
-                "1970-01-01T00:00:00Z",
+                "2024-05-01T00:00:00.000007",
+                "1969-12-31T23:59:59.999999",
+                "1970-01-01T00:00:00",
             ],
         ),
         (
@@ -341,8 +342,8 @@ fn nested_values_have_the_unit_and_scale_of_their_field() {
     protium::schema::csv::write_csv(&schema, &columns, &mut csv).unwrap();
     assert_eq!(
         String::from_utf8(csv).unwrap(),
-        "v.at,v.all\n,\n2024-05-01T00:00:00Z,\
-         \"[\"\"1970-01-01T00:00:00Z\"\",\"\"1970-01-01T00:00:00.000001Z\"\"]\"\n"
+        "v.at,v.all\n,\n2024-05-01T00:00:00,\
+         \"[\"\"1970-01-01T00:00:00\"\",\"\"1970-01-01T00:00:00.000001\"\"]\"\n"
     );
     let mut json = Vec::new();
     protium::schema::json::write_json(&schema, &columns, &mut json).unwrap();
@@ -353,8 +354,8 @@ fn nested_values_have_the_unit_and_scale_of_their_field() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let value = serde_json::json!({
-        "at": "2024-05-01T00:00:00Z",
-        "all": ["1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000001Z"],
+        "at": "2024-05-01T00:00:00",
+        "all": ["1970-01-01T00:00:00", "1970-01-01T00:00:00.000001"],
     });
     assert_eq!(
         json,

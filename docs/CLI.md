@@ -174,7 +174,7 @@ Whole numbers, fractions, texts, `true` and `false` are the same everywhere. The
 |---|---|---|---|---|
 | null | empty | `null` | null | null |
 | `Date` | `2026-01-31` | the same, as text | date | `date`; for milliseconds `long` |
-| `Datetime` | `2026-01-31T12:00:00.250Z` | the same, as text | timestamp; seconds become milliseconds | `timestamp-millis`, `timestamp-micros`; for other units `long` |
+| `Datetime` | `2026-01-31T12:00:00.250`, with a `Z` at the end if it has a time zone | the same, as text | timestamp; seconds become milliseconds | `timestamp-millis`, `timestamp-micros`; for other units `long` |
 | `Time` | `12:30:00` | the same, as text | time | `time-millis`, `time-micros`; for nanoseconds `long` |
 | `Duration` | `36:00:00` | the same, as text | int64 without a unit | `long` without a unit |
 | `Decimal` | `1.10` | the same, as text | decimal | `decimal` |
@@ -381,11 +381,11 @@ $ protium sql "SELECT sum(price) AS total, max(day) AS last FROM prices" prices.
 ```
 
 - Dates look like `2026-01-31`, times and durations like `12:30:00`, and dates with a time like
-  `2026-01-31T12:00:00`, with a `T` in the middle and a `Z` at the end if you like. A fraction such
-  as `12:30:00.250` needs the unit `millis`, `micros` or `nanos`. Other forms do not fit, for
-  example a space instead of the `T`, or `+01:00` at the end. They stay text, which SQL can still
-  use: `at::timestamp` reads the form with a space. Dates that do not exist, such as `2026-02-30`,
-  do not fit either.
+  `2026-01-31T12:00:00`, with a `T` in the middle and a `Z` at the end if you like. A column with a
+  `timezone` takes them as UTC, and one without as local time. A fraction such as `12:30:00.250`
+  needs the unit `millis`, `micros` or `nanos`. Other forms do not fit, for example a space instead
+  of the `T`, or `+01:00` at the end. They stay text, which SQL can still use: `at::timestamp` reads
+  the form with a space. Dates that do not exist, such as `2026-02-30`, do not fit either.
 - A decimal can have as many digits as its `precision`, and as many after the point as its `scale`.
 - The description of the format has [all types](FORMAT.md#types-and-their-leaves) as they are
   written here. `encodings` needs a list for every leaf in that table: one for a `date`, two for a

@@ -454,7 +454,7 @@ fn parquet_files_share_a_schema() {
     let number = |data_type| LogicalType::Primitive { data_type };
     let time = |unit| LogicalType::Datetime {
         unit,
-        timezone: None,
+        timezone: Some("UTC".into()),
     };
     let text = LogicalType::Utf8;
     let date = LogicalType::Date {
@@ -530,7 +530,7 @@ fn parquet_files_share_a_schema() {
                 (&time(TimeUnit::Seconds), instant),
                 (&time(TimeUnit::Nanos), instant),
             ],
-            "Datetime<Nanos>",
+            "Datetime<Nanos,UTC>",
             [instant, instant],
         ),
     ] {

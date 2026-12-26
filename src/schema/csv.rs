@@ -577,8 +577,8 @@ fn json_cell_type(lt: &LogicalType) -> Option<&'static str> {
 /// - **Binary**: lowercase hex encoding.
 /// - **Decimal128**, **Decimal256**: all the fractional digits of its scale (`12.30`).
 /// - **Date**: `YYYY-MM-DD`.
-/// - **Datetime**: `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the
-///   column's unit when there are any.
+/// - **Datetime**: `YYYY-MM-DDTHH:MM:SS`, with fractional seconds in the
+///   column's unit when there are any, and a `Z` at the end if it has a time zone.
 /// - **Time**, **Duration**: `HH:MM:SS`, with fractional seconds likewise.
 /// - **Uuid**: lowercase with hyphens.
 /// - **Nullable\<T\>**: empty cell when null, T-formatted when present.

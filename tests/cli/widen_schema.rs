@@ -274,7 +274,7 @@ fn other_fields_keep_their_types() {
     };
     let time = LogicalType::Datetime {
         unit: TimeUnit::Seconds,
-        timezone: None,
+        timezone: Some("UTC".into()),
     };
     let fields = vec![field("t", time), field("x", primitive(DataType::I64))];
     let lt = LogicalType::Struct { fields };
@@ -525,6 +525,10 @@ fn dates_and_times_must_exist() {
     };
     let datetime = LogicalType::Datetime {
         unit: TimeUnit::Millis,
+        timezone: Some("UTC".into()),
+    };
+    let local = LogicalType::Datetime {
+        unit: TimeUnit::Seconds,
         timezone: None,
     };
     let time = LogicalType::Time {
@@ -550,6 +554,16 @@ fn dates_and_times_must_exist() {
             &datetime,
             "\"2024-02-29T12:00:00Z\"",
             Some("\"2024-02-29T12:00:00Z\""),
+        ),
+        (
+            &datetime,
+            "\"2024-02-29T12:00:00\"",
+            Some("\"2024-02-29T12:00:00Z\""),
+        ),
+        (
+            &local,
+            "\"2024-02-29T12:00:00Z\"",
+            Some("\"2024-02-29T12:00:00\""),
         ),
         (&datetime, "\"2024-02-30T12:00:00Z\"", None),
         // A leap second. There is no number for it.
@@ -869,7 +883,7 @@ fn times_keep_their_meaning() {
     let dir = TempDir::new().unwrap();
     let time = |unit| LogicalType::Datetime {
         unit,
-        timezone: None,
+        timezone: Some("UTC".into()),
     };
     let date = LogicalType::Date {
         unit: DateUnit::Days,
