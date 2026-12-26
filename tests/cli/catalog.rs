@@ -494,6 +494,16 @@ fn a_failed_conversion_leaves_the_catalog_as_it_was() {
     assert_eq!(files_in(&dir, "catalog"), before);
 }
 
+/// Not only at the end, when a long conversion was for nothing.
+#[test]
+fn convert_checks_the_catalog_before_it_reads_the_input() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("file"), "").unwrap();
+    run(&dir, "convert missing.csv -o x.protium --catalog file")
+        .code(1)
+        .stderr(contains("'file'").and(contains("missing.csv").not()));
+}
+
 /// If the schema that was given does not fit, the file gets another one.
 #[test]
 fn a_catalog_gets_only_the_schema_that_the_file_has() {

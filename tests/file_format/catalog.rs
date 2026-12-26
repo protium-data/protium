@@ -442,6 +442,30 @@ fn add_schema_replaces_a_damaged_file() {
     assert_eq!(catalog.lookup_by_hash(&hash).unwrap(), simple_schema());
 }
 
+/// Somebody may have formatted it. The hash does not depend on spaces.
+#[test]
+fn add_schema_keeps_a_file_with_the_same_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let hash = catalog.add_schema(&simple_schema()).unwrap();
+    let file = catalog.path_for(&hash);
+    let formatted = format!("\n{}\n", fs::read_to_string(&file).unwrap());
+    fs::write(&file, &formatted).unwrap();
+    catalog.add_schema(&simple_schema()).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), formatted);
+}
+
+#[test]
+fn add_schema_leaves_no_temporary_file_when_it_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let hash = schema_hash(&simple_schema()).unwrap();
+    // A file cannot replace a directory.
+    fs::create_dir(catalog.path_for(&hash)).unwrap();
+    catalog.add_schema(&simple_schema()).unwrap_err();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn open_existing_does_not_create_a_directory() {
     let dir = tempfile::tempdir().unwrap();
