@@ -829,16 +829,12 @@ fn convert_column(
         (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
         {
-            let strings =
-                StringColumn::from_values(values.iter().map(|v| format!("{v}e-{scale}")))?;
-            strings_to_logical_column(&strings, to, &[])?
+            strings_to_logical_column(&decimals_as_text(&values, *scale, to)?, to, &[])?
         }
         (LogicalColumn::Decimal256 { values }, T::Decimal256 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
         {
-            let strings =
-                StringColumn::from_values(values.iter().map(|v| format!("{v}e-{scale}")))?;
-            strings_to_logical_column(&strings, to, &[])?
+            strings_to_logical_column(&decimals_as_text(&values, *scale, to)?, to, &[])?
         }
         (column, from, to) => {
             let strings = numbers_or_text(&column)
@@ -934,6 +930,22 @@ fn numbers_or_text(column: &LogicalColumn) -> Option<StringColumn> {
         }
         _ => None,
     }
+}
+
+/// Decimals as text that [`strings_to_logical_column`] can read as type `to`. They have an
+/// exponent, which only decimals and floats take. Whole numbers for floats are without one,
+/// because they must be exact.
+fn decimals_as_text(
+    values: &[impl std::fmt::Display],
+    scale: u8,
+    to: &LogicalType,
+) -> anyhow::Result<StringColumn> {
+    let is_float = matches!(to, LogicalType::Primitive { data_type } if data_type.is_float());
+    let texts = values.iter().map(|value| match scale {
+        0 if is_float => value.to_string(),
+        _ => format!("{value}e-{scale}"),
+    });
+    Ok(StringColumn::from_values(texts)?)
 }
 
 // When the parquet feature is not enabled, Parquet loading is unsupported.

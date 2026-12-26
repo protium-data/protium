@@ -586,6 +586,8 @@ fn decimals_have_at_most_the_digits_of_their_type() {
 fn decimals_of_typed_files_fit_or_stay() {
     let dir = TempDir::new().unwrap();
     let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let wide = |precision, scale| LogicalType::Decimal256 { precision, scale };
+    let float = primitive(DataType::F64);
     let write_schema = |lt: &LogicalType| {
         let column = ColumnSpec::new("a", lt.clone(), default_encodings(lt));
         let json = Schema::new(vec![column]).to_json().unwrap();
@@ -605,6 +607,11 @@ fn decimals_of_typed_files_fit_or_stay() {
             nullable(decimal(5, 2)),
             false,
         ),
+        // Floats must have all digits of whole numbers.
+        (decimal(38, 0), "9007199254740992", float.clone(), true),
+        (decimal(38, 0), "9007199254740993", float.clone(), false),
+        (wide(76, 0), "-9007199254740993", float.clone(), false),
+        (decimal(38, 2), "9007199254740993.25", float.clone(), true),
     ] {
         let case = format!("{value} from {from:?} to {to:?}");
         write_schema(&from);

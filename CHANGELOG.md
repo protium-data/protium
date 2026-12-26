@@ -97,6 +97,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   1234567.25 with 5 digits. These do not fit now: the column gets a decimal type with more
   digits and a warning, or it is an error with `--strict-schema`. The same is true for texts
   such as `007` and `+5`, which decimals changed to 7 and 5. Columns of integers never did.
+- `convert --schema` rounded whole numbers in the decimal columns of Parquet and Avro files if
+  the schema has a float for them: 9007199254740993 became 9007199254740992. These do not fit
+  now, like those in columns of integers.
 - Columns of bytes in CSV files did not come back from an export: `convert --schema` stored
   the hexadecimal digits instead of the bytes they stand for. It reads them now, as in JSON
   files, where other characters could stop the program with a crash.
