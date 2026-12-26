@@ -9,6 +9,8 @@
 #   - duckdb CLI in PATH            (brew install duckdb)
 #   - cargo-duckdb-ext-tools        (cargo install cargo-duckdb-ext-tools)
 #
+# Set OLD_DUCKDB to the command of DuckDB 1.4 to test types that it does not know.
+#
 # The script builds both, and packages the extension again when it changed.
 set -euo pipefail
 
@@ -275,6 +277,8 @@ fi
 echo "--- Query 6b: nested types, booleans, decimals and times over several chunks ---"
 T_OUT="$(duckdb -unsigned -csv -noheader :memory: << SQL
 LOAD '${EXT}';
+CREATE MACRO nanos(n) AS
+    CASE WHEN n = 0 THEN '00:00:00' ELSE rtrim(printf('00:00:00.%09d', n), '0') END;
 WITH t AS (SELECT * FROM read_protium('${TYPES_PROTIUM}'))
 SELECT 'rows', abs(count(*) - 10000) FROM t
 UNION ALL SELECT 'list', count(*) FROM t WHERE "list" IS DISTINCT FROM
@@ -310,15 +314,20 @@ UNION ALL SELECT 'uuid order', count(*) FROM t WHERE (uuid < '80000000-0000-0000
     IS DISTINCT FROM CASE WHEN id % 5 <> 0 THEN id % 16 < 8 END
 UNION ALL SELECT 'time_s', count(*) FROM t WHERE time_s IS DISTINCT FROM
     TIME '00:00:00' + to_seconds(id)
-UNION ALL SELECT 'time_ns', count(*) FROM t WHERE time_ns::VARCHAR IS DISTINCT FROM
-    CASE WHEN id = 0 THEN '00:00:00' ELSE rtrim(printf('00:00:00.%09d', id), '0') END
+UNION ALL SELECT 'time_ns', count(*) FROM t WHERE time_ns::VARCHAR IS DISTINCT FROM nanos(id)
+UNION ALL SELECT 'ns_list', count(*) FROM t WHERE [ns::VARCHAR FOR ns IN ns_list]
+    IS DISTINCT FROM [nanos(id + j) FOR j IN range(id % 4)]
+UNION ALL SELECT 'ns_map', count(*) FROM t WHERE [ns::VARCHAR FOR ns IN map_values(ns_map)]
+    IS DISTINCT FROM [nanos(id + j) FOR j IN range(id % 4)]
+UNION ALL SELECT 'ns_struct', count(*) FROM t WHERE ns_struct.t::VARCHAR
+    IS DISTINCT FROM nanos(id)
 UNION ALL SELECT 'dur_ms', count(*) FROM t WHERE dur_ms IS DISTINCT FROM
     to_milliseconds(1000 - id)
 UNION ALL SELECT 'dur_ns', count(*) FROM t WHERE dur_ns IS DISTINCT FROM id;
 SQL
 )" || true
-if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 24 ]; then
-    echo "    [PASS] all values are right in 10000 rows of 22 columns"
+if [ "$(echo "${T_OUT}" | grep -c ',0$')" = 27 ]; then
+    echo "    [PASS] all values are right in 10000 rows of 25 columns"
 else
     echo "    [FAIL] number of wrong rows per column: ${T_OUT}"
     exit 1
@@ -379,6 +388,26 @@ SQL
     fi
 else
     echo "    [SKIP] catalog mode unavailable in this CLI build"
+fi
+
+# ---- 12. Types that DuckDB does not know -------------------------------------
+echo ""
+echo "--- Query 9: types that an old DuckDB does not know ---"
+if [ -n "${OLD_DUCKDB:-}" ]; then
+    echo "    old duckdb: $("${OLD_DUCKDB}" --version)"
+    for column in time_ns ns_list ns_map ns_struct; do
+        OLD_PROTIUM="${TMPDIR_SMOKE}/${column}.protium"
+        "${PROTIUM_CLI}" slice "${TYPES_PROTIUM}" -o "${OLD_PROTIUM}" --columns "id,${column},dur_ns"
+        OLD_OUT="$("${OLD_DUCKDB}" -unsigned :memory: -c "LOAD '${EXT}'; SELECT * FROM read_protium('${OLD_PROTIUM}') LIMIT 3;" 2>&1 || true)"
+        if echo "${OLD_OUT}" | grep -q "column '${column}': .*DuckDB 2.0 or later"; then
+            echo "    [PASS] an error names the column ${column}"
+        else
+            echo "    [FAIL] expected an error for ${column}, got: ${OLD_OUT}"
+            exit 1
+        fi
+    done
+else
+    echo "    [SKIP] OLD_DUCKDB is not set"
 fi
 
 echo ""
