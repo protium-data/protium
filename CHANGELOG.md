@@ -244,6 +244,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - DuckDB: a column with a zero byte in its name ended the whole process. Now it is an error.
 - `ProtiumReader::new` could not open what `ProtiumWriter::finish` gives back, such as a `File` or
   a `Cursor`, because its position was at the end. The reader goes to the start now.
+- `Optimizer` failed for a dictionary of lists or structs if the values inside of them repeat.
 
 ## [0.1.0] - 2026-12-25
 

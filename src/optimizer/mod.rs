@@ -59,7 +59,7 @@ const MAX_CANDIDATES: usize = 8;
 /// holding the *plain* column must dict-encode it before writing or measuring it
 /// against the optimized schema. This helper performs that reconciliation,
 /// recursing through containers (`Nullable`, `List`, `Struct`, `Map` value,
-/// `Union`) so promotions on inner data columns are also reflected.
+/// `Union`, `Dictionary`) so promotions on inner data columns are also reflected.
 ///
 /// For any `(target, column)` pair that already matches — or that the optimizer
 /// could not have promoted — the column is returned unchanged.
@@ -81,6 +81,16 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
             LogicalColumn::dict_encode_primitive(cd)?
         }
         // Recurse through containers.
+        (
+            LogicalType::Dictionary { inner },
+            LogicalColumn::Dictionary {
+                dictionary,
+                indices,
+            },
+        ) => LogicalColumn::Dictionary {
+            dictionary: Box::new(reshape_to_schema_type(*dictionary, inner)?),
+            indices,
+        },
         (LogicalType::Nullable { inner }, LogicalColumn::Nullable { present, value }) => {
             LogicalColumn::Nullable {
                 present,

@@ -1287,6 +1287,38 @@ fn optimize_promotes_low_cardinality_i64_to_dict() {
     }
 }
 
+/// Arrow has dictionaries of lists.
+#[test]
+fn optimize_reaches_the_values_of_a_dictionary() {
+    let pick = |i: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % 50;
+    let texts = (0..8000).map(|i| format!("cell {}", pick(i) * 7919));
+    let lists = LogicalColumn::List {
+        offsets: (0..=4000).map(|i| i * 2).collect(),
+        values: Box::new(LogicalColumn::utf8(texts).unwrap()),
+    };
+    let column = LogicalColumn::Dictionary {
+        dictionary: Box::new(lists),
+        indices: (0..4000).collect(),
+    };
+    let boxed = |inner| Box::new(LogicalType::List { inner });
+    let lt = LogicalType::Dictionary {
+        inner: boxed(Box::new(LogicalType::Utf8)),
+    };
+    let schema = Optimizer::new()
+        .optimize(vec![("cells".into(), lt, column.clone())])
+        .unwrap();
+    let spec = &schema.columns[0];
+    let promoted = LogicalType::Dictionary {
+        inner: Box::new(LogicalType::Utf8),
+    };
+    let expected = LogicalType::Dictionary {
+        inner: boxed(Box::new(promoted)),
+    };
+    assert_eq!(spec.logical_type, expected);
+    let reshaped = reshape_to_schema_type(column, &spec.logical_type).unwrap();
+    assert_eq!(roundtrip_spec(spec, reshaped.clone()), reshaped);
+}
+
 /// Averages over a few samples repeat, but have too many digits for pcodec.
 #[test]
 fn optimize_promotes_repeating_averages_to_dict() {
