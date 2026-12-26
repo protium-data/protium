@@ -4,10 +4,12 @@
 //! right, so that the code for this error can go.
 
 mod correlated;
+mod functions;
 mod keys;
 mod order;
 mod refused;
 mod totals;
+mod values;
 
 use std::sync::Arc;
 
@@ -17,7 +19,9 @@ use ::datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use ::datafusion::error::Result as DfResult;
 use ::datafusion::execution::SessionStateBuilder;
 use ::datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
-use ::datafusion::optimizer::{ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
+use ::datafusion::optimizer::{
+    Analyzer, AnalyzerRule, ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule,
+};
 use ::datafusion::physical_optimizer::PhysicalOptimizerRule;
 use ::datafusion::physical_optimizer::optimizer::{
     ConfigOnlyContext, PhysicalOptimizer, PhysicalOptimizerContext,
@@ -27,10 +31,11 @@ use ::datafusion::physical_plan::aggregates::AggregateExec;
 use ::datafusion::prelude::{SessionConfig, SessionContext};
 
 use self::correlated::Decorrelate;
-use self::keys::{RightKeys, WithRightKeys};
+use self::keys::{LeaveOutAddedGroups, RightKeys, WithRightKeys};
 use self::order::HideMovedKeys;
 use self::refused::{KeepOnError, SecondTry};
 use self::totals::CompareTotals;
+use self::values::{RightConversions, RightValues};
 
 /// A session with this configuration in which DataFusion 56 gives fewer wrong answers. It avoids
 /// these errors:
@@ -54,28 +59,58 @@ use self::totals::CompareTotals;
 ///   <https://github.com/apache/datafusion/pull/27307>.
 /// - Subqueries that use columns from outside take another column with the same name, and forget
 ///   conditions after `HAVING`. See <https://github.com/apache/datafusion/issues/28751>.
+/// - `AT TIME ZONE` does not change the time. See
+///   <https://github.com/apache/datafusion/issues/25941>.
+/// - `price = 99999.99` does not find this price in a column of decimals, and
+///   `coalesce(price, 99999.99)` is another number. See
+///   <https://github.com/apache/datafusion/issues/28053>. Numbers with more than 15 digits are an
+///   error next to decimals and texts, unless they are in quotes.
+/// - `stop - start <= INTERVAL '3 days'` finds longer times too. See
+///   <https://github.com/apache/datafusion/issues/26671>. Intervals are compared by their length
+///   here, and a month has 30 days.
+/// - `RANGE 7 PRECEDING` over dates means 7 months, and a condition such as
+///   `shipped - ordered > 3` fails.
+/// - `path ~ 'C:\\'` finds paths without the backslash. See
+///   <https://github.com/apache/datafusion/issues/26924>.
 ///
-/// For this it turns off the options `optimizer.enable_window_limits` and
-/// `optimizer.enable_topk_aggregation`, and changes the rules of the optimizer. Rules that you add
-/// to the session are not changed.
+/// For this it turns off the options `optimizer.enable_leaf_expression_pushdown`,
+/// `optimizer.enable_topk_aggregation`, `optimizer.enable_window_limits` and
+/// `sql_parser.map_string_types_to_utf8view`, sets `execution.time_zone` to `+00:00` if it is not
+/// set, and changes the rules of the optimizer. Rules that you add to the session are not changed.
 ///
 /// The first error is still there in `|>`, in `WITH … AS MATERIALIZED`, and in data frames:
 /// `DataFrame::aggregate` adds columns that do not depend on the others, and it can leave out one
 /// that is not used later. Write such a query in SQL, with a subquery in `FROM`.
 pub fn session_context(mut config: SessionConfig) -> SessionContext {
-    let optimizer = &mut config.options_mut().optimizer;
-    optimizer.enable_window_limits = false;
-    optimizer.enable_topk_aggregation = false;
+    let options = config.options_mut();
+    options.optimizer.enable_leaf_expression_pushdown = false;
+    options.optimizer.enable_topk_aggregation = false;
+    options.optimizer.enable_window_limits = false;
+    options.sql_parser.map_string_types_to_utf8view = false;
+    if options.execution.time_zone.is_none() {
+        options.execution.time_zone = "+00:00".parse().ok();
+    }
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
         .with_relation_planners(vec![Arc::new(RightKeys)])
-        .with_analyzer_rules(keys::analyzer_rules())
+        .with_analyzer_rules(analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())
         .with_query_planner(Arc::new(SecondTry))
         .build();
     SessionContext::new_with_state(state)
+}
+
+fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
+    let mut rules = Analyzer::new().rules;
+    // The rule for `grouping(price < 10.5)` has to find this group before it is changed.
+    let conversion = rules.iter().position(|it| it.name() == "type_coercion");
+    rules.insert(conversion.unwrap_or_default(), Arc::new(RightValues));
+    rules.insert(0, Arc::new(LeaveOutAddedGroups));
+    rules.push(Arc::new(RightConversions));
+    rules.push(Arc::new(RightKeys));
+    rules
 }
 
 fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {

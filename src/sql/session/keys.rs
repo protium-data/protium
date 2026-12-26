@@ -26,7 +26,7 @@ use ::datafusion::logical_expr::{
 };
 use ::datafusion::optimizer::optimize_projections::OptimizeProjections;
 use ::datafusion::optimizer::{
-    Analyzer, AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerContext, OptimizerRule,
+    AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerContext, OptimizerRule,
 };
 use ::datafusion::sql::sqlparser::ast::TableFactor;
 
@@ -132,13 +132,6 @@ fn without_relations(plan: LogicalPlan) -> DfResult<LogicalPlan> {
     Ok(plan.data)
 }
 
-pub(super) fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
-    let mut rules = Analyzer::new().rules;
-    rules.insert(0, Arc::new(LeaveOutAddedGroups));
-    rules.push(Arc::new(RightKeys));
-    rules
-}
-
 /// With the right keys, DataFusion rejects a subquery that can have several rows for one value.
 impl AnalyzerRule for RightKeys {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> DfResult<LogicalPlan> {
@@ -150,8 +143,9 @@ impl AnalyzerRule for RightKeys {
     }
 }
 
+/// Comes before the other rules.
 #[derive(Debug)]
-struct LeaveOutAddedGroups;
+pub(super) struct LeaveOutAddedGroups;
 
 impl AnalyzerRule for LeaveOutAddedGroups {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> DfResult<LogicalPlan> {

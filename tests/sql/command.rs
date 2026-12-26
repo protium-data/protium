@@ -615,28 +615,23 @@ fn sets_have_one_nan_and_a_null_can_be_any_value() {
 #[test]
 fn queries_of_the_guide_are_still_wrong() {
     let dir = TempDir::new().unwrap();
-    let calls = "k,start,stop,price
-1,2026-01-01 00:00:00,2026-01-01 01:00:00,1234567.89
-2,2026-01-01 00:00:00,2026-01-09 00:00:00,1.10
-2,2026-01-02 00:00:00,2026-01-04 00:00:00,2.20
+    let prices = "k,price
+1,1234567.89
+2,1.10
+2,2.20
 ";
     let events = "k,ts
 2,2026-01-01 05:00:00
 2,2026-01-01 06:00:00
 3,2026-01-02 07:00:00
 ";
-    convert_csv(&dir, "a", calls, "2");
+    convert_csv(&dir, "a", prices, "2");
     convert_csv(&dir, "b", events, "2");
     let rows = "row_number() OVER (PARTITION BY k)";
     let grouped = "SELECT u.k, b.ts FROM (SELECT k FROM b GROUP BY k) u
         JOIN b ON u.k = b.k GROUP BY u.k, b.ts";
     let count = "|> AGGREGATE count(*) AS n GROUP BY k, ts |> AGGREGATE count(*) AS n";
     for (wrong, instead, right) in [
-        (
-            "SELECT count(*) FROM a WHERE stop::timestamp - start::timestamp <= INTERVAL '3 days'",
-            "SELECT count(*) FROM a WHERE stop::timestamp <= start::timestamp + INTERVAL '3 days'",
-            "2",
-        ),
         (
             "SELECT count(k) FROM a FULL JOIN b USING (k)",
             "SELECT count(coalesce(a.k, b.k)) FROM a FULL JOIN b ON a.k = b.k",
@@ -648,9 +643,9 @@ fn queries_of_the_guide_are_still_wrong() {
             "3",
         ),
         (
-            "SELECT count(*) FROM a WHERE price::decimal(12, 2) = 1234567.89",
-            "SELECT count(*) FROM a WHERE price::decimal(12, 2) = '1234567.89'",
-            "1",
+            "SELECT max(round(price::decimal(12, 2) * 0.5, 2)) FROM a",
+            "SELECT max(round(price::decimal(12, 2) * 0.5::decimal(2, 1), 2)) FROM a",
+            "617283.95",
         ),
         (
             &format!("{grouped} {count}"),

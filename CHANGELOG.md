@@ -66,6 +66,12 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - SQL: columns that are not unique are not taken for unique any more. After a join, a second
   `GROUP BY` lost groups, and `count(*) OVER (ORDER BY …)` was too small. `ORDER BY n, k` did not
   sort by `k` in some queries whose rows were in the order of `n` before.
+- SQL: `price = 1234567.89` finds this price in a column of decimals, and `coalesce(price, 0.07)`
+  has no wrong digits. Next to decimals and texts, a number with more digits than a 64-bit float
+  has is an error. It has to be in quotes.
+- SQL: `stop - start <= INTERVAL '3 days'` does not find longer times any more.
+- SQL: `RANGE BETWEEN 7 PRECEDING AND CURRENT ROW` over dates means 7 days. It was 7 months. Over
+  times such a number is an error, because it has no unit.
 - SQL: `(x, y) IN (SELECT a.k, b.k …)` compares both columns. It found no rows.
 - Python: `write_table` with a `schema` whose units of time or decimal scales differ from those
   of the table wrote wrong values: 5 seconds became 5 milliseconds. They are converted now,
