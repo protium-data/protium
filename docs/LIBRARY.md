@@ -594,6 +594,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `FixedSizeBinary(16)` is a UUID if the field has the extension type `arrow.uuid`. Any other
   `FixedSizeBinary` is refused.
 - The metadata of an Arrow schema and of its fields is not stored.
+- A null inside of a null, `Nullable` directly in `Nullable`, becomes a plain null in Arrow, because
+  Arrow has only one kind. `read_column` still tells them apart.
 - Arrow has no nulls in unions. A column with nulls whose values have several types, for example
   from a JSON file, can be read with `read_column`, but not as an Arrow array or with SQL. The same
   is true for unions with more than 128 variants.

@@ -50,6 +50,9 @@
 //! Columns without nulls hand over their buffers: numbers, texts and byte
 //! strings are not copied.
 //!
+//! Arrow has only one kind of null. If a `Nullable` is directly inside of another one, the nulls of
+//! both become the same.
+//!
 //! `from_arrow_array` gives a `Nullable` column if the type that it is asked for
 //! is `Nullable`, also if the array has no nulls. Its values are **compact** again.
 //! For any other type, a null in the array is an error.
