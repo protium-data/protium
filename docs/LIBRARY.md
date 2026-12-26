@@ -577,7 +577,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Read some columns and rows, with at most 8 threads and a batch for every range of rows.
     let metadata = reader.metadata();
     let columns = [1]; // `name`, by its place in the schema
-    let schema = Arc::new(schema_to_arrow(metadata.schema()).project(&columns)?);
+    let schema = Arc::new(schema_to_arrow(metadata.schema())?.project(&columns)?);
     let open = || File::open(&path);
     let batches = read_batches(&metadata, open, &columns, &[0..2, 2..3], &schema, 8)?;
     assert_eq!(batches[1].num_rows(), 1);
@@ -593,7 +593,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `FixedSizeBinary` is refused.
 - The metadata of an Arrow schema and of its fields is not stored.
 - Arrow has no nulls in unions. A column with nulls whose values have several types, for example
-  from a JSON file, can be read with `read_column`, but not as an Arrow array or with SQL.
+  from a JSON file, can be read with `read_column`, but not as an Arrow array or with SQL. The same
+  is true for unions with more than 128 variants.
 - `read_batches` with the schema `decode_dictionaries(&schema, |_| true)` gives plain arrays instead
   of dictionaries, and `to_arrow_array_as` does so for one column.
 
@@ -650,7 +651,7 @@ Every module needs the [feature](#add-it-to-a-project) with its name, for exampl
 | Module in `protium::schema` | Schema | Rows in | Rows out |
 |---|---|---|---|
 | `parquet` | `ParquetReader::schema()` | `ParquetReader::next_chunk(rows)` | `write_parquet` |
-| `avro` | `read_avro_schema`, `avsc_to_schema` for an Avro schema alone | `read_avro_data`, `read_avro_data_chunked` | `write_avro_data` |
+| `avro` | `read_avro_schema`, `avsc_to_schema` for an Avro schema alone | `read_avro_data`, `read_avro_data_chunked` | `write_avro` |
 | `csv` | `schema_from_csv`, `CsvInferrer` for several files | – | `write_csv` |
 | `json` | `schema_from_json`, `JsonInferrer` for several files | – | `write_json` |
 | `asn1` | `Asn1Modules::schema(type)` | `Asn1Modules::ber_decoder(type)` | – |
@@ -915,6 +916,9 @@ impl Coder for Shuffle {
     }
     fn produced_output_type(&self) -> DataType {
         DataType::Bytes
+    }
+    fn spec(&self) -> CoderSpec {
+        CoderSpec::new(self.id()).with_param("width", self.width)
     }
 }
 

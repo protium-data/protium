@@ -554,8 +554,8 @@ OK: sliced 2 column(s) → 'subset.protium'
 
 `--columns` names the columns in the order of the new file. The stored bytes are copied as they
 are, so this is fast, and stripes, statistics and Bloom filters stay. The checksums are compared
-before copying. For some of the rows instead of some of the columns, use
-[`sql` with `COPY`](#write-the-result-to-a-file).
+before copying. The output can be the input: the new file replaces it when it is complete. For some
+of the rows instead of some of the columns, use [`sql` with `COPY`](#write-the-result-to-a-file).
 
 ## compare
 
