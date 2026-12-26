@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -272,6 +272,34 @@ fn protium_to_csv_explicit_flags() {
 
     let out = fs::read_to_string(&csv_out).unwrap();
     assert!(out.contains("label"), "output CSV missing 'label': {out}");
+}
+
+/// A pipe cannot be read a second time to find other types.
+#[test]
+fn data_with_a_schema_go_from_a_pipe_to_stdout() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_fixture(&dir);
+    let schema = dir.path().join("schema.json");
+    let mut infer = protium_cmd();
+    infer.arg("infer-schema").arg(&csv);
+    infer.arg("--out").arg(&schema).assert().success();
+    let convert = |input: &Path, output: &Path| {
+        let mut command = protium_cmd();
+        command.arg("convert").arg(input).arg("-o").arg(output);
+        command.arg("--schema").arg(&schema);
+        command.args(["--from", "csv", "--to", "protium"]);
+        command
+    };
+    let file = dir.path().join("data.protium");
+    convert(&csv, &file).assert().success();
+    let mut pipe = convert("/dev/stdin".as_ref(), "/dev/stdout".as_ref());
+
+    let piped = pipe.write_stdin(fs::read(&csv).unwrap()).assert().success();
+    assert_eq!(piped.get_output().stdout, fs::read(&file).unwrap());
+    pipe.write_stdin("id,value,label\n1.25,1,a\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("1.25"));
 }
 
 // ---------------------------------------------------------------------------

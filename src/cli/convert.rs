@@ -369,8 +369,12 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
         })?;
         Ok(left_out)
     };
-    // The types of BER records come from their ASN.1 modules, not from a sample.
-    let can_widen = schema_path.is_some() && !strict_schema && from_fmt != Fmt::Ber;
+    // The types of BER records come from their ASN.1 modules, not from a sample. To find other
+    // types, the input is read again, which pipes do not allow.
+    let can_widen = schema_path.is_some()
+        && !strict_schema
+        && from_fmt != Fmt::Ber
+        && std::fs::metadata(input).is_ok_and(|m| m.is_file());
     let widen = || super::widen::widen(input, loader_fmt, &load_opts, &schema);
     let left_out = if can_widen && !Output::new(output).replaceable() {
         // What is written to a pipe cannot be taken back.
