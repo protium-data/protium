@@ -405,9 +405,10 @@ enum CatalogOp {
         /// The directory with the schemas
         dir: PathBuf,
     },
-    /// Check that no schema in a catalog was changed.
+    /// Check that readers can use the schemas in a catalog.
     ///
-    /// Compares the hash of every schema with the name of its file.
+    /// Compares the hash of every schema with the name of its file, and names all files that
+    /// cannot be used.
     #[command(arg_required_else_help = true)]
     Verify {
         /// The directory with the schemas

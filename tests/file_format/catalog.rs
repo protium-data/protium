@@ -132,7 +132,7 @@ fn write_then_read_with_resolver() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn missing_hash_surfaces_with_greppable_prefix() {
+fn missing_and_unreadable_schemas_are_told_apart() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(dir.path()).unwrap();
     let schema = simple_schema();
@@ -146,23 +146,28 @@ fn missing_hash_surfaces_with_greppable_prefix() {
         .unwrap();
     w.finish().unwrap();
 
-    // Now try to read it. Catalog is empty so resolver returns "not found".
-    buf.set_position(0);
-    let err = ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
-        .expect_err("must fail with not-found");
-    match err {
-        ProtiumError::Format(msg) => {
-            assert!(
-                msg.contains("schema hash") && msg.contains("not found by resolver"),
-                "expected greppable prefix, got: {msg}"
-            );
-            assert!(
-                msg.contains(&unregistered_hash.to_hex().to_string()),
-                "expected hash hex in message, got: {msg}"
-            );
-        }
-        other => panic!("expected ProtiumError::Format, got: {other:?}"),
-    }
+    // Now try to read it.
+    let mut error = || {
+        buf.set_position(0);
+        ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
+            .expect_err("there is no schema")
+    };
+    let directory = dir.path().display();
+    let hash = unregistered_hash.to_hex();
+    let missing = format!("the catalog '{directory}' does not have the schema {hash}");
+    let err = error();
+    assert!(
+        matches!(&err, ProtiumError::Format(msg) if *msg == missing),
+        "{err}"
+    );
+
+    fs::create_dir(catalog.path_for(&unregistered_hash)).unwrap();
+    let err = error();
+    let expected = |msg: &str| msg.contains(hash.as_str()) && msg.contains("directory");
+    assert!(
+        matches!(&err, ProtiumError::Io(e) if expected(&e.to_string())),
+        "{err}"
+    );
 }
 
 #[test]
@@ -187,7 +192,7 @@ fn changed_catalog_files_are_refused() {
         let err = ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
             .expect_err("the schema is not the one of the file");
         buf.set_position(0);
-        let expected = |msg: &str| msg.contains("catalog inconsistency");
+        let expected = |msg: &str| msg.contains(&path.display().to_string());
         assert!(
             matches!(&err, ProtiumError::Format(msg) if expected(msg)),
             "{err}"
@@ -441,10 +446,10 @@ fn verify_consistency_catches_filename_content_mismatch() {
         .expect_err("mismatch must error");
     match err {
         ProtiumError::Format(msg) => {
+            let file = catalog.path_for(&hash).display().to_string();
+            let content_hash = blake3::hash(&other_canonical).to_hex();
             assert!(
-                msg.contains("catalog inconsistency")
-                    && msg.contains("filename hash")
-                    && msg.contains("does not match content hash"),
+                msg.contains(&file) && msg.contains(content_hash.as_str()),
                 "unexpected: {msg}"
             );
         }

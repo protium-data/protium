@@ -8,7 +8,7 @@
 //! 3. `.protium` → CSV with `--catalog` (export path with resolver)
 //! 4. `protium catalog list <DIR>` lists registered hashes (one per line, 64 hex chars)
 //! 5. `protium catalog verify <DIR>` clean → "OK: N schema(s)"
-//! 6. `protium catalog verify <DIR>` corrupted → non-zero exit with "catalog inconsistency"
+//! 6. `protium catalog verify <DIR>` corrupted → non-zero exit, and the names of the files
 //! 7. `convert --catalog` with neither side `.protium` → stderr "no effect" warning (command errors as expected)
 
 use std::fs;
@@ -16,8 +16,10 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use assert_cmd::Command;
+use assert_cmd::assert::Assert;
 use predicates::prelude::*;
-use protium::catalog::Catalog;
+use predicates::str::contains;
+use protium::catalog::{Catalog, canonicalize_json, schema_hash};
 use protium::{CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, Schema};
 use tempfile::TempDir;
 
@@ -27,6 +29,17 @@ use tempfile::TempDir;
 
 fn protium_cmd() -> Command {
     Command::cargo_bin("protium").expect("protium binary not found")
+}
+
+/// Run the program in the directory `dir`, with arguments that have no spaces.
+fn run(dir: &TempDir, args: &str) -> Assert {
+    let mut command = protium_cmd();
+    command.current_dir(dir).args(args.split(' ')).assert()
+}
+
+fn schema_with(column: &str) -> Schema {
+    let zstd = vec![CoderSpec::new("zstd")];
+    Schema::new(vec![ColumnSpec::primitive(column, DataType::I64, zstd)])
 }
 
 /// Write a minimal CSV fixture with 3 columns.
@@ -330,7 +343,56 @@ fn catalog_verify_corrupted_fails() {
         .arg(&cat_dir)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("catalog inconsistency"));
+        .stderr(contains(hash.to_hex().as_str()));
+}
+
+#[test]
+fn catalog_verify_names_all_files_that_no_reader_can_use() {
+    let dir = TempDir::new().unwrap();
+    let catalog = Catalog::open(dir.path().join("catalog")).unwrap();
+    let good = catalog.add_schema(&schema_with("good")).unwrap();
+    // Neither of them looks like a schema.
+    for name in ["README.md", "schema.json"] {
+        fs::write(dir.path().join("catalog").join(name), "").unwrap();
+    }
+    run(&dir, "catalog verify catalog")
+        .success()
+        .stdout(contains("OK: 1 schema(s)"));
+
+    let json = |column: &str| canonicalize_json(&schema_with(column).to_json().unwrap()).unwrap();
+    let hash = |column: &str| {
+        schema_hash(&schema_with(column))
+            .unwrap()
+            .to_hex()
+            .to_string()
+    };
+    let not_a_schema = blake3::hash(b"{}").to_hex().to_string();
+    let capital_letters = hash("a").to_uppercase();
+    let bad = [
+        (not_a_schema, b"{}".to_vec()),
+        (capital_letters.clone(), json("a")),
+        (hash("b"), json("c")),
+        (hash("d"), b"not JSON".to_vec()),
+    ];
+    for (name, content) in &bad {
+        fs::write(dir.path().join(format!("catalog/{name}.json")), content).unwrap();
+    }
+    let not_a_file = hash("e");
+    fs::create_dir(dir.path().join(format!("catalog/{not_a_file}.json"))).unwrap();
+
+    let out = run(&dir, "catalog verify catalog").code(1).stdout("");
+    let error = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    for name in bad.iter().map(|(name, _)| name).chain([&not_a_file]) {
+        assert!(
+            error.contains(&format!("{name}.json")),
+            "{name} is missing in {error}"
+        );
+    }
+    assert!(!error.contains(good.to_hex().as_str()), "{error}");
+
+    // No reader finds it.
+    let listed = run(&dir, "catalog list catalog").success();
+    listed.stdout(contains(capital_letters.to_lowercase()).not());
 }
 
 // ---------------------------------------------------------------------------

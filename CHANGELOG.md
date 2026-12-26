@@ -151,6 +151,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   numbers. Now only `zstd`, `lz4` and `snappy` are possible, and `Optimizer::with_terminal`
   leads to an error for unknown names.
 - `protium optimize-schema --zstd-level` took any number, such as 1000. It must be 1 to 22.
+- `protium catalog verify` said OK for schemas that no reader can use: files that cannot be
+  read, files without a schema such as `{}`, and names in capital letters. It names all bad
+  files now, not only the first one.
 
 ## [0.1.0] - 2026-12-25
 
