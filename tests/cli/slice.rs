@@ -173,6 +173,41 @@ fn slice_replaces_its_input() {
     assert_eq!(mode & 0o777, 0o640);
 }
 
+/// Links lead to the output also if it does not exist yet.
+#[test]
+fn slice_creates_the_file_behind_links() {
+    let dir = TempDir::new().unwrap();
+    let source = write_3col(&dir);
+    let link = dir.path().join("link.protium");
+    std::fs::create_dir(dir.path().join("other")).unwrap();
+    symlink("other/link.protium", &link).unwrap();
+    symlink("../new.protium", dir.path().join("other/link.protium")).unwrap();
+    slice(&source, &link, "id").success();
+    assert!(link.is_symlink());
+    assert!(dir.path().join("new.protium").is_file());
+
+    let circle = dir.path().join("circle.protium");
+    symlink("circle.protium", &circle).unwrap();
+    slice(&source, &circle, "id").failure();
+    assert!(circle.is_symlink());
+}
+
+#[test]
+fn write_protected_output_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let source = write_3col(&dir);
+    let output = dir.path().join("old.protium");
+    std::fs::write(&output, "old").unwrap();
+    std::fs::set_permissions(&output, PermissionsExt::from_mode(0o444)).unwrap();
+    if std::fs::File::options().write(true).open(&output).is_ok() {
+        return; // Nothing is write-protected for root.
+    }
+    slice(&source, &output, "id")
+        .failure()
+        .stderr(predicate::str::contains("Permission denied"));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "old");
+}
+
 /// What goes into a pipe is the file and nothing else.
 #[test]
 fn slice_writes_into_a_pipe() {

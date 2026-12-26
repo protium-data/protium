@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -439,7 +440,7 @@ pub fn optimize_sample_rows(stripe_rows: usize) -> usize {
 }
 
 /// Let `write` create the output, and put it in its place when it is complete. After a
-/// failure, `output` is as it was.
+/// failure, a file that was there is as it was.
 pub fn write_output(
     output: &Path,
     write: impl FnOnce(&Output) -> anyhow::Result<()>,
@@ -460,10 +461,11 @@ pub struct Output {
 
 impl Output {
     pub fn new(path: &Path) -> Self {
-        // Write through a symbolic link, not over it.
-        let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        // Write through symbolic links, not over them.
+        let target = follow_links(path);
         // Pipes and devices cannot be replaced.
-        let replaceable = std::fs::metadata(&target).map_or(true, |m| m.is_file());
+        let replaceable =
+            !is_open(&target) && std::fs::metadata(&target).map_or(true, |m| m.is_file());
         let temporary = target.file_name().filter(|_| replaceable).map(|name| {
             let name = name.to_string_lossy();
             target.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
@@ -480,14 +482,20 @@ impl Output {
         self.temporary.is_some()
     }
 
-    /// Where to write.
-    fn path(&self) -> &Path {
-        self.temporary.as_ref().unwrap_or(&self.target)
+    pub fn create(&self) -> anyhow::Result<File> {
+        self.open()
+            .with_context(|| format!("creating output file '{}'", self.path.display()))
     }
 
-    pub fn create(&self) -> anyhow::Result<File> {
-        File::create(self.path())
-            .with_context(|| format!("creating output file '{}'", self.path.display()))
+    fn open(&self) -> std::io::Result<File> {
+        let Some(temporary) = &self.temporary else {
+            return File::create(&self.target);
+        };
+        // A write-protected file can be replaced, but should not be.
+        match File::options().write(true).open(&self.target) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => File::create(temporary),
+        }
     }
 
     pub fn commit(mut self) -> anyhow::Result<()> {
@@ -511,6 +519,25 @@ impl Drop for Output {
             let _ = std::fs::remove_file(temporary);
         }
     }
+}
+
+/// The file to which the symbolic links of `path` lead. It does not have to exist yet.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut target = path.to_owned();
+    // Links can lead in a circle. Linux gives up after 40 as well.
+    for _ in 0..40 {
+        match target.read_link() {
+            Ok(link) if !is_open(&target) => target.set_file_name(link),
+            _ => break,
+        }
+    }
+    target
+}
+
+/// Whether `path` stands for a device or for what is open already, such as `/dev/stdout`. The
+/// shell can have opened a file for that, to which other programs write as well.
+fn is_open(path: &Path) -> bool {
+    path.starts_with("/proc") || path.starts_with("/dev") && !path.starts_with("/dev/shm")
 }
 
 pub fn print_written(path: &Path, rows: Option<usize>) {
