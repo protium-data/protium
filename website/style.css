@@ -1,0 +1,119 @@
+/* Black on white, or white on black. Colour is only for the columns in the first figure: it has
+   the four visible lines of hydrogen. */
+@font-face { font-family: "B612"; src: url("fonts/b612-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap }
+@font-face { font-family: "B612"; src: url("fonts/b612-Bold.woff2") format("woff2"); font-weight: 700; font-display: swap }
+
+:root {
+  color-scheme: light dark;
+  --paper: #fff; --ink: #000; --muted: #565b67; --line: #cfd3db; --wash: #f1f2f5;
+  --glow: .17; --time: #b862e6; --cell: #2536c4; --radio: #0094ad; --position: #e0243f;
+  --code: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #000; --ink: #fff; --muted: #a7acb8; --line: #3a3e48; --wash: #17191e;
+    --glow: .32; --time: #be78e8; --cell: #4659e2; --radio: #00a3bd; --position: #f0485a;
+  }
+}
+
+* { box-sizing: border-box }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
+body {
+  margin: 0 auto; max-width: 1128px; padding: 0 24px;
+  background: var(--paper); color: var(--ink);
+  font: 400 1.0625rem/1.6 "B612", system-ui, sans-serif;
+}
+p, dl, .guides ul { max-width: 40rem }
+p { margin: 0 0 1em }
+h1 { max-width: 17em; margin: 0 0 .55em; font-size: clamp(1.9rem, 4.7vw, 3.1rem); line-height: 1.14; letter-spacing: -.015em; text-wrap: balance }
+h2 { max-width: 24em; margin: 0 0 .7em; font-size: clamp(1.35rem, 2.6vw, 1.75rem); line-height: 1.25; text-wrap: balance }
+a { color: inherit; text-underline-offset: .22em; text-decoration-thickness: 1px }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 3px solid var(--radio); outline-offset: 3px }
+code, pre { font-family: var(--code); font-size: .9em }
+pre { max-width: 46rem; margin: 0 0 1.2em; padding: 18px 20px; overflow-x: auto; background: var(--wash); line-height: 1.65 }
+pre code { font-size: .87rem }
+main > section, main > figure { margin: 0 0 clamp(64px, 9vw, 104px) }
+
+.top { display: flex; flex-wrap: wrap; gap: 8px 32px; align-items: center; justify-content: space-between; padding: 22px 0; margin-bottom: clamp(32px, 6vw, 72px) }
+.top a { text-decoration: none }
+.top nav { display: flex; flex-wrap: wrap; gap: 4px 24px; font-size: .94rem }
+.top nav a:hover { text-decoration: underline }
+.name { display: inline-flex; gap: 12px; align-items: center; font-size: 1.15rem; font-weight: 700 }
+
+main > .intro { margin-bottom: clamp(36px, 5vw, 56px) }
+
+/* Figures */
+figure { margin: 0 }
+figcaption { margin-bottom: 18px; font-weight: 700 }
+.drawing svg { display: block; overflow: visible }
+.drawing text { fill: var(--ink); font-size: 15px }
+.drawing .value, .drawing .tick { fill: var(--muted) }
+.drawing .tick { font-size: 13px }
+.readout { min-height: 3.2em; margin: 14px 0 10px }
+.plate { position: relative }
+.plate .csv { fill: var(--line) }
+.plate .row { stroke: var(--paper); stroke-width: 1 }
+[data-kind="time"] { --kind: var(--time) }
+[data-kind="cell and device"] { --kind: var(--cell) }
+[data-kind="radio signal"] { --kind: var(--radio) }
+[data-kind="position and motion"] { --kind: var(--position) }
+.plate .column, .plate .ray { fill: var(--kind); transition: opacity .12s }
+.plate .ray { opacity: var(--glow) }
+.plate .one { opacity: 0 }
+.plate .picked .column { opacity: .22 }
+.plate .picked .ray { opacity: .05 }
+.plate .picked .column.on { opacity: 1 }
+.plate .picked .one { opacity: .55 }
+.legend { display: grid; grid-template-columns: auto auto auto; gap: 5px 22px; width: max-content; margin: 0 0 24px; padding: 0; list-style: none; font-size: .94rem }
+.legend li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid }
+.legend li:not(.head) span:first-child::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 10px; background: var(--kind) }
+.legend span:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums }
+.legend .head { color: var(--muted) }
+
+.ratios .band { fill: var(--wash) }
+.ratios .mark { stroke: var(--ink); stroke-width: 2 }
+.ratios .picked .mark { opacity: .18 }
+.ratios .picked .mark.on { opacity: 1; stroke-width: 3 }
+.ratios .label { paint-order: stroke; stroke: var(--wash); stroke-width: 6 }
+.ratios .equal { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 6 4 }
+
+.file { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 24px 48px; margin: 28px 0 40px }
+.file .unread { fill: var(--line) }
+.file .read { fill: var(--ink) }
+.file .page { stroke: var(--paper); stroke-width: 1 }
+.file fieldset { margin: 0; padding: 0; border: 0 }
+.file legend { padding: 0; margin-bottom: 8px; font-weight: 700 }
+.file label { display: grid; grid-template-columns: 22px 1fr; padding: 9px 0; cursor: pointer }
+.file label code { overflow-wrap: anywhere }
+.file label span { grid-column: 2; color: var(--muted); font-size: .94rem }
+.file input { width: 16px; height: 16px; margin: 5px 0 0; accent-color: var(--ink) }
+
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 10px 28px; max-width: 46rem; margin: 0 0 1.4em }
+dt { font-weight: 700 }
+dd { margin: 0 }
+
+details { margin: 4px 0 1.6em }
+summary { width: max-content; cursor: pointer; text-decoration: underline; text-underline-offset: .22em; text-decoration-thickness: 1px }
+.scroll { overflow-x: auto; margin-top: 16px }
+table { border-collapse: collapse; font-size: .88rem; font-variant-numeric: tabular-nums }
+caption { padding: 8px 0; text-align: left; font-weight: 700 }
+th, td { padding: 5px 20px 5px 0; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap }
+th { font-weight: 700; vertical-align: bottom; white-space: normal }
+th:first-child, td:first-child, .second td:nth-child(2), .second th:nth-child(2) { text-align: left }
+
+.guides ul { margin: 0; padding: 0; list-style: none }
+.guides li { display: grid; grid-template-columns: 11rem 1fr; gap: 0 20px; padding: 6px 0 }
+footer { padding: 28px 0 56px; border-top: 1px solid var(--line); color: var(--muted); font-size: .92rem }
+
+@media (min-width: 760px) {
+  /* The free space next to the short file */
+  .plate .legend { position: absolute; right: 0; margin: 0 }
+}
+@media (max-width: 759px) {
+  .file { grid-template-columns: minmax(0, 1fr) }
+  dl { grid-template-columns: 1fr; gap: 0 }
+  dd { margin-bottom: 14px }
+  .guides li { grid-template-columns: 1fr; padding: 9px 0 }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important } }

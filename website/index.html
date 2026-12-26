@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Protium: small files for structured data</title>
+<meta name="description" content="Protium is a columnar file format for tables, with a command line program, a Rust library, a Python package and a DuckDB extension.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/b612-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="name" href="./"><img src="icon.svg" alt="" width="34" height="20">Protium</a>
+  <nav aria-label="Documents">
+    <a href="guide/PERFORMANCE.html">Performance</a>
+    <a href="guide/FORMAT.html">File format</a>
+    <a href="guide/CLI.html">Command line</a>
+    <a href="guide/LIBRARY.html">Library</a>
+    <a href="https://github.com/protium-data/protium">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<section class="intro">
+  <h1>Small files for structured data, queryable with SQL</h1>
+  <p>Protium is a columnar file format, <code>.protium</code>, with a command line program, a Rust
+  library, a Python package and a DuckDB extension.</p>
+</section>
+
+<figure id="plate" class="plate">
+  <figcaption>The same 100,000 rows of 5G measurements in three files, drawn to scale</figcaption>
+  <div class="drawing" tabindex="0" role="img" aria-label="{{plate_label}}"
+       data-hint="Point at a block, or press the arrow keys, to see its column."
+       data-touch="Touch a block to see its column."></div>
+  <p class="readout" aria-live="polite"></p>
+  <ul class="legend">
+    <li data-kind="time">time</li>
+    <li data-kind="cell and device">cell and device</li>
+    <li data-kind="radio signal">radio signal</li>
+    <li data-kind="position and motion">position and motion</li>
+  </ul>
+  <p>Every coloured block is a column of the table, as wide as its bytes. CSV stores rows, so it has
+  none. All three files are compressed with zstd, level 3. This is the table in the middle of the 11
+  in its data set. For all of them, Protium is {{smallest_saving}} to {{largest_saving}} smaller than
+  Parquet.</p>
+  <details>
+    <summary>The bytes of every column</summary>
+    {{columns}}
+  </details>
+</figure>
+
+<section class="start">
+  <h2>Try it on your own table</h2>
+  <pre><code>cargo install protium --locked --features cli,datafusion
+
+protium convert events.csv -o events.protium
+protium stats events.protium
+protium sql "SELECT count(*) FROM events" events.protium</code></pre>
+  <p>It reads CSV, JSON, Avro, Parquet and BER, and writes CSV, JSON, Avro and Parquet again. It runs
+  on Linux and macOS.</p>
+</section>
+
+<section id="performance">
+  <h2>Half the size of Parquet on measurements, and read in about the same time</h2>
+  <p>Every line is one table, with the same compressor in both files. Left of the dashed line, Protium
+  needs less than Parquet.</p>
+  <figure id="ratios" class="ratios">
+    <div class="drawing" tabindex="0" role="img" aria-label="{{ratios_label}}"
+         data-hint="Point at a line, or press the arrow keys, to see its table."
+         data-touch="Touch a line to see its table."></div>
+    <p class="readout" aria-live="polite"></p>
+    <details>
+      <summary>All numbers</summary>
+      {{sizes}}
+      {{speed}}
+    </details>
+  </figure>
+  <p>The measurements are 4G and 5G drive tests from five sources. ClickBench is a table of web
+  analytics, mostly texts and small whole numbers. There Protium saves less. Times are CPU times with
+  one thread on an Apple M1 Max.</p>
+  <p>The <a href="guide/PERFORMANCE.html">performance report</a> also compares Protium with Vortex, ORC,
+  Avro and CSV, and says where it loses. The <a href="guide/BENCHMARKS.html">benchmark guide</a> has the
+  data and the commands, so that you can check every number.</p>
+</section>
+
+<section id="format">
+  <h2>A query reads only the parts it needs</h2>
+  <p>This is a file with one million rows and 105 columns of ClickBench, drawn to scale. Every band is
+  a stripe, every column is as wide as its bytes, and the thin rows are pages. Choose a query to see
+  what it reads.</p>
+  <figure id="file" class="file">
+    <div class="drawing" role="img" aria-label="A file with eight stripes. Every stripe has all columns, and every column is cut into pages."></div>
+    <fieldset>
+      <legend>Queries</legend>
+      {{queries}}
+    </fieldset>
+  </figure>
+  <dl>
+    <dt>Stripe</dt>
+    <dd>131,072 rows. Every stripe can be read alone, so threads can work on different ones, and a
+    query can leave out those that cannot match.</dd>
+    <dt>Page</dt>
+    <dd>16,384 rows of one column. A single row is read without the rest of the stripe.</dd>
+    <dt>Encodings</dt>
+    <dd>Every column has its own, for its type or chosen by measuring. Decimal numbers are stored as
+    digits, repeated texts once.</dd>
+    <dt>Statistics</dt>
+    <dd>The smallest and the largest value of every column in every stripe, and the values themselves
+    if there are few.</dd>
+    <dt>Footer</dt>
+    <dd>Says where everything is. It is written last, so a file can also be written to a pipe.</dd>
+    <dt>Checksums</dt>
+    <dd>Cover the schema, the statistics, the footer and every page. Damaged data is an error and never
+    a wrong value.</dd>
+  </dl>
+  <p>The <a href="guide/FORMAT.html">description of the format</a> has every byte. A second reader, in
+  Python, was written from this text alone.</p>
+</section>
+
+<section class="guides">
+  <h2>Guides</h2>
+  <ul>
+    <li><a href="guide/CLI.html">Command line</a> <span>Convert files, make schemas, run SQL</span></li>
+    <li><a href="guide/LIBRARY.html">Rust library</a> <span>Complete programs, and how to add a coder</span></li>
+    <li><a href="https://github.com/protium-data/protium/blob/main/python/README.md">Python package</a> <span>pyarrow tables and pandas data frames</span></li>
+    <li><a href="https://github.com/protium-data/protium/blob/main/duckdb/README.md">DuckDB extension</a> <span><code>read_protium</code> for DuckDB 2.0</span></li>
+    <li><a href="guide/PERFORMANCE.html">Performance report</a> <span>Size, speed and memory</span></li>
+    <li><a href="guide/BENCHMARKS.html">Benchmark guide</a> <span>Measure all of it yourself</span></li>
+    <li><a href="guide/FORMAT.html">File format</a> <span>Every byte of a file</span></li>
+    <li><a href="https://docs.rs/protium">docs.rs</a> <span>Every function of the library</span></li>
+  </ul>
+</section>
+</main>
+
+<footer>
+  <p>Protium is not at version 1.0 yet, and its file format may change until then. Keep the originals of
+  your data for now. MIT license.</p>
+  <p>Protium is hydrogen-1, the lightest atom. The logo has the four lines that hydrogen shows in visible
+  light. Data: <a href="https://doi.org/10.17877/TUDODATA-2026-T6MYPO">DoNext</a>, TU Dortmund,
+  CC BY 4.0, and <a href="https://github.com/ClickHouse/ClickBench">ClickBench</a>.</p>
+</footer>
+<script type="application/json" id="clickbench">{{clickbench}}</script>
+<script src="figures.js"></script>
+</body>
+</html>

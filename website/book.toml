@@ -1,0 +1,11 @@
+[book]
+title = "Protium"
+language = "en"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+smart-punctuation = false
+additional-css = ["book.css"]
+additional-js = ["book.js"]
+git-repository-url = "https://github.com/protium-data/protium"

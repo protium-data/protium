@@ -20,6 +20,7 @@ exclude = [
     "/python/",
     "/scripts/",
     "/tests/measurements.rs",
+    "/website/",
 ]
 
 # docs.rs shows the optional modules too.
