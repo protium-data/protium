@@ -380,7 +380,19 @@ impl TableProvider for ProtiumTableProvider {
                 }
             }
         }
-        let stripes = (0..self.stripe_count).filter(|&stripe| keep[stripe]);
+        let mut stripes: Vec<usize> = (0..self.stripe_count).filter(|&i| keep[i]).collect();
+
+        // DataFusion removes rows after the scan if there is a filter. Otherwise, the first
+        // stripes with enough rows will do.
+        let limit = limit.filter(|_| filters.is_empty());
+        if let Some(limit) = limit {
+            let mut rows = 0;
+            let enough = stripes.iter().position(|&stripe| {
+                rows += self.metadata.stripe_rows(stripe);
+                rows >= limit as u64
+            });
+            stripes.truncate(enough.map_or(stripes.len(), |last| last + 1));
+        }
 
         // Only the statistics of the columns that the query needs are read.
         let statistics = match projection {
@@ -392,7 +404,7 @@ impl TableProvider for ProtiumTableProvider {
             self.metadata.clone(),
             Arc::clone(table),
             projection,
-            stripes.collect(),
+            stripes,
             statistics,
         )?
         .with_conditions(self.in_best_order(conditions))

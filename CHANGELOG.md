@@ -36,6 +36,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Files with few rows are smaller: by half with 100 or 200 rows, and by 5 % with 1,000 rows (medians
   of 11 5G tables). The different values of a column are stored for filters only if there are 16
   rows for each. Files with many rows stay the same.
+- SQL: a query with `LIMIT` and without a filter reads only the first stripes with enough rows. For
+  five rows of a table with 105 columns it needs a quarter of the CPU time, on a server with 96
+  threads.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
 - The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not supported.
 - The README is short. [`docs/CLI.md`](docs/CLI.md) describes the program, and

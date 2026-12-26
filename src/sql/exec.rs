@@ -50,11 +50,11 @@ pub struct ProtiumExec {
     /// The columns to read, and their fields.
     columns: Vec<usize>,
     schema: SchemaRef,
-    /// The stripes to read: all others cannot have matching rows.
+    /// The stripes to read. The others cannot have matching rows, or a limit does not need them.
     stripes: Vec<usize>,
     /// Which of `stripes` every partition reads.
     partitions: Vec<Range<usize>>,
-    /// No partition returns more rows than this.
+    /// No partition returns more rows than this. There are no conditions then.
     limit: Option<usize>,
     /// Pages where no row meets these are left out.
     conditions: Vec<Condition>,
@@ -148,7 +148,7 @@ impl ProtiumExec {
     }
 
     /// The stripes that are read, counted from 0. Statistics and filters show that the
-    /// others have no matching rows.
+    /// others have no matching rows, or a limit does not need them.
     pub fn stripes(&self) -> &[usize] {
         &self.stripes
     }
@@ -278,11 +278,8 @@ impl Stripes {
         let file = File::open(&scan.path)?;
         let mut reader = ProtiumReader::from_metadata(file, scan.metadata.clone())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let mut rows = scan.metadata.stripe_rows(stripe) as usize;
-        // The limit does not count rows that DataFusion removes later.
-        if scan.conditions.is_empty() {
-            rows = rows.min(self.missing);
-        }
+        let rows = scan.metadata.stripe_rows(stripe) as usize;
+        let rows = rows.min(self.missing);
         let (batch, skipped) = read_matches(
             &mut reader,
             (stripe, rows),
@@ -291,9 +288,7 @@ impl Stripes {
             &scan.columns,
             &scan.schema,
         )?;
-        if scan.conditions.is_empty() {
-            self.missing -= batch.num_rows();
-        }
+        self.missing -= batch.num_rows();
         self.output_rows.add(batch.num_rows());
         self.pages_skipped.add(skipped);
         Ok(batch)
