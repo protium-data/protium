@@ -813,9 +813,10 @@ fn convert_column(
                                 | T::Duration { .. }
                         )
                     };
-                    // The numbers mean something else as another kind of time, and
-                    // nothing as text.
-                    !(time(from) && (time(to) || matches!(to, T::Utf8)))
+                    // The numbers of a time mean something else as another kind of time,
+                    // and nothing as text. The digits of a number are not those of bytes.
+                    let other_time = time(from) && (time(to) || matches!(to, T::Utf8));
+                    !other_time && !matches!(to, T::Binary)
                 })
                 .with_context(|| format!("cannot convert {from:?} to {to:?}"))?;
             strings_to_logical_column(&strings, to, &[])?
@@ -1577,17 +1578,14 @@ fn json_value_to_string(v: &serde_json::Value) -> String {
     }
 }
 
-/// Hex-decode a lowercase hex string to bytes.
-fn hex_decode(s: &str) -> anyhow::Result<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        bail!("hex string has odd length: {s:?}");
-    }
-    (0..s.len() / 2)
-        .map(|i| {
-            u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-                .with_context(|| format!("invalid hex byte at position {}", 2 * i))
-        })
-        .collect()
+/// The bytes for hexadecimal digits, two for each byte. `None` if `s` has anything else.
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let (pairs, rest) = s.as_bytes().as_chunks();
+    let bytes = pairs
+        .iter()
+        .map(|&[high, low]| Some((digit(high)? << 4 | digit(low)?) as u8));
+    bytes.collect::<Option<_>>().filter(|_| rest.is_empty())
 }
 
 /// Parse a JSON string into top-level objects (array or NDJSON).
@@ -1635,7 +1633,7 @@ fn parse_json_records(
 /// Only flat types are supported:
 /// - `Primitive { data_type }`
 /// - `Utf8`
-/// - `Binary`
+/// - `Binary`, as hexadecimal digits
 /// - `Bool`
 /// - `Decimal128`, `Decimal256`, `Date`, `Datetime`, `Time`, `Duration`, `Uuid`
 /// - `Dictionary` and `Nullable` of these
@@ -1653,7 +1651,15 @@ pub fn strings_to_logical_column(
             Ok(LogicalColumn::Primitive(cd))
         }
         LogicalType::Utf8 => Ok(LogicalColumn::Utf8(values.clone())),
-        LogicalType::Binary => Ok(LogicalColumn::Binary(values.clone().into())),
+        LogicalType::Binary => {
+            let blobs = values.iter().enumerate().map(|(i, s)| {
+                hex_decode(s)
+                    .with_context(|| format!("row {i}: {s:?} is not in hexadecimal digits"))
+            });
+            Ok(LogicalColumn::binary(
+                blobs.collect::<anyhow::Result<Vec<_>>>()?,
+            )?)
+        }
         LogicalType::Nullable { inner } => match inner.as_ref() {
             // Nullable<Dictionary<T>>: the optimizer can promote the inner of a
             // nullable column. Load as Nullable<T> (T = the dict's inner), then

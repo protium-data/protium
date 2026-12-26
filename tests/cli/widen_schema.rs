@@ -582,6 +582,32 @@ fn decimals_of_typed_files_fit_or_stay() {
     }
 }
 
+/// As in exported files.
+#[test]
+fn bytes_are_hexadecimal_digits_in_text_files() {
+    let bytes = LogicalType::Binary;
+    let cases = [
+        (bytes.clone(), "\"00ff\"", Some("00ff")),
+        (bytes.clone(), "\"00FF\"", Some("00ff")),
+        (bytes.clone(), "\"abc\"", None),
+        (bytes.clone(), "\"xyz!\"", None),
+        (bytes.clone(), "\"+f\"", None),
+        (bytes.clone(), "\"aéb\"", None),
+    ];
+    check_values("csv", &cases);
+    check_values("json", &cases);
+    check_nested_values(&cases);
+
+    // The texts of files with types have the bytes themselves, and numbers have none.
+    let cases = [
+        (bytes.clone(), "\"00ff\"", Some("30306666")),
+        (bytes.clone(), "12", None),
+        (bytes, "true", None),
+    ];
+    check_values("parquet", &cases);
+    check_values("avro", &cases);
+}
+
 /// Files that say which types they have can have dates as numbers of days, or of
 /// milliseconds.
 #[test]

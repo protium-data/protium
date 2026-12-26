@@ -1,5 +1,5 @@
-//! Export of decimals, dates and times, whose text depends on the unit or scale
-//! in the schema, and import of the exported files.
+//! Export of bytes, and of decimals, dates and times, whose text depends on the unit or
+//! scale in the schema, and import of the exported files.
 #![cfg(feature = "cli")]
 
 use std::collections::HashMap;
@@ -172,6 +172,12 @@ fn flat_columns() -> Vec<(&'static str, LogicalType, LogicalColumn, [&'static st
                 "-9999999999999999999999999999999999999999999999999999999999999999999999999.999",
                 "-0.005",
             ],
+        ),
+        (
+            "bytes",
+            LogicalType::Binary,
+            LogicalColumn::binary([&b"\x00\xff"[..], b"Az9", b"\n"]).unwrap(),
+            ["00ff", "417a39", "0a"],
         ),
         (
             "uuid",
