@@ -49,9 +49,15 @@ pub fn schema_to_arrow(schema: &Schema) -> Result<ArrowSchema> {
 }
 
 /// The Arrow field for a column, struct field, list item or the like.
-pub(super) fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> Result<ArrowField> {
-    let field = ArrowField::new(name, logical_type_to_arrow(lt)?, allows_nulls(lt));
-    Ok(field.with_metadata(metadata(lt)))
+fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> Result<ArrowField> {
+    Ok(arrow_field(name, lt, logical_type_to_arrow(lt)?))
+}
+
+/// The field for values of type `lt` in arrays of type `data_type`, which can have plain types
+/// where `lt` has dictionaries.
+pub(super) fn arrow_field(name: &str, lt: &LogicalType, data_type: ArrowDataType) -> ArrowField {
+    let metadata = metadata(&data_type);
+    ArrowField::new(name, data_type, allows_nulls(lt)).with_metadata(metadata)
 }
 
 /// The variants of a union with their numbers, which are 0 to 127 in Arrow.
@@ -70,16 +76,13 @@ pub(super) fn union_fields(variants: Vec<ArrowField>) -> Result<UnionFields> {
 /// The number of bytes of a UUID in Arrow.
 const UUID_BYTES: i32 = 16;
 
-fn uuid_metadata() -> HashMap<String, String> {
-    HashMap::from([(EXTENSION_TYPE_NAME_KEY.into(), UUID_EXTENSION.into())])
-}
-
 /// Arrow marks UUIDs in the metadata of the field. It has no mark for
 /// dictionaries of UUIDs.
-fn metadata(lt: &LogicalType) -> HashMap<String, String> {
-    match lt {
-        LogicalType::Nullable { inner } => metadata(inner),
-        LogicalType::Uuid => uuid_metadata(),
+fn metadata(data_type: &ArrowDataType) -> HashMap<String, String> {
+    match data_type {
+        ArrowDataType::FixedSizeBinary(UUID_BYTES) => {
+            HashMap::from([(EXTENSION_TYPE_NAME_KEY.into(), UUID_EXTENSION.into())])
+        }
         _ => HashMap::new(),
     }
 }
@@ -120,12 +123,10 @@ pub fn decode_dictionaries(
         decode: impl Fn(&ArrowDataType) -> bool + Copy,
     ) -> Arc<ArrowField> {
         let plain = plain_type(field.data_type(), decode);
-        let field = field.as_ref().clone();
-        Arc::new(if plain == ArrowDataType::FixedSizeBinary(UUID_BYTES) {
-            field.with_data_type(plain).with_metadata(uuid_metadata())
-        } else {
-            field.with_data_type(plain)
-        })
+        let mut all = field.metadata().clone();
+        all.extend(metadata(&plain));
+        let field = field.as_ref().clone().with_data_type(plain);
+        Arc::new(field.with_metadata(all))
     }
     fn plain_type(
         data_type: &ArrowDataType,

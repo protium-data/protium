@@ -17,7 +17,9 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, UnionFields};
 use arrow::record_batch::RecordBatch;
 
-use protium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array};
+use protium::arrow::{
+    from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array, to_arrow_array_as,
+};
 use protium::core::coder::DataType as HDataType;
 use protium::schema::encodings::default_encodings;
 use protium::{
@@ -706,6 +708,116 @@ fn null_dictionary_values_survive() {
         }),
     };
     assert_eq!(from_arrow_array(&array, &lt).unwrap(), expected);
+}
+
+/// Python and SQL get the values that a dictionary stands for. The rows are null, UUID 8, 9,
+/// null and 8, and the first entry of the dictionary is another one.
+#[test]
+fn nulls_stay_null_without_the_dictionary_at_any_depth() {
+    use LogicalColumn as C;
+    use LogicalType as T;
+    let nullable = |inner| T::Nullable {
+        inner: Box::new(inner),
+    };
+    let dictionary = |inner| T::Dictionary {
+        inner: Box::new(inner),
+    };
+    let rows = |value| C::Nullable {
+        present: vec![false, true, true, false, true],
+        value: Box::new(value),
+    };
+    let entries = |entries, indices: &[u32]| C::Dictionary {
+        dictionary: Box::new(entries),
+        indices: indices.to_vec(),
+    };
+    let stored = rows(entries(C::Uuid(vec![7, 8, 9]), &[1, 2, 1]));
+    let plain = rows(C::Uuid(vec![8, 9, 8]));
+    // What is around the rows.
+    let list = |rows| C::List {
+        offsets: vec![0, 2, 5],
+        values: Box::new(rows),
+    };
+    let map = |rows| C::Map {
+        offsets: vec![0, 1, 5],
+        keys: Box::new(C::utf8(["a", "b", "c", "d", "e"]).unwrap()),
+        values: Box::new(rows),
+    };
+    let record = |rows| C::Struct {
+        fields: vec![("a".into(), rows)],
+    };
+    let list_type = |inner| T::List {
+        inner: Box::new(inner),
+    };
+    let map_type = |value| T::Map {
+        key: Box::new(T::Utf8),
+        value: Box::new(value),
+    };
+    let record_type = |a| T::Struct {
+        fields: vec![FieldSpec::new("a", a, vec![])],
+    };
+    let twice = |rows| C::Nullable {
+        present: vec![true; 5],
+        value: Box::new(rows),
+    };
+    let last_first = |rows| entries(record(rows), &[4, 3, 2, 1, 0]);
+    let of = |ty: &dyn Fn(T) -> T| (ty(nullable(dictionary(T::Uuid))), ty(nullable(T::Uuid)));
+    let reversed = C::Nullable {
+        present: vec![true, false, true, true, false],
+        value: Box::new(C::Uuid(vec![8, 9, 8])),
+    };
+    let cases = [
+        (stored.clone(), plain.clone(), of(&|ty| ty)),
+        (twice(stored.clone()), twice(plain.clone()), of(&nullable)),
+        (list(stored.clone()), list(plain.clone()), of(&list_type)),
+        (map(stored.clone()), map(plain.clone()), of(&map_type)),
+        (record(stored.clone()), record(plain), of(&record_type)),
+        (
+            last_first(stored),
+            record(reversed),
+            (
+                dictionary(record_type(nullable(dictionary(T::Uuid)))),
+                record_type(nullable(T::Uuid)),
+            ),
+        ),
+    ];
+    for (stored, plain, (lt, plain_type)) in cases {
+        let expected = to_arrow_array(plain, &plain_type).unwrap();
+        let array = to_arrow_array_as(stored, &lt, expected.data_type()).unwrap();
+        assert_eq!(&array, &expected, "{lt:?}");
+    }
+
+    // Unions have no nulls in Arrow, only dictionaries of them.
+    let union = |flags: &[bool]| C::Union {
+        tags: vec![0; flags.len()],
+        variants: vec![("a".into(), C::Bool(flags.to_vec()))],
+    };
+    let union_type = T::Union {
+        variants: vec![("a".into(), T::Bool)],
+    };
+    let expected = to_arrow_array(union(&[true, false, false]), &union_type).unwrap();
+    let stored = entries(union(&[true, false]), &[0, 1, 1]);
+    let lt = dictionary(union_type);
+    let array = to_arrow_array_as(stored.clone(), &lt, expected.data_type()).unwrap();
+    assert_eq!(&array, &expected);
+
+    // Only the outer one of two dictionaries is replaced.
+    let texts = |indices: &[u32]| C::Union {
+        tags: vec![0; indices.len()],
+        variants: vec![("a".into(), entries(C::utf8(["x", "y"]).unwrap(), indices))],
+    };
+    let texts_type = T::Union {
+        variants: vec![("a".into(), dictionary(T::Utf8))],
+    };
+    let expected = to_arrow_array(texts(&[1, 0, 0]), &texts_type).unwrap();
+    let twice = entries(texts(&[0, 1]), &[1, 0, 0]);
+    let array = to_arrow_array_as(twice, &dictionary(texts_type), expected.data_type()).unwrap();
+    assert_eq!(&array, &expected);
+
+    let (stored, lt) = (rows(stored), nullable(lt));
+    let array = to_arrow_array(stored.clone(), &lt).unwrap();
+    assert_eq!(array.null_count(), 2);
+    let error = to_arrow_array_as(stored, &lt, expected.data_type()).unwrap_err();
+    assert!(error.to_string().contains("unions cannot be null"));
 }
 
 /// Arrow keeps a value, usually 0 or "", in the place of a null. Writing it would

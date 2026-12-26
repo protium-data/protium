@@ -264,6 +264,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   `PhysicalColumnStats::exact_min` could be wrong, and queries skipped less than they can.
 - SQL: filters with an escaped wildcard, such as `name LIKE '100\%'` or `starts_with(name, '100%')`,
   left out rows, because stripes were skipped that have matching ones.
+- Python and SQL: nulls of a dictionary of UUIDs inside of a list, struct or map, or of two
+  `Nullable` types, had the value of its first entry. Such columns come from Arrow. Nulls of a
+  dictionary of unions are an error now, because Arrow has none for unions.
 
 ## [0.1.0] - 2026-12-25
 
