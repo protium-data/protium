@@ -48,6 +48,20 @@ mod row_view;
 #[cfg(any(feature = "schema-csv", feature = "schema-json"))]
 mod text;
 
+/// The type of records with these fields. Without any it is a map of texts, because a
+/// struct knows how many rows it has only from its fields.
+#[cfg(any(feature = "schema-avro", feature = "schema-json"))]
+fn record_type(fields: Vec<crate::FieldSpec>) -> crate::LogicalType {
+    use crate::LogicalType::{Map, Struct, Utf8};
+    if fields.is_empty() {
+        return Map {
+            key: Box::new(Utf8),
+            value: Box::new(Utf8),
+        };
+    }
+    Struct { fields }
+}
+
 /// Avro `.avsc` → Protium [`crate::Schema`] parser.
 ///
 /// Feature flag: `schema-avro` (default).

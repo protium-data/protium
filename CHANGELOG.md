@@ -51,9 +51,32 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   and it is an error if that would change a value.
 - Python: with pyarrow 14 and 15, `write_table` failed with an `AttributeError`. The package
   needs pyarrow 16 or later, and says so if it finds an older one.
+- Exports to Avro wrote unsigned 64-bit numbers above 9223372036854775807 as negative ones.
+  Avro has no type for them, so they are an error now, with the column and the row.
+- Avro files with a `duration` can be converted. It becomes its 12 bytes, because Protium has no
+  type for months, days and milliseconds in one value.
+- Avro decimals with more than 128 bits are an error if their type has 38 digits or fewer. The
+  first digits were lost without a message.
 - ASN.1: records with a `CHOICE` that has alternatives after `...` could not be exported to
   Parquet, because these alternatives were nullable in the schema. They never are now, so
   such schemas are different from before.
+- Avro fields with null and several other types can be exported, and imported whatever the
+  types and wherever null is among them. With `["null","int","long"]`, for example, long values
+  were imported as wrong `int` values.
+- Avro files can use a type with a namespace in several places. This failed with "unknown Avro
+  named type".
+- Data with several structs of the same name in different places, such as `a.pos` and `b.pos`,
+  can be exported to Avro.
+- An export to Avro stops before it writes anything if Avro cannot have a column, such as
+  `LTE band` because of its name. The message names the column and the reason, and says which
+  format to use instead.
+- Times keep their type in Avro. `timestamp-*` fields are imported as times in UTC, as from
+  Parquet, and `local-timestamp-*` fields as times without a time zone, nanoseconds included.
+  Exports tell the two apart as well, write seconds as milliseconds, and dates in milliseconds
+  as dates; before, these were plain numbers. Files with `timestamp-*` fields get a new schema
+  hash, because the time zone is a part of the schema.
+- Converting an Avro file with maps twice gives the same bytes. The entries of a map were in
+  another order in every run.
 - Files with more than 40 structs inside of each other could be written but not opened: "json
   error: recursion limit exceeded". The limit is 64 levels of types, as documented.
 - `protium slice` emptied its output before it read the input. If both were the same file, the
