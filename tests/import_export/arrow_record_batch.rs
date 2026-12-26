@@ -18,7 +18,8 @@ use arrow::datatypes::{DataType, Field, Fields, UnionFields};
 use arrow::record_batch::RecordBatch;
 
 use protium::arrow::{
-    from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array, to_arrow_array_as,
+    decode_dictionaries, from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array,
+    to_arrow_array_as,
 };
 use protium::core::coder::DataType as HDataType;
 use protium::schema::encodings::default_encodings;
@@ -848,7 +849,23 @@ fn nulls_stay_null_without_the_dictionary_at_any_depth() {
     };
     let expected = to_arrow_array(texts(&[1, 0, 0]), &texts_type).unwrap();
     let twice = entries(texts(&[0, 1]), &[1, 0, 0]);
-    let array = to_arrow_array_as(twice, &dictionary(texts_type), expected.data_type()).unwrap();
+    let twice_type = dictionary(texts_type);
+    let array = to_arrow_array_as(twice.clone(), &twice_type, expected.data_type()).unwrap();
+    assert_eq!(&array, &expected);
+
+    // Readers that ask for no dictionaries get none.
+    let schema = Schema::new(vec![ColumnSpec::new("u", twice_type.clone(), vec![])]);
+    let plain = decode_dictionaries(&schema_to_arrow(&schema).unwrap(), |_| true);
+    let array = to_arrow_array_as(twice, &twice_type, plain.field(0).data_type()).unwrap();
+    let plain_type = T::Union {
+        variants: vec![("a".into(), T::Utf8)],
+    };
+    let plain = C::Union {
+        tags: vec![0; 3],
+        variants: vec![("a".into(), C::utf8(["y", "x", "x"]).unwrap())],
+    };
+    let expected = to_arrow_array(plain, &plain_type).unwrap();
+    assert_eq!(array.data_type(), expected.data_type());
     assert_eq!(&array, &expected);
 
     let (stored, lt) = (rows(stored), nullable(lt));
@@ -1031,7 +1048,7 @@ fn unions_can_have_any_type_numbers() {
 /// Every way to split the work gives the same batches.
 #[test]
 fn batches_read_on_several_threads() {
-    use protium::arrow::{decode_dictionaries, read_batches};
+    use protium::arrow::read_batches;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let schema = Schema::new(vec![

@@ -141,6 +141,10 @@ pub fn decode_dictionaries(
             ArrowDataType::Struct(fields) => {
                 ArrowDataType::Struct(fields.iter().map(|f| plain_field(f, decode)).collect())
             }
+            ArrowDataType::Union(variants, mode) => {
+                let variants = variants.iter().map(|(id, f)| (id, plain_field(f, decode)));
+                ArrowDataType::Union(variants.collect(), *mode)
+            }
             other => other.clone(),
         }
     }

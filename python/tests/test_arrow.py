@@ -320,7 +320,11 @@ def test_optimizer_dictionary_columns(tmp_path):
     gets back the column type they wrote."""
     n = 5000
     cells = [f"cell-{i % 7}-with-a-long-common-name" for i in range(n)]
+    codes = pa.array([i % 2 for i in range(n)], pa.int8())
+    offsets = pa.array([i // 2 for i in range(n)], pa.int32())
+    variants = [pa.array(cells[:n // 2]), pa.array(range(n // 2))]
     tab = pa.table({
+        "union": pa.UnionArray.from_dense(codes, offsets, variants, ["cell", "n"]),
         "cell": pa.array(cells),
         "nullable": pa.array([None if i % 5 == 0 else c for i, c in enumerate(cells)]),
         "nested": pa.array([[{"cell": c}] * (i % 3) for i, c in enumerate(cells)]),
