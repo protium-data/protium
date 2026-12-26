@@ -6,6 +6,7 @@
 #![cfg(feature = "cli")]
 
 use std::fs;
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use assert_cmd::Command;
@@ -14,7 +15,7 @@ use tempfile::{NamedTempFile, TempDir};
 
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType,
-    ProtiumWriter, Schema,
+    ProtiumReader, ProtiumWriter, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -541,6 +542,23 @@ fn sql_prints_the_message_of_an_error_once() {
         assert!(!error.contains("ProtiumTableProvider"), "{error}");
         assert!(!error.contains("ParserError"), "{error}");
     }
+}
+
+/// A query can read several files.
+#[test]
+fn sql_names_the_damaged_file() {
+    let dir = TempDir::new().unwrap();
+    let good = copy_to_named(&write_id_file(5), &dir, "good.protium");
+    let mut file = fs::read(&good).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let (body, ..) = reader.region_sizes();
+    file[body as usize] ^= 1;
+    fs::write(dir.path().join("bad.protium"), &file).unwrap();
+    let query = "SELECT id FROM good UNION ALL SELECT id FROM bad";
+    let error = error_from(&dir, query, &["good.protium", "bad.protium"]);
+    assert!(error.contains("'bad.protium'"), "{error}");
+    assert!(error.contains("CRC32C mismatch"), "{error}");
+    assert!(!error.contains("good.protium"), "{error}");
 }
 
 /// `sql` has no option for a catalog, so the message says what to do instead.

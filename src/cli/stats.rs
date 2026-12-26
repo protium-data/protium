@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+use anyhow::Context;
 use protium::{ColumnSpec, LogicalType, MinMaxValue, ProtiumReader};
 
 use super::stdout::print;
@@ -31,9 +32,10 @@ pub fn run(
     let mut reader = super::reader::open(path, catalog_dir)?;
 
     // Gather structural metadata. This does not read any column data.
-    let bloom_filter_bytes = reader.bloom_filter_bytes()?;
-    let shared_bytes = reader.shared_bytes()?;
-    let col_byte_sizes = reader.column_byte_sizes()?;
+    let reading = || format!("reading '{}'", path.display());
+    let bloom_filter_bytes = reader.bloom_filter_bytes().with_context(reading)?;
+    let shared_bytes = reader.shared_bytes().with_context(reading)?;
+    let col_byte_sizes = reader.column_byte_sizes().with_context(reading)?;
     let meta = FileMeta {
         path: path.display().to_string(),
         format_version: reader.version_str().to_string(),

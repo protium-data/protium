@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -12,7 +13,7 @@ use predicates::prelude::*;
 use protium::schema::encodings::default_encodings;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, I256,
-    LogicalColumn, LogicalType, ProtiumWriter, Schema, TimeUnit, f16, parse_uuid,
+    LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter, Schema, TimeUnit, f16, parse_uuid,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1017,4 +1018,29 @@ fn stats_counts_the_rows_that_are_not_null() {
             }
         }
     }
+}
+
+/// Wherever the metadata is damaged. Damage in what `stats` does not need is no error.
+#[test]
+fn stats_names_the_damaged_file() {
+    let dir = TempDir::new().unwrap();
+    let column = ("id", primitive(DataType::I64), vec![i64s([1, 2])]);
+    let [path, _] = write_both(&dir, vec![column]);
+    let file = std::fs::read(&path).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let (header, body, _) = reader.region_sizes();
+    let name = path.to_str().unwrap();
+    let mut errors = 0;
+    for at in (header + body) as usize..file.len() {
+        let mut changed = file.clone();
+        changed[at] ^= 1;
+        std::fs::write(&path, changed).unwrap();
+        let out = protium_cmd().arg("stats").arg(&path).output().unwrap();
+        if !out.status.success() {
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(error.contains(name), "byte {at}: {error}");
+            errors += 1;
+        }
+    }
+    assert!(errors > 0);
 }
