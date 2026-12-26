@@ -899,7 +899,11 @@ pub fn write_avro_data<P: AsRef<Path>>(
     let codec = Codec::Deflate(DeflateSettings::default());
     let mut writer = AvroWriter::with_codec(&avro_schema, file, codec);
 
-    let row_count = column_row_count(columns, schema);
+    let row_count = schema
+        .columns
+        .first()
+        .and_then(|spec| columns.get(&spec.name))
+        .map_or(0, LogicalColumn::row_count);
     let views = schema
         .columns
         .iter()
@@ -1994,57 +1998,6 @@ fn avro_value_to_map_key(val: &apache_avro::types::Value) -> Result<String> {
     }
 }
 
-fn column_row_count(columns: &HashMap<String, LogicalColumn>, schema: &Schema) -> usize {
-    let first_col = schema
-        .columns
-        .first()
-        .and_then(|spec| columns.get(&spec.name));
-    match first_col {
-        None => 0,
-        Some(lc) => logical_column_row_count(lc),
-    }
-}
-
-fn logical_column_row_count(lc: &LogicalColumn) -> usize {
-    match lc {
-        LogicalColumn::Primitive(cd) => match cd {
-            ColumnData::I8(v) => v.len(),
-            ColumnData::I16(v) => v.len(),
-            ColumnData::I32(v) => v.len(),
-            ColumnData::I64(v) => v.len(),
-            ColumnData::U8(v) => v.len(),
-            ColumnData::U16(v) => v.len(),
-            ColumnData::U32(v) => v.len(),
-            ColumnData::U64(v) => v.len(),
-            ColumnData::F16(v) => v.len(),
-            ColumnData::F32(v) => v.len(),
-            ColumnData::F64(v) => v.len(),
-            ColumnData::Bytes(v) => v.len(),
-        },
-        LogicalColumn::Utf8(v) => v.len(),
-        LogicalColumn::Binary(v) => v.len(),
-        LogicalColumn::List { offsets, .. } | LogicalColumn::Map { offsets, .. } => {
-            offsets.len().saturating_sub(1)
-        }
-        LogicalColumn::Dictionary { indices, .. } => indices.len(),
-        LogicalColumn::Nullable { present, .. } => present.len(),
-        LogicalColumn::Struct { fields } => fields
-            .first()
-            .map(|(_, lc)| logical_column_row_count(lc))
-            .unwrap_or(0),
-        LogicalColumn::Union { tags, .. } => tags.len(),
-        LogicalColumn::Bool(v) => v.len(),
-        LogicalColumn::Decimal128 { values } => values.len(),
-        LogicalColumn::Date32 { values } => values.len(),
-        LogicalColumn::Date64 { values } => values.len(),
-        LogicalColumn::Datetime { values }
-        | LogicalColumn::Time { values }
-        | LogicalColumn::Duration { values } => values.len(),
-        LogicalColumn::Decimal256 { values } => values.len(),
-        LogicalColumn::Uuid(v) => v.len(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Unit tests for read_avro_data / write_avro_data
 // ---------------------------------------------------------------------------
@@ -2201,6 +2154,37 @@ mod data_tests {
             }
             other => panic!("expected Struct, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rows_are_written_when_the_first_field_has_no_fields() {
+        let number = LogicalType::Primitive {
+            data_type: DataType::I64,
+        };
+        let empty = LogicalType::Struct { fields: vec![] };
+        let lt = LogicalType::Struct {
+            fields: vec![
+                FieldSpec::new("empty", empty, vec![]),
+                FieldSpec::new("n", number.clone(), default_encodings(&number)),
+            ],
+        };
+        let schema = mk_schema(vec![ColumnSpec::new("s", lt, vec![])]);
+        let column = LogicalColumn::Struct {
+            fields: vec![
+                ("empty".into(), LogicalColumn::Struct { fields: vec![] }),
+                (
+                    "n".into(),
+                    LogicalColumn::Primitive(ColumnData::I64(vec![1, 2])),
+                ),
+            ],
+        };
+        let columns = HashMap::from([("s".to_string(), column.clone())]);
+
+        let tmp = NamedTempFile::new().unwrap();
+        write_avro_data(tmp.path(), &schema, &columns).expect("write failed");
+
+        let (_, read) = read_avro_data(tmp.path()).expect("read failed");
+        assert_eq!(read["s"], column);
     }
 
     // 4. Round-trip array: List<I64>
