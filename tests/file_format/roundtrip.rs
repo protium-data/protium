@@ -1812,3 +1812,41 @@ fn verify_column_notices_every_changed_byte() {
         assert_eq!(unnoticed, [0; 0], "of {} bytes", file.len());
     }
 }
+
+/// Sets of distinct values are stored in blocks of 32 KiB or more. The last block here is only
+/// about a column with Bloom filters, and reading these does not need it.
+#[test]
+fn verify_column_reads_the_value_sets_of_columns_with_bloom_filters() {
+    let number = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let columns = [("cell", LogicalType::Utf8), ("id", number)].map(|(name, lt)| {
+        let encodings = default_encodings(&lt);
+        ColumnSpec::new(name, lt, encodings)
+    });
+    let registry = CoderRegistry::default();
+    let writer = ProtiumWriter::new(Vec::new(), Schema::new(columns.to_vec()), &registry);
+    let mut writer = writer.unwrap().with_bloom_filters(&["id"]).unwrap();
+    for stripe in 0..5i64 {
+        let rows = stripe * 1000..stripe * 1000 + 300;
+        let cells = rows.clone().map(|row| format!("{:>30}", row % 250));
+        let ids = LogicalColumn::Primitive(ColumnData::I64(rows.collect()));
+        writer
+            .write_column("cell", LogicalColumn::utf8(cells).unwrap())
+            .unwrap();
+        writer.write_column("id", ids).unwrap();
+        writer.finish_stripe().unwrap();
+    }
+    let file = writer.finish().unwrap();
+    let verify = |file: &[u8]| {
+        let mut reader = ProtiumReader::new(Cursor::new(file), &registry)?;
+        reader.verify_column("cell")?;
+        reader.verify_column("id")
+    };
+    verify(&file).unwrap();
+    for at in file.len() - 200..file.len() {
+        let mut changed = file.clone();
+        changed[at] ^= 1;
+        assert!(verify(&changed).is_err(), "byte {at} of {}", file.len());
+    }
+}
