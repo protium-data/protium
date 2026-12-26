@@ -895,6 +895,19 @@ fn nested_columns() -> Vec<(Column, u64)> {
         (("struct", struct_type.clone(), vec![of_rows(3)]), 3),
         (
             (
+                "dictionary_of_structs",
+                LogicalType::Dictionary {
+                    inner: Box::new(struct_type.clone()),
+                },
+                vec![LogicalColumn::Dictionary {
+                    dictionary: Box::new(of_rows(2)),
+                    indices: vec![1, 0, 1],
+                }],
+            ),
+            3,
+        ),
+        (
+            (
                 "nullable_struct",
                 nullable(struct_type),
                 vec![with_nulls(3, of_rows(2))],
