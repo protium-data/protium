@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -204,12 +204,22 @@ impl<R: Read + Seek> ProtiumReader<R> {
         registry: &CoderRegistry,
         resolver: Option<SchemaResolver<'_>>,
     ) -> Result<Self> {
-        let mut header = [0u8; HEADER_LEN];
         // What a writer has given back is at the end of the file.
-        inner.seek(SeekFrom::Start(0))?;
-        inner
-            .read_exact(&mut header)
-            .map_err(|e| ProtiumError::Format(format!("cannot read file header: {e}")))?;
+        inner.seek(SeekFrom::Start(0)).map_err(|e| match e.kind() {
+            ErrorKind::NotSeekable => ProtiumError::Format(
+                "a pipe cannot be read, because the parts of a file are read in any order".into(),
+            ),
+            _ => e.into(),
+        })?;
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        let mut start = inner.by_ref().take(HEADER_LEN as u64);
+        start.read_to_end(&mut header)?;
+        let header: [u8; HEADER_LEN] = header.try_into().map_err(|header: Vec<u8>| {
+            ProtiumError::Format(match header.len() {
+                0 => "the file is empty".into(),
+                bytes => format!("not a Protium file: it has only {bytes} bytes"),
+            })
+        })?;
         if &header[..VERSION_AT] != MAGIC {
             return Err(ProtiumError::Format(format!(
                 "not a Protium file: bad magic {:02x?}",
@@ -291,7 +301,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let (stored_crc, end_magic) = rest.split_at(4);
         if end_magic != header {
             return Err(ProtiumError::Format(format!(
-                "bad end magic: {end_magic:02x?}"
+                "the end of the file is missing or damaged: bad end magic {end_magic:02x?}"
             )));
         }
         let footer_len = u64::from_le_bytes(footer_len.try_into().unwrap_or_default());
@@ -299,7 +309,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let footer_end = file_len - TRAILER_LEN;
         if footer_len > footer_end - body_start {
             return Err(ProtiumError::Format(format!(
-                "footer length {footer_len} overruns body"
+                "the end of the file is damaged: footer length {footer_len} overruns body"
             )));
         }
         let mut tail = Tail {
@@ -314,7 +324,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         let footer = &tail.bytes[tail.bytes.len() - footer_len..];
         check_crc32c(footer, stored_crc).map_err(|actual| ProtiumError::Corrupted {
             coder: "<footer>".into(),
-            reason: format!("footer CRC32C mismatch: expected {stored_crc:#x}, got {actual:#x}"),
+            reason: format!("footer CRC32C mismatch: stored {stored_crc:#x}, computed {actual:#x}"),
         })?;
         if let Some(bytes) = schema_bytes {
             let stored = Footer::schema_checksum(footer)?;

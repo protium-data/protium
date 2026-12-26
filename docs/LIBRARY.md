@@ -997,5 +997,5 @@ used. So damaged data is an error and never a wrong value. `reader.verify_column
 everything that a file has about a column:
 
 ```text
-coder 'time': data appears corrupted (stripe 2 leaf 'values' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed)
+damaged data in 'time': stripe 2 leaf 'values' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed
 ```

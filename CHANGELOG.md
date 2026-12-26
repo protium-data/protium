@@ -246,6 +246,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `ProtiumReader::new` could not open what `ProtiumWriter::finish` gives back, such as a `File` or
   a `Cursor`, because its position was at the end. The reader goes to the start now.
 - `Optimizer` failed for a dictionary of lists or structs if the values inside of them repeat.
+- The errors for an empty file, a file that is cut off and a pipe say so. For damaged data they
+  no longer call the name of a column or of a part of the file a coder.
 - After `ProtiumWriter::write_column` had refused a column, all other columns needed as many
   rows as that one. A refused column changes nothing now, so it can be written again.
 - `ProtiumWriter::finish` failed if no column was ever written, for example because there was no

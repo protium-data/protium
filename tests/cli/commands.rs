@@ -520,3 +520,44 @@ fn verify_notices_every_changed_byte_of_the_metadata() {
         assert!(!out.stderr.is_empty(), "byte {at}: {out:?}");
     }
 }
+
+#[test]
+fn messages_say_what_is_wrong_with_a_file() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("x.csv"), "id,name\n1,a\n2,b\n").unwrap();
+    let convert = protium_in(&dir, "convert x.csv -o x.protium").output();
+    assert!(convert.unwrap().status.success());
+    let path = dir.path().join("x.protium");
+    let file = fs::read(&path).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let mut damaged = file.clone();
+    damaged[reader.region_sizes().0 as usize] ^= 1;
+    let verify = |path: &str, input: Stdio| {
+        let mut command = protium_in(&dir, &format!("verify {path}"));
+        let out = command.stdin(input).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for (bytes, message) in [
+        (&file[..0], "the file is empty"),
+        (&file[..5], "not a Protium file: it has only 5 bytes"),
+        (b"id,name\n1,a\n", "not a Protium file: bad magic"),
+        (
+            &file[..file.len() - 9],
+            "end of the file is missing or damaged",
+        ),
+        (
+            &damaged,
+            "column 'id': stripe 0 leaf 'values' CRC32C mismatch",
+        ),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let error = verify("x.protium", Stdio::null());
+        assert!(error.contains(message), "{error}");
+    }
+    let error = verify(".", Stdio::null());
+    assert!(error.contains("Is a directory"), "{error}");
+    let (empty, _) = pipe().unwrap();
+    let error = verify("/dev/stdin", empty.into());
+    assert!(error.contains("a pipe cannot be read"), "{error}");
+}

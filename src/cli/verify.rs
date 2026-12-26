@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use protium::ProtiumError;
+
 /// Run the `verify` subcommand.
 ///
 /// Opens the `.protium` file, and reads the values and the metadata of every column, see
@@ -18,7 +20,11 @@ pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
     let mut failed = 0usize;
     for name in &columns {
         if let Err(e) = reader.verify_column(name) {
-            eprintln!("  FAIL column '{name}': {e}");
+            let reason = match e {
+                ProtiumError::Corrupted { reason, .. } => reason,
+                other => other.to_string(),
+            };
+            eprintln!("  FAIL column '{name}': {reason}");
             failed += 1;
         }
     }
