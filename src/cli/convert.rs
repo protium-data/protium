@@ -436,7 +436,7 @@ pub fn optimize_sample_rows(stripe_rows: usize) -> usize {
 
 /// Let `write` create the output, and put it in its place when it is complete. After a
 /// failure, `output` is as it was.
-fn write_output(
+pub fn write_output(
     output: &Path,
     write: impl FnOnce(&Output) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -481,7 +481,7 @@ impl Output {
         self.temporary.as_ref().unwrap_or(&self.target)
     }
 
-    fn create(&self) -> anyhow::Result<File> {
+    pub fn create(&self) -> anyhow::Result<File> {
         File::create(self.path())
             .with_context(|| format!("creating output file '{}'", self.path.display()))
     }

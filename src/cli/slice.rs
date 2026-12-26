@@ -8,11 +8,14 @@ use anyhow::Context;
 use protium::catalog::Catalog;
 use protium::{CoderRegistry, ProtiumReader};
 
+use super::convert::write_output;
+
 /// Run the `slice` subcommand.
 ///
 /// Opens `input`, projects exactly `columns` (in the given order, preserving
 /// each column's encodings and the source's stripe boundaries) and writes them
-/// to `output` as a fresh self-contained `.protium` file.
+/// to `output` as a fresh self-contained `.protium` file. The two can be the same
+/// file. After a failure, `output` is as it was.
 ///
 /// `catalog_dir` is only needed to *read* a catalog-mode input; the
 /// output is always self-contained.
@@ -38,14 +41,16 @@ pub fn run(
             .with_context(|| format!("reading '{}'", input.display()))?
     };
 
-    let out_file =
-        File::create(output).with_context(|| format!("creating '{}'", output.display()))?;
     let col_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
-    reader
-        .project_to(&col_refs, out_file, &registry)
-        .with_context(|| format!("projecting {col_refs:?} into '{}'", output.display()))?;
+    write_output(output, |out| {
+        reader
+            .project_to(&col_refs, out.create()?, &registry)
+            .with_context(|| format!("projecting {col_refs:?} into '{}'", output.display()))?;
+        Ok(())
+    })?;
 
-    println!(
+    // The file itself can go to stdout.
+    eprintln!(
         "OK: sliced {} column(s) → '{}'",
         columns.len(),
         output.display()
