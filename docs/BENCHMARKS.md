@@ -185,6 +185,7 @@ The times are for an Apple M1 Max, without building.
 |---|---|---:|
 | [All formats on web analytics](PERFORMANCE.md#all-formats-on-web-analytics) | `PROTIUM_REPORT_MAX_ROWS=100000 cargo bench --features cli --bench format_comparison_report` | 50 s |
 | [Against Parquet](PERFORMANCE.md#against-parquet) | `python3 scripts/vortex_comparison.py parquet "$DONEXT"` | 8 s |
+| [Column by column](PERFORMANCE.md#column-by-column) | `python3 scripts/column_sizes.py "$DONEXT/H-Bahn/cell_data.csv"` | 2 s |
 | [Without pcodec](PERFORMANCE.md#without-pcodec) | see [section 8](#8-without-pcodec) | 18 s each |
 | [Speed](PERFORMANCE.md#speed) | `python3 scripts/vortex_comparison.py parquet-speed "$DONEXT"` | 55 s |
 | [Against csv.zst and Avro](PERFORMANCE.md#against-csvzst-avro-and-orc) | `scripts/donext_benchmark_all.sh "$DONEXT" 100000` | 60 s |

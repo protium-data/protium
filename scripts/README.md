@@ -13,6 +13,7 @@ page describes the single scripts. They are not in the package on crates.io.
 | [`donext_benchmark.sh`](#donext_benchmarksh) | Compares with `csv.zst` and Avro on one CSV file |
 | [`donext_benchmark_all.sh`](#donext_benchmark_allsh) | The same for all files of DoNext |
 | [`donext_format_comparison.py`](#donext_format_comparisonpy) | Compares with Parquet and ORC on all files of DoNext |
+| [`column_sizes.py`](#column_sizespy) | Compares every column of a table with Parquet |
 | [`without-pcodec.patch`](#without-pcodecpatch) | Replaces pcodec, to measure what it contributes |
 | [`csv_to_avro.py`](#csv_to_avropy) | Writes a CSV file as Avro, for `donext_benchmark.sh` |
 
@@ -135,6 +136,15 @@ python3 scripts/donext_format_comparison.py <DoNext directory> 100000
 
 Protium and Parquet use zstd level 3. pyarrow cannot set the level for ORC, so ORC has the default
 of its library.
+
+## `column_sizes.py`
+
+Prints the bytes of every column of a CSV file, as Parquet and as Protium, for the first 100,000
+rows. The table under [Column by column](../docs/PERFORMANCE.md#column-by-column) comes from it:
+
+```bash
+python3 scripts/column_sizes.py <DoNext directory>/H-Bahn/cell_data.csv
+```
 
 ## `without-pcodec.patch`
 
