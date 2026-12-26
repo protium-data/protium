@@ -7,6 +7,8 @@ use protium::{
     LogicalType, MAGIC, ProtiumError, ProtiumReader, ProtiumWriter, Schema,
 };
 
+use crate::samples;
+
 fn timestamps_column() -> ColumnSpec {
     ColumnSpec::primitive(
         "ts",
@@ -1863,4 +1865,32 @@ fn a_reader_goes_to_the_start_of_the_file() {
     assert!(file.position() > 0);
     let mut reader = ProtiumReader::new(file, &registry).unwrap();
     assert_eq!(reader.read_column("value").unwrap(), values);
+}
+
+#[test]
+fn a_file_without_rows_needs_no_columns() {
+    let registry = CoderRegistry::default();
+    for sample in samples::samples() {
+        let schema = sample.schema;
+        let file = Cursor::new(Vec::new());
+        let writer = ProtiumWriter::new(file, schema.clone(), &registry).unwrap();
+        let mut reader = ProtiumReader::new(writer.finish().unwrap(), &registry).unwrap();
+        assert_eq!((reader.row_count(), reader.stripe_count()), (0, 1));
+        for spec in &schema.columns {
+            let column = reader.read_column(&spec.name).unwrap();
+            assert_eq!(column, LogicalColumn::empty(&spec.logical_type).unwrap());
+        }
+    }
+
+    // But all columns of a stripe are needed when there is one of them.
+    let int = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let spec = |name| ColumnSpec::new(name, int.clone(), default_encodings(&int));
+    let schema = Schema::new(vec![spec("a"), spec("b")]);
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    let none = LogicalColumn::empty(&int).unwrap();
+    writer.write_column("a", none).unwrap();
+    let error = writer.finish().unwrap_err().to_string();
+    assert!(error.contains("missing from current stripe"), "{error}");
 }

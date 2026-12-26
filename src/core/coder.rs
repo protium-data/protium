@@ -140,6 +140,24 @@ pub enum ColumnData {
 }
 
 impl ColumnData {
+    /// No values of the type `data_type`.
+    pub fn empty(data_type: DataType) -> Self {
+        match data_type {
+            DataType::I8 => Self::I8(Vec::new()),
+            DataType::I16 => Self::I16(Vec::new()),
+            DataType::I32 => Self::I32(Vec::new()),
+            DataType::I64 => Self::I64(Vec::new()),
+            DataType::U8 => Self::U8(Vec::new()),
+            DataType::U16 => Self::U16(Vec::new()),
+            DataType::U32 => Self::U32(Vec::new()),
+            DataType::U64 => Self::U64(Vec::new()),
+            DataType::F16 => Self::F16(Vec::new()),
+            DataType::F32 => Self::F32(Vec::new()),
+            DataType::F64 => Self::F64(Vec::new()),
+            DataType::Bytes => Self::Bytes(Vec::new()),
+        }
+    }
+
     /// Returns the [`DataType`] tag of this payload.
     pub fn data_type(&self) -> DataType {
         match self {

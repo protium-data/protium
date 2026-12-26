@@ -42,6 +42,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `ProtiumReader::compute_stripe_column_stats` for files that were written without statistics,
   and `MinMaxValue::total_cmp`.
 - `ProtiumReader::verify_column`, which reads everything that a file has about a column.
+- `LogicalColumn::empty` and `ColumnData::empty`: columns of any type without rows.
 - `Catalog::open_existing`, which does not create the directory.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
@@ -247,6 +248,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `Optimizer` failed for a dictionary of lists or structs if the values inside of them repeat.
 - After `ProtiumWriter::write_column` had refused a column, all other columns needed as many
   rows as that one. A refused column changes nothing now, so it can be written again.
+- `ProtiumWriter::finish` failed if no column was ever written, for example because there was no
+  data. It writes a file without rows now.
 
 ## [0.1.0] - 2026-12-25
 

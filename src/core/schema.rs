@@ -1686,6 +1686,60 @@ impl LogicalColumn {
         BytesColumn::from_values(values).map(Self::Binary)
     }
 
+    /// A column of type `lt` without rows. Fails for a type that this version does not know.
+    pub fn empty(lt: &LogicalType) -> Result<Self> {
+        let empty = |lt: &LogicalType| Self::empty(lt).map(Box::new);
+        Ok(match lt {
+            LogicalType::Primitive { data_type } => Self::Primitive(ColumnData::empty(*data_type)),
+            LogicalType::Utf8 => Self::Utf8(StringColumn::new()),
+            LogicalType::Binary => Self::Binary(BytesColumn::new()),
+            LogicalType::Bool => Self::Bool(Vec::new()),
+            LogicalType::Date {
+                unit: DateUnit::Days,
+            } => Self::Date32 { values: Vec::new() },
+            LogicalType::Date {
+                unit: DateUnit::Millis,
+            } => Self::Date64 { values: Vec::new() },
+            LogicalType::Datetime { .. } => Self::Datetime { values: Vec::new() },
+            LogicalType::Time { .. } => Self::Time { values: Vec::new() },
+            LogicalType::Duration { .. } => Self::Duration { values: Vec::new() },
+            LogicalType::Decimal128 { .. } => Self::Decimal128 { values: Vec::new() },
+            LogicalType::Decimal256 { .. } => Self::Decimal256 { values: Vec::new() },
+            LogicalType::Uuid => Self::Uuid(Vec::new()),
+            LogicalType::Struct { fields } => Self::Struct {
+                fields: fields
+                    .iter()
+                    .map(|field| Ok((field.name.clone(), Self::empty(&field.logical_type)?)))
+                    .collect::<Result<_>>()?,
+            },
+            LogicalType::List { inner } => Self::List {
+                offsets: vec![0],
+                values: empty(inner)?,
+            },
+            LogicalType::Map { key, value } => Self::Map {
+                offsets: vec![0],
+                keys: empty(key)?,
+                values: empty(value)?,
+            },
+            LogicalType::Nullable { inner } => Self::Nullable {
+                present: Vec::new(),
+                value: empty(inner)?,
+            },
+            LogicalType::Union { variants } => Self::Union {
+                tags: Vec::new(),
+                variants: variants
+                    .iter()
+                    .map(|(name, lt)| Ok((name.clone(), Self::empty(lt)?)))
+                    .collect::<Result<_>>()?,
+            },
+            LogicalType::Dictionary { inner } => Self::Dictionary {
+                dictionary: empty(inner)?,
+                indices: Vec::new(),
+            },
+            LogicalType::Unknown { reason } => return Err(schema_error(reason)),
+        })
+    }
+
     /// Return the number of logical rows this column holds. A struct without fields does not
     /// know it and has 0.
     pub fn row_count(&self) -> usize {

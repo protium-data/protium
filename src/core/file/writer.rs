@@ -823,11 +823,16 @@ impl<W: Write> ProtiumWriter<W> {
     }
 
     /// Finalize. If there is an in-progress stripe (at least one column
-    /// written since the last boundary) it is finalized first.
+    /// written since the last boundary) it is finalized first. If no column was ever
+    /// written, the file has no rows.
     pub fn finish(mut self) -> Result<W> {
-        let mut waiting = self.groups.iter().flat_map(|group| &group.waiting);
-        let has_in_progress = self.current_written.iter().any(|w| w.is_some())
-            || waiting.any(|column| column.is_some());
+        let has_in_progress = self.stripe_rows().is_some();
+        if !has_in_progress && self.stripes.is_empty() {
+            // Every file has a stripe.
+            for spec in self.schema.columns.clone() {
+                self.write_column(&spec.name, LogicalColumn::empty(&spec.logical_type)?)?;
+            }
+        }
         if has_in_progress || self.stripes.is_empty() {
             self.finish_stripe()?;
         }

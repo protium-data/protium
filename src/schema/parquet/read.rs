@@ -9,8 +9,8 @@ use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 
 use crate::{
-    BytesColumn, ColumnData, DataType, I256, LogicalColumn, LogicalType, ProtiumError, Result,
-    Schema, StringColumn, f16,
+    ColumnData, DataType, I256, LogicalColumn, LogicalType, ProtiumError, Result, Schema,
+    StringColumn, f16,
 };
 
 use super::{pq_error, schema_from_parquet_schema};
@@ -409,7 +409,7 @@ fn leaf_column(lt: &LogicalType, values: Values) -> Result<LogicalColumn> {
     }
     Ok(match (lt, values) {
         // Nothing was read, because there are no rows.
-        (_, Values::None) => return empty(lt),
+        (_, Values::None) => LogicalColumn::empty(lt)?,
         (LogicalType::Bool, Values::Bool(v)) => LogicalColumn::Bool(v),
         (LogicalType::Primitive { data_type }, Values::I32(v)) => {
             LogicalColumn::Primitive(match data_type {
@@ -491,36 +491,6 @@ fn leaf_column(lt: &LogicalType, values: Values) -> Result<LogicalColumn> {
         (LogicalType::Binary, Values::I64(v)) => {
             LogicalColumn::binary(v.iter().map(|x| x.to_be_bytes()))?
         }
-        _ => return Err(damaged()),
-    })
-}
-
-fn empty(lt: &LogicalType) -> Result<LogicalColumn> {
-    Ok(match lt {
-        LogicalType::Dictionary { .. } => LogicalColumn::dict_encode_utf8([""; 0])?,
-        LogicalType::Bool => LogicalColumn::Bool(Vec::new()),
-        LogicalType::Utf8 => LogicalColumn::Utf8(StringColumn::new()),
-        LogicalType::Binary => LogicalColumn::Binary(BytesColumn::new()),
-        LogicalType::Date { .. } => LogicalColumn::Date32 { values: Vec::new() },
-        LogicalType::Datetime { .. } => LogicalColumn::Datetime { values: Vec::new() },
-        LogicalType::Decimal128 { .. } => LogicalColumn::Decimal128 { values: Vec::new() },
-        LogicalType::Decimal256 { .. } => LogicalColumn::Decimal256 { values: Vec::new() },
-        LogicalType::Time { .. } => LogicalColumn::Time { values: Vec::new() },
-        LogicalType::Uuid => LogicalColumn::Uuid(Vec::new()),
-        LogicalType::Primitive { data_type } => LogicalColumn::Primitive(match data_type {
-            DataType::I8 => ColumnData::I8(Vec::new()),
-            DataType::I16 => ColumnData::I16(Vec::new()),
-            DataType::I32 => ColumnData::I32(Vec::new()),
-            DataType::I64 => ColumnData::I64(Vec::new()),
-            DataType::U8 => ColumnData::U8(Vec::new()),
-            DataType::U16 => ColumnData::U16(Vec::new()),
-            DataType::U32 => ColumnData::U32(Vec::new()),
-            DataType::U64 => ColumnData::U64(Vec::new()),
-            DataType::F16 => ColumnData::F16(Vec::new()),
-            DataType::F32 => ColumnData::F32(Vec::new()),
-            DataType::F64 => ColumnData::F64(Vec::new()),
-            DataType::Bytes => return Err(damaged()),
-        }),
         _ => return Err(damaged()),
     })
 }

@@ -104,8 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - A column is written and read as a whole, as a `LogicalColumn`. The columns can come in any order,
   but every column of the schema must be written once, and all of them with the same number of rows.
-- `finish` ends the file. Without it, the file cannot be opened. If there are no rows, write every
-  column without values first. A finished file cannot be changed or extended.
+- `finish` ends the file. Without it, the file cannot be opened. If no column was written, the file
+  has no rows. A finished file cannot be changed or extended.
 - The writer needs only `Write`, so the output can also be a `Vec<u8>` or a pipe. The reader needs
   `Read` and `Seek`.
 - `CoderRegistry::default()` has the coders of Protium, which turn values into bytes and back. It

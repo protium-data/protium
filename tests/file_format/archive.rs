@@ -3,9 +3,6 @@
 //! So the files in `tests/fixtures/archive` stay as they are: a change that cannot read them any more
 //! needs a new `FORMAT_VERSION`. New samples can be added.
 
-#[path = "../common/samples.rs"]
-mod samples;
-
 use std::fs;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -14,7 +11,8 @@ use protium::catalog::Catalog;
 use protium::{
     CoderRegistry, ColumnData, LogicalColumn, MinMaxValue, ProtiumReader, filter_might_contain_mmv,
 };
-use samples::{Sample, data, samples};
+
+use crate::samples::{self, Sample, data, samples};
 
 fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/archive")
