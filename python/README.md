@@ -53,7 +53,9 @@ environment variable `PYPROTIUM_DISABLE_AVX2=1` turns the faster one off.
 
 ## Write tables
 
-`write_table(path, table)` takes a pyarrow `Table` or `RecordBatch`, or a pandas `DataFrame`.
+`write_table(path, table)` takes a pyarrow `Table` or `RecordBatch`, or a pandas `DataFrame`. The
+path is a `str` or a `pathlib.Path`. A file that is there already is replaced when the new one is
+complete, so it stays if anything goes wrong.
 
 | Parameter | Default | Meaning |
 |---|---|---|
