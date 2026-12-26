@@ -12,7 +12,7 @@ use protium::optimizer::{
 };
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, LogicalColumn,
-    LogicalType, Pipeline, ProtiumReader, ProtiumWriter, Schema, TimeUnit, f16,
+    LogicalType, Pipeline, ProtiumError, ProtiumReader, ProtiumWriter, Schema, TimeUnit, f16,
 };
 
 // ---------------------------------------------------------------------------
@@ -883,6 +883,20 @@ fn optimize_with_snappy_terminal() {
     // Round-trip verification
     let result = roundtrip_spec(spec, lc);
     assert_eq!(result, LogicalColumn::Primitive(ColumnData::I32(values)));
+}
+
+/// Also for numbers, where some encodings do without it.
+#[test]
+fn unknown_terminal_is_an_error() {
+    let lt = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let numbers = LogicalColumn::Primitive(ColumnData::I64((0..500).collect()));
+    let result = Optimizer::with_terminal("foo").optimize(vec![("id".into(), lt, numbers)]);
+    assert!(
+        matches!(&result, Err(ProtiumError::UnknownCoder(id)) if id == "foo"),
+        "{result:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

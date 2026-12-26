@@ -235,7 +235,7 @@ fn compare_csv_custom_codecs() {
     cmd.arg("compare")
         .arg(&csv)
         .arg("--codecs")
-        .arg("zstd,snappy");
+        .arg("zstd, snappy");
     let output = cmd.assert().success();
 
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
@@ -246,6 +246,23 @@ fn compare_csv_custom_codecs() {
     assert_eq!(data_rows.len(), 2, "expected exactly 2 data rows");
     assert!(stdout.contains("zstd"), "missing zstd row");
     assert!(stdout.contains("snappy"), "missing snappy row");
+}
+
+/// The input does not exist, so an error about it would come first otherwise.
+#[test]
+fn compare_refuses_unknown_codecs_before_it_reads_the_input() {
+    let dir = TempDir::new().unwrap();
+    for codecs in ["foo", "zstd,ZSTD", "zstd,", "pcodec"] {
+        let args = format!("compare missing.csv --codecs {codecs}");
+        let out = protium_in(&dir, &args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{codecs}: {out:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!error.contains("missing.csv"), "{codecs}: {error}");
+        let unknown = codecs.trim_start_matches("zstd,");
+        for part in ["zstd", "lz4", "snappy", &format!("'{unknown}'")] {
+            assert!(error.contains(part), "{part} is missing in {error}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

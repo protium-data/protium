@@ -147,6 +147,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium sql` opens files whose path has a `=`, such as `date=2026-01-01/part.protium`.
 - `protium sql` printed the text of an error up to three times in one line, and so did other
   commands for some errors.
+- `protium compare --codecs` took any name, and showed a size for it if all columns were
+  numbers. Now only `zstd`, `lz4` and `snappy` are possible, and `Optimizer::with_terminal`
+  leads to an error for unknown names.
 
 ## [0.1.0] - 2026-12-25
 

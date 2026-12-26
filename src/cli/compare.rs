@@ -8,6 +8,9 @@ use protium::optimizer::{Optimizer, measure_encoding, reshape_to_schema_type};
 
 use super::stdout::print;
 
+/// What [`Optimizer::with_terminal`] takes.
+const CODECS: [&str; 3] = ["zstd", "lz4", "snappy"];
+
 /// Run the `compare` subcommand.
 ///
 /// Loads the input data, runs [`Optimizer`] with each requested terminal codec,
@@ -15,8 +18,11 @@ use super::stdout::print;
 ///
 /// `delimiter` is the CSV field delimiter byte (ignored for non-CSV inputs).
 pub fn run(input: &Path, codecs: &[String], delimiter: u8) -> anyhow::Result<()> {
-    if codecs.is_empty() {
-        anyhow::bail!("no codecs specified (use --codecs zstd,lz4,snappy)");
+    if let Some(unknown) = codecs.iter().find(|name| !CODECS.contains(&name.as_str())) {
+        anyhow::bail!(
+            "unknown codec '{unknown}' in --codecs, possible are {}",
+            CODECS.join(", ")
+        );
     }
 
     // Load data (infer schema from file automatically).

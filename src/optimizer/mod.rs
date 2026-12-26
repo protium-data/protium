@@ -41,7 +41,8 @@ use std::cmp::Reverse;
 use crate::core::pages::{PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::{
-    CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, ProtiumError, Result, Schema,
+    CoderRegistry, CoderSpec, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumError,
+    Result, Schema,
 };
 
 /// How many encodings of a column are measured on all files.
@@ -230,7 +231,8 @@ impl Optimizer {
 
     /// Create a new optimizer with a custom terminal compressor.
     ///
-    /// `terminal` must be one of `"zstd"`, `"lz4"`, `"snappy"`.
+    /// `terminal` must be one of `"zstd"`, `"lz4"`, `"snappy"`. With an unknown name,
+    /// [`Optimizer::optimize`] returns an error.
     pub fn with_terminal(terminal: impl Into<String>) -> Self {
         Self::with_config(OptimizerConfig {
             terminal: terminal.into(),
@@ -303,6 +305,8 @@ impl Optimizer {
         files: Vec<Vec<(String, LogicalType, LogicalColumn)>>,
     ) -> Result<Schema> {
         let terminal = self.terminal_spec();
+        // Encodings that do not work are left out, so an unknown name would go unnoticed.
+        self.registry.build(&terminal, DataType::Bytes)?;
         let skeleton = |file: &Vec<(String, LogicalType, _)>| -> Vec<(String, LogicalType)> {
             file.iter()
                 .map(|(n, lt, _)| (n.clone(), lt.clone()))
