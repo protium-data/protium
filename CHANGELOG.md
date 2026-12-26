@@ -51,6 +51,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   and it is an error if that would change a value.
 - Python: with pyarrow 14 and 15, `write_table` failed with an `AttributeError`. The package
   needs pyarrow 16 or later, and says so if it finds an older one.
+- Files with more than 40 structs inside of each other could be written but not opened: "json
+  error: recursion limit exceeded". The limit is 64 levels of types, as documented.
 - `protium slice` emptied its output before it read the input. If both were the same file, the
   data was lost, and a wrong column name left an empty file. The output is replaced only when
   the new one is complete, as `convert` does it. The message at the end goes to stderr, so

@@ -27,7 +27,7 @@ use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use super::error::{ProtiumError, Result};
-use super::schema::Schema;
+use super::schema::{Schema, parse_json};
 
 /// Canonicalize a `Schema` and return its BLAKE3 hash. The same `Schema` value
 /// always yields the same hash, regardless of `Schema::columns` field order
@@ -52,7 +52,7 @@ pub fn schema_hash(schema: &Schema) -> Result<blake3::Hash> {
 /// The input must be valid JSON; non-JSON input returns the parse error
 /// wrapped in a `serde_json::Error`.
 pub fn canonicalize_json(input: &[u8]) -> serde_json::Result<Vec<u8>> {
-    let value: Value = serde_json::from_slice(input)?;
+    let value: Value = parse_json(input)?;
     let canonical = canonicalize_value(value);
     // serde_json writes no insignificant whitespace, as the contract requires.
     serde_json::to_vec(&canonical)

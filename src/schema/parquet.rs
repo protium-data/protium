@@ -135,7 +135,7 @@ const MAX_DEPTH: usize = 64;
 
 /// Translate a single Parquet [`PqType`] field to a Protium [`LogicalType`].
 fn parquet_field_to_logical_type(field: &PqType, depth: usize) -> Result<LogicalType> {
-    if depth >= MAX_DEPTH {
+    if depth >= MAX_DEPTH && field.is_group() {
         return Err(ProtiumError::Schema {
             column: field.name().into(),
             reason: format!("Parquet schema nesting exceeds maximum depth of {MAX_DEPTH}"),

@@ -54,8 +54,9 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 pco = "~1.1"
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, about one average in eleven comes back with a
-# different last bit. JSON input is parsed with it.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# different last bit. JSON input is parsed with it. `unbounded_depth` is for schemas, see
+# `parse_json` in `src/core/schema.rs`; everything else keeps the limit of 127 levels.
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
 snap = "1"
 thiserror = "2"
 unicode-normalization = "0.1"
