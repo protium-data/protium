@@ -611,6 +611,13 @@ fn decimals_of_typed_files_fit_or_stay() {
         (decimal(38, 0), "9007199254740992", float.clone(), true),
         (decimal(38, 0), "9007199254740993", float.clone(), false),
         (wide(76, 0), "-9007199254740993", float.clone(), false),
+        (decimal(38, 0), "100000000000000000000", float.clone(), true),
+        (
+            decimal(38, 0),
+            "100000000000000000001",
+            float.clone(),
+            false,
+        ),
         (decimal(38, 2), "9007199254740993.25", float.clone(), true),
     ] {
         let case = format!("{value} from {from:?} to {to:?}");
@@ -656,6 +663,21 @@ fn numbers_must_be_in_the_range_of_their_type() {
         "csv",
         &[(primitive(DataType::F64), "\"-inf\"", Some("-inf"))],
     );
+}
+
+/// As exported files have them.
+#[test]
+fn floats_can_be_whole_numbers_beyond_64_bits() {
+    let large = "100000000000000000000";
+    let float = |value, want| (primitive(DataType::F64), value, want);
+    let cases = [
+        float("\"100000000000000000000\"", Some(large)),
+        float("\"100000000000000000001\"", None),
+        float("\"+100000000000000000000\"", None),
+        float("\"9223372036854775807\"", None),
+        (primitive(DataType::F32), "\"100000000000000000000\"", None),
+    ];
+    check_values("csv", &cases);
 }
 
 #[test]

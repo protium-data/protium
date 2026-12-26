@@ -1803,9 +1803,12 @@ fn is_canonical(integer: &str) -> bool {
 /// type. `printed` gives the digits of types with fewer than an `f64`.
 fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> bool {
     if is_integer(text) {
-        // Below 2^63, where the cast does not saturate.
-        let same = |n: i64| value.abs() < i64::MAX as f64 && value as i64 == n;
-        return is_canonical(text) && text.parse().is_ok_and(same);
+        let same = match text.parse::<i64>() {
+            // Below 2^63, where the cast does not saturate.
+            Ok(n) => value.abs() < i64::MAX as f64 && value as i64 == n,
+            Err(_) => value.to_string() == text,
+        };
+        return is_canonical(text) && same;
     }
     if !protium::schema::csv::is_in_range(text, value) {
         return false;
