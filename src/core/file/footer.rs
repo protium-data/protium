@@ -29,6 +29,7 @@
 //! lengths are equal. Readers ignore kinds that they do not know below [`NEEDED`], and
 //! refuse files with others.
 
+use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, OnceLock};
 
@@ -161,26 +162,13 @@ pub(super) struct GroupLocation {
 }
 
 impl LeafLocation {
-    /// Read the bytes and compare them with the checksum. `what` is named in errors.
-    pub(super) fn read<R: Read + Seek>(
-        &self,
-        inner: &mut R,
-        body_start: u64,
-        what: &str,
-    ) -> Result<Vec<u8>> {
-        inner.seek(SeekFrom::Start(body_start + self.offset))?;
-        let mut bytes = vec![0u8; self.length as usize];
-        inner.read_exact(&mut bytes)?;
-        self.check(&bytes, what)?;
-        Ok(bytes)
-    }
-
-    /// Compare the checksum with that of `bytes`.
-    pub(super) fn check(&self, bytes: &[u8], what: &str) -> Result<()> {
+    /// Compare the checksum with that of `bytes`. An error says whose they are, such as the
+    /// name of a column, and `what` they are.
+    pub(super) fn check(&self, bytes: &[u8], owner: &str, what: fmt::Arguments) -> Result<()> {
         check_crc32c(bytes, self.crc32c).map_err(|actual| ProtiumError::Corrupted {
-            coder: what.into(),
+            coder: owner.into(),
             reason: format!(
-                "CRC32C mismatch: stored {:#x}, computed {actual:#x}",
+                "{what} CRC32C mismatch: stored {:#x}, computed {actual:#x}",
                 self.crc32c
             ),
         })
@@ -188,18 +176,26 @@ impl LeafLocation {
 }
 
 impl BloomLocation {
+    /// Read the filter of a `column` in a `stripe`, which errors name.
     pub(super) fn read<R: Read + Seek>(
         &self,
         inner: &mut R,
         body_start: u64,
+        column: &str,
+        stripe: usize,
     ) -> Result<ContainmentFilter> {
-        let bits = self.bits.read(inner, body_start, "<bloom filter>")?;
-        let m = u32::try_from(self.bits.length.saturating_mul(8))
+        let LeafLocation { offset, length, .. } = self.bits;
+        inner.seek(SeekFrom::Start(body_start + offset))?;
+        let mut bits = vec![0u8; length as usize];
+        inner.read_exact(&mut bits)?;
+        self.bits
+            .check(&bits, column, format_args!("stripe {stripe} Bloom filter"))?;
+        let m = u32::try_from(length.saturating_mul(8))
             .ok()
             .filter(|&m| m > 0)
             .ok_or_else(|| ProtiumError::Corrupted {
-                coder: "<bloom filter>".into(),
-                reason: format!("invalid length {}", self.bits.length),
+                coder: column.into(),
+                reason: format!("stripe {stripe} Bloom filter cannot have {length} bytes"),
             })?;
         Ok(ContainmentFilter::Bloom { bits, m, k: self.k })
     }
@@ -1308,7 +1304,7 @@ mod tests {
             let blooms = blooms.map_or(vec![None; sets.len()], <[_]>::to_vec);
             for ((set, bloom), leaf) in sets.iter().zip(blooms).zip(expected()) {
                 let filter = match bloom {
-                    Some(bloom) => Some(bloom.read(&mut file, 0).unwrap()),
+                    Some(bloom) => Some(bloom.read(&mut file, 0, "c", 0).unwrap()),
                     None => set.clone(),
                 };
                 assert_eq!(filter, leaf.filter);

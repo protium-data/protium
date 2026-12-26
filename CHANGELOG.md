@@ -42,6 +42,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   data was lost, and a wrong column name left an empty file. The output is replaced only when
   the new one is complete, as `convert` does it. The message at the end goes to stderr, so
   `-o /dev/stdout` gives a file that can be read.
+- `protium slice` and `ProtiumReader::project_to` did not say which column of a damaged file
+  they could not copy. The error names the column and the stripe now, like errors of reading.
+  Errors about the Bloom filter of a column do so too.
 
 ## [0.1.0] - 2026-12-25
 

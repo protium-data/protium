@@ -307,6 +307,38 @@ fn project_to_errors() {
     );
 }
 
+/// Copying a damaged column gives the error that reading it gives, with its name and the
+/// stripe. The other columns can be copied.
+#[test]
+fn project_names_the_damaged_column() {
+    let src = write_multi_stripe(2, 30);
+    let (start, body, _) = ProtiumReader::new(Cursor::new(&src), &registry())
+        .unwrap()
+        .region_sizes();
+    let names = ["ts", "id", "name", "label"];
+    let mut found = [0; 4];
+    for at in start..start + body {
+        let mut damaged = src.clone();
+        damaged[at as usize] ^= 1;
+        let mut reader = ProtiumReader::new(Cursor::new(damaged), &registry()).unwrap();
+        for (name, found) in names.iter().zip(&mut found) {
+            let read = reader.read_column(name).map(|_| ());
+            let copied = reader
+                .project_to(&[*name], Cursor::new(Vec::new()), &registry())
+                .map(|_| ());
+            let text = |result: Result<(), ProtiumError>| result.map_err(|e| e.to_string());
+            let (read, copied) = (text(read), text(copied));
+            assert_eq!(copied, read, "byte {at}");
+            if let Err(error) = copied {
+                assert!(error.contains(&format!("'{name}'")), "{error}");
+                assert!(error.contains("stripe "), "{error}");
+                *found += 1;
+            }
+        }
+    }
+    assert!(found.iter().all(|&found| found > 0), "{found:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Zero-copy property: per-leaf stats are carried over verbatim from the source
 // footer (not recomputed). min/max/null_count must match the source exactly.

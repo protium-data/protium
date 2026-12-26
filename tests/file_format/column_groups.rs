@@ -491,7 +491,7 @@ fn wrong_groups_are_errors() {
     assert!(missing.to_string().contains("'i16'"), "{missing}");
 }
 
-/// Changed row numbers are found by their checksum.
+/// Changed row numbers are found by their checksum, also when columns are copied.
 #[test]
 fn damaged_row_numbers_are_found() {
     let columns = all_types();
@@ -500,8 +500,14 @@ fn damaged_row_numbers_are_found() {
     // They are the first thing in the body.
     let (header, _, _) = open(&bytes).region_sizes();
     bytes[header as usize + 5] ^= 1;
-    let error = open(&bytes).read_column("i8").unwrap_err().to_string();
-    assert!(error.contains("column group"), "{error}");
+    let mut reader = open(&bytes);
+    let error = reader.read_column("i8").unwrap_err().to_string();
+    assert!(
+        error.contains("column group") && error.contains("stripe 0"),
+        "{error}"
+    );
+    let copied = reader.project_to(&["i8"], Vec::new(), &CoderRegistry::default());
+    assert_eq!(copied.unwrap_err().to_string(), error);
 }
 
 #[cfg(feature = "cli")]
