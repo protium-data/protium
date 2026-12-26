@@ -34,10 +34,8 @@
 //! - **Avro** — `apache_avro::Reader` iterates one record at a time (one OCF
 //!   block buffered internally); true streaming.
 //! - **BER** — one record at a time; true streaming.
-//! - **JSON-array** (`[{…}, …]` top-level array) — falls back to in-memory
-//!   load + `LogicalColumn::slice` chunking; the parse model requires the full
-//!   document in memory.  This fallback is documented in the function's doc
-//!   comment.
+//! - **JSON-array** (`[{…}, …]` top-level array) — parsed as a whole, so all of it
+//!   is in memory.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -151,6 +149,28 @@ pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
         ),
     }
 }
+
+/// Whether `input` can be read only once: a pipe, or what the shell gives a program below
+/// `/dev`. On macOS, everybody who opens `/dev/stdin` gets the same position in the file.
+pub fn reads_once(input: &Path) -> bool {
+    let of_shell = |path: &Path| path.starts_with("/dev") && !path.starts_with("/dev/shm");
+    let special = std::fs::metadata(input).is_ok_and(|m| !m.is_file() && !m.is_dir());
+    special || of_shell(input) || input.canonicalize().is_ok_and(|path| of_shell(&path))
+}
+
+/// Fail if `input` can be read only once, for what takes more. `advice` is what to do then.
+pub fn check_reads_again(input: &Path, advice: &str) -> anyhow::Result<()> {
+    if reads_once(input) {
+        bail!(
+            "'{}' is a pipe or a device, which can be read only once. {advice}",
+            input.display()
+        );
+    }
+    Ok(())
+}
+
+/// The advice if only an ordinary file will do.
+pub const SAVE_INPUT: &str = "Save it to a file first";
 
 // ---------------------------------------------------------------------------
 // Schema inference
@@ -269,14 +289,8 @@ pub fn load_data_sample(
 /// `O(chunk_rows × column_count)` for formats that support row-at-a-time
 /// iteration (CSV, Parquet, NDJSON, Avro).
 ///
-/// # JSON-array fallback
-///
-/// When the input is a top-level JSON array (`[{…}, {…}, …]`) the whole file
-/// must be parsed before any record is available (no SAX parser is used).  In
-/// that case this function falls back to an in-memory load followed by
-/// `LogicalColumn::slice` chunking.  The peak memory footprint is the same as
-/// `load_data` for JSON-array inputs — only true NDJSON gets the
-/// bounded-memory guarantee.
+/// A top-level JSON array (`[{…}, {…}, …]`) is parsed as a whole before the first
+/// chunk, so only NDJSON gets this guarantee.
 ///
 /// # Errors
 ///
@@ -296,11 +310,11 @@ pub fn load_data_chunked(
             let lt = &spec.logical_type;
             let column = values.into_column(lt).map_err(|(values, e)| {
                 match values.misfit(lt, chunk.first_row) {
-                    Some(misfit) => anyhow!(
+                    Some(misfit) => anyhow!(Misfit(format!(
                         "column '{}' does not fit its type {}: {misfit}",
                         spec.name,
                         fmt_logical_type(lt),
-                    ),
+                    ))),
                     None => e.context(format!("converting column '{}'", spec.name)),
                 }
             })?;
@@ -310,6 +324,11 @@ pub fn load_data_chunked(
     };
     read_chunks(input, fmt, schema, chunk_rows, opts, &mut convert)
 }
+
+/// The error for a value that does not fit the type of its column.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Misfit(String);
 
 /// Rows of an input before they get the types of a schema.
 pub struct RawChunk {
@@ -940,31 +959,6 @@ fn read_json_chunks(
     chunk_rows: usize,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    use std::io::{BufRead, BufReader};
-
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening JSON file '{}'", path.display()))?;
-
-    // Peek at the first non-whitespace byte to detect array vs NDJSON.
-    let content_peek = {
-        let mut buf = BufReader::new(&file);
-        let mut line = String::new();
-        // Read enough bytes to find the first non-whitespace character.
-        loop {
-            line.clear();
-            let n = buf
-                .read_line(&mut line)
-                .with_context(|| format!("reading JSON file '{}'", path.display()))?;
-            if n == 0 {
-                break;
-            }
-            if line.trim().starts_with('[') || !line.trim().is_empty() {
-                break;
-            }
-        }
-        line.trim().starts_with('[')
-    };
-
     let mut left_out = BTreeSet::new();
     let mut first_row = 0;
     let mut emit = |records: &[serde_json::Map<String, serde_json::Value>]| {
@@ -993,57 +987,21 @@ fn read_json_chunks(
         on_chunk(chunk)
     };
 
-    if content_peek {
-        // JSON-array fallback: the whole document must be parsed before any
-        // record is available (no SAX parser is used).
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("reading JSON file '{}'", path.display()))?;
-        let records = parse_json_records(&content)
-            .with_context(|| format!("loading JSON array from '{}'", path.display()))?;
-        if records.is_empty() {
-            emit(&[])?;
-        }
-        for records in records.chunks(chunk_rows.max(1)) {
-            emit(records)?;
-        }
-        return Ok(left_out.into_iter().collect());
-    }
-
-    // NDJSON: line-at-a-time streaming.
-    let file2 = std::fs::File::open(path)
+    let file = std::fs::File::open(path)
         .with_context(|| format!("opening JSON file '{}'", path.display()))?;
-    let reader = BufReader::new(file2);
-
-    // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
-    // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
-    let cap = chunk_rows.min(4096);
-    let mut chunk_records: Vec<serde_json::Map<String, serde_json::Value>> =
-        Vec::with_capacity(cap);
-    let mut any_chunk_emitted = false;
-
-    for (line_idx, line_result) in reader.lines().enumerate() {
-        let line = line_result
-            .with_context(|| format!("reading line {} of '{}'", line_idx + 1, path.display()))?;
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let records = protium::schema::json::records(std::io::BufReader::new(file))?;
+    let mut records = records.fuse().peekable();
+    let mut chunk = Vec::new();
+    // An empty input is one empty chunk.
+    loop {
+        for record in records.by_ref().take(chunk_rows.max(1)) {
+            chunk.push(record?);
         }
-        let v: serde_json::Value = serde_json::from_str(line)
-            .with_context(|| format!("NDJSON parse error at line {}", line_idx + 1))?;
-        match v {
-            serde_json::Value::Object(m) => chunk_records.push(m),
-            _ => anyhow::bail!("NDJSON line {} is not an object", line_idx + 1),
+        emit(&chunk)?;
+        chunk.clear();
+        if records.peek().is_none() {
+            break;
         }
-        if chunk_records.len() == chunk_rows {
-            emit(&chunk_records)?;
-            chunk_records.clear();
-            any_chunk_emitted = true;
-        }
-    }
-    // Flush the final partial chunk (or, for zero-row files, emit one empty
-    // chunk so that load_data_for_fmt always receives at least one LoadedData).
-    if !chunk_records.is_empty() || !any_chunk_emitted {
-        emit(&chunk_records)?;
     }
     Ok(left_out.into_iter().collect())
 }
@@ -1602,41 +1560,6 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .iter()
         .map(|&[high, low]| Some((digit(high)? << 4 | digit(low)?) as u8));
     bytes.collect::<Option<_>>().filter(|_| rest.is_empty())
-}
-
-/// Parse a JSON string into top-level objects (array or NDJSON).
-fn parse_json_records(
-    input: &str,
-) -> anyhow::Result<Vec<serde_json::Map<String, serde_json::Value>>> {
-    let input = input.trim();
-    if input.starts_with('[') {
-        let arr: serde_json::Value = serde_json::from_str(input).context("parsing JSON array")?;
-        match arr {
-            serde_json::Value::Array(items) => items
-                .into_iter()
-                .map(|v| match v {
-                    serde_json::Value::Object(m) => Ok(m),
-                    _ => bail!("JSON array must contain objects"),
-                })
-                .collect(),
-            _ => bail!("top-level JSON must be an array of objects or NDJSON"),
-        }
-    } else {
-        let mut records = Vec::new();
-        for (i, line) in input.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let v: serde_json::Value = serde_json::from_str(line)
-                .with_context(|| format!("NDJSON parse error at line {}", i + 1))?;
-            match v {
-                serde_json::Value::Object(m) => records.push(m),
-                _ => bail!("NDJSON line {} is not an object", i + 1),
-            }
-        }
-        Ok(records)
-    }
 }
 
 // ---------------------------------------------------------------------------

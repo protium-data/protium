@@ -100,6 +100,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   schema does not have were dropped without a warning, or without an error with
   `--strict-schema`, and times were wrong if the schema had them in milliseconds. Now the
   values are converted to the types of the schema, and an error says which one does not fit.
+- Input from a pipe, such as `/dev/stdin` or `<(command)`, could give a file without rows, or
+  without the first ones, and no error. CSV and JSON can be read from a pipe with `--schema`,
+  and BER without `--optimize`. Whatever has to read its input twice stops with an error that
+  says so, instead of waiting forever for a named pipe.
 
 ## [0.1.0] - 2026-12-25
 

@@ -43,7 +43,10 @@
 //!   file (per Protium Union semantics).
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::Path;
+
+use serde_json::{Map, Value};
 
 use crate::{ColumnSpec, DataType, FieldSpec, LogicalType, ProtiumError, Result, Schema};
 
@@ -140,7 +143,10 @@ impl JsonInferrer {
     /// Take the records of one more file into account.
     pub fn add(&mut self, json: &str) -> Result<()> {
         let left = self.opts.max_records - self.acc.total_records;
-        for_each_json_record(json, left, |record| self.acc.observe(&record, 0))
+        for record in records(json.as_bytes())?.take(left) {
+            self.acc.observe(&record?, 0);
+        }
+        Ok(())
     }
 
     /// The schema for the files so far. An error if they have no records.
@@ -161,56 +167,69 @@ impl JsonInferrer {
 // Record parsing
 // ---------------------------------------------------------------------------
 
-/// Call `f` on up to `max_records` top-level objects of a JSON array or NDJSON
-/// input (one object per line).
-fn for_each_json_record(
-    input: &str,
-    max_records: usize,
-    mut f: impl FnMut(serde_json::Map<String, serde_json::Value>),
-) -> Result<()> {
-    let input = input.trim();
+/// The objects of a JSON array, or of NDJSON, which has one on every line. The first line
+/// that is not blank shows which of them `input` is.
+///
+/// `input` is read once. An array is read completely, NDJSON one line at a time.
+pub fn records(
+    mut input: impl BufRead,
+) -> Result<impl Iterator<Item = Result<Map<String, Value>>>> {
+    let mut line = String::new();
+    let mut number = 0;
+    next_line(&mut input, &mut line, &mut number)?;
 
-    // Try JSON array first.
-    if input.starts_with('[') {
-        let items: Vec<serde_json::Value> = serde_json::from_str(input)
+    let mut array: Vec<Value> = Vec::new();
+    if line.trim_start().starts_with('[') {
+        input.read_to_string(&mut line)?;
+        array = serde_json::from_str(line.trim())
             .map_err(|e| ProtiumError::Format(format!("JSON parse error: {e}")))?;
-        for item in items.into_iter().take(max_records) {
-            match item {
-                serde_json::Value::Object(m) => f(m),
-                _ => {
-                    return Err(ProtiumError::Schema {
-                        column: "<json>".into(),
-                        reason: "JSON array must contain only objects".into(),
-                    });
-                }
-            }
-        }
-        return Ok(());
+        line = String::new();
     }
+    let array = array.into_iter().map(|item| match item {
+        Value::Object(record) => Ok(record),
+        _ => Err(ProtiumError::Schema {
+            column: "<json>".into(),
+            reason: "JSON array must contain only objects".into(),
+        }),
+    });
 
-    // Fall back to NDJSON.
-    let lines = input
-        .lines()
-        .enumerate()
-        .map(|(i, line)| (i + 1, line.trim()))
-        .filter(|(_, line)| !line.is_empty());
-    for (line_no, line) in lines.take(max_records) {
-        match serde_json::from_str(line) {
-            Ok(serde_json::Value::Object(m)) => f(m),
-            Ok(_) => {
-                return Err(ProtiumError::Schema {
-                    column: "<json>".into(),
-                    reason: format!("NDJSON line {line_no} is not a JSON object"),
-                });
-            }
-            Err(e) => {
-                return Err(ProtiumError::Format(format!(
-                    "NDJSON parse error at line {line_no}: {e}"
-                )));
-            }
+    // Nothing is left after an array.
+    let mut next = move || {
+        if line.is_empty() {
+            next_line(&mut input, &mut line, &mut number)?;
+        }
+        if line.is_empty() {
+            return Ok(None);
+        }
+        let value = serde_json::from_str(line.trim());
+        line.clear();
+        match value {
+            Ok(Value::Object(record)) => Ok(Some(record)),
+            Ok(_) => Err(ProtiumError::Schema {
+                column: "<json>".into(),
+                reason: format!("NDJSON line {number} is not a JSON object"),
+            }),
+            Err(e) => Err(ProtiumError::Format(format!(
+                "NDJSON parse error at line {number}: {e}"
+            ))),
+        }
+    };
+    Ok(array.chain(std::iter::from_fn(move || next().transpose())))
+}
+
+/// Read the next line that is not blank, and count the lines in `number`. At the end of
+/// `input`, `line` is empty.
+fn next_line(input: &mut impl BufRead, line: &mut String, number: &mut usize) -> Result<()> {
+    loop {
+        line.clear();
+        *number += 1;
+        let bytes = input
+            .read_line(line)
+            .map_err(|e| ProtiumError::Format(format!("NDJSON line {number}: {e}")))?;
+        if bytes == 0 || !line.trim().is_empty() {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

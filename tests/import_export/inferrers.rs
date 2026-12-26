@@ -578,6 +578,19 @@ fn json_ndjson_format() {
 }
 
 #[test]
+fn json_errors_name_the_line_in_the_file() {
+    for (json, reason) in [
+        ("\n\n{\"a\":1}\n\n{\"a\"}\n", "error at line 5"),
+        ("\n\n[1]", "must contain only objects"),
+        ("\n\n{\"a\":1}\n[1]", "line 4 is not a JSON object"),
+        ("\n\n7", "line 3 is not a JSON object"),
+    ] {
+        let error = schema_from_json_str(json).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn json_too_many_variants_falls_back_to_utf8() {
     // 4 distinct kinds with default max 3 → Utf8.
     let json = r#"[{"x": 1}, {"x": "hello"}, {"x": true}, {"x": 3.14}]"#;

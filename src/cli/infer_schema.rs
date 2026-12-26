@@ -36,6 +36,9 @@ pub fn run(
             ber: None,
         };
         super::loader::check_null_values(null_values, fmt)?;
+        if fmt == super::loader::Format::Parquet {
+            super::loader::check_reads_again(input, super::loader::SAVE_INPUT)?;
+        }
         super::loader::infer_schema_for_fmt(input, fmt, &opts)
     }
     .with_context(|| format!("inferring schema from '{}'", input.display()))?;

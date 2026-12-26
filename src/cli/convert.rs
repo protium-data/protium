@@ -310,6 +310,19 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
         return super::split::run(&opts, decoder);
     }
 
+    // Finding types or encodings takes another pass, and typed files are opened twice.
+    let advice = match from_fmt {
+        Fmt::Csv | Fmt::Json if schema_path.is_some() => None,
+        Fmt::Ber if !optimize => None,
+        Fmt::Csv | Fmt::Json => Some(
+            "Make a schema first with infer-schema or optimize-schema and pass it with --schema",
+        ),
+        _ => Some(super::loader::SAVE_INPUT),
+    };
+    if let Some(advice) = advice {
+        super::loader::check_reads_again(input, advice)?;
+    }
+
     // Resolve schema.
     let mut given = schema_path.map(load_schema_file).transpose()?;
     // What is given with the command is used instead of what the schema says.
@@ -371,12 +384,10 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
         })?;
         Ok(left_out)
     };
-    // The types of BER records come from their ASN.1 modules, not from a sample. To find other
-    // types, the input is read again, which pipes do not allow.
-    let can_widen = schema_path.is_some()
-        && !strict_schema
-        && from_fmt != Fmt::Ber
-        && std::fs::metadata(input).is_ok_and(|m| m.is_file());
+    // The types of BER records come from their ASN.1 modules, not from a sample.
+    let may_widen = schema_path.is_some() && !strict_schema && from_fmt != Fmt::Ber;
+    // To find other types, the input is read again.
+    let can_widen = may_widen && !super::loader::reads_once(input);
     let widen = || {
         super::widen::widen(input, loader_fmt, &load_opts, &schema)
             .with_context(|| format!("loading data from '{}'", input.display()))
@@ -390,6 +401,11 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
                 Some(wider) => import(&wider)?,
                 None => return Err(e),
             },
+            Err(e) if may_widen && e.is::<super::loader::Misfit>() => bail!(
+                "{e:#}. The type cannot be changed, because '{}' can be read only once. \
+                 Correct the schema, or save the input to a file first",
+                input.display()
+            ),
             result => result?,
         }
     };

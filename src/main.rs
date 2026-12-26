@@ -278,8 +278,9 @@ struct ConvertArgs {
     /// `optimize-schema`. Only for writing .protium
     ///
     /// If a value does not fit its type in the schema, the column gets a type that
-    /// all values fit, and a warning says so. Columns that the schema does not have
-    /// are left out, also with a warning.
+    /// all values fit, and a warning says so. If the input is a pipe, which can be
+    /// read only once, it is an error. Columns that the schema does not have are left
+    /// out, also with a warning.
     #[arg(long, value_name = "SCHEMA.json")]
     schema: Option<PathBuf>,
     /// Treat the schema as a contract: fail if a value does not fit its type, or if
