@@ -37,6 +37,7 @@
 //! * All columns are either `Primitive(I64)`, `Primitive(F64)`, `Uuid` or `Utf8`.
 //! * An all-null column defaults to `Utf8` (not enough information to infer).
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -47,8 +48,8 @@ use crate::{
 };
 
 use super::encodings::default_encodings;
-use super::row_view::{PresenceIndex, RowView};
-use super::text::is_uuid;
+use super::row_view::{JsonValue, PresenceIndex, RowView};
+use super::text::{hex_encode, is_uuid};
 
 // ---------------------------------------------------------------------------
 // Public options
@@ -423,9 +424,11 @@ fn places(columns: &mut Vec<(String, ColState)>, names: Vec<String>, more: bool)
 #[derive(Debug, Clone)]
 pub struct CsvWriteOptions {
     /// When `true`, return an error instead of JSON-stringifying [`LogicalColumn::List`],
-    /// [`LogicalColumn::Map`], and [`LogicalColumn::Union`] columns.
+    /// [`LogicalColumn::Map`], and [`LogicalColumn::Union`] columns, also inside of
+    /// structs, dictionaries and values that can be null.
     ///
-    /// [`LogicalColumn::Struct`] always flattens to dotted sub-columns regardless of this flag.
+    /// [`LogicalColumn::Struct`] flattens to dotted sub-columns regardless of this flag,
+    /// except in the values of a dictionary, which are JSON too.
     pub strict: bool,
     /// Field delimiter byte. Default: `b','`.
     pub delimiter: u8,
@@ -462,12 +465,12 @@ struct FlatCol<'a> {
 
 impl FlatCol<'_> {
     /// Format the cell for logical row `row`; empty if any wrapper is null.
-    fn cell_at(&self, row: usize) -> String {
+    fn cell_at(&self, row: usize) -> Result<String> {
         let mut idx = row;
         for gate in &self.gates {
             match gate.compact(idx) {
                 Some(compacted) => idx = compacted,
-                None => return String::new(),
+                None => return Ok(String::new()),
             }
         }
         format_cell(&self.source, idx)
@@ -519,25 +522,12 @@ fn flatten_column<'a>(
             flatten_column(prefix, value, inner, &inner_gates, opts, flat)?;
         }
 
-        // ── Nullable<Nullable<…>> or Nullable<non-Struct> ────────────────────
-        // The outer Nullable stays as a single flat column; `format_cell` already
-        // handles Nullable variants recursively.
-        (LogicalColumn::Nullable { .. }, _) => {
-            push_simple(prefix, lc, lt, gates, flat)?;
-        }
-
-        // ── List / Map / Union → JSON-stringify or strict error ───────────────
-        (
-            LogicalColumn::List { .. } | LogicalColumn::Map { .. } | LogicalColumn::Union { .. },
-            _,
-        ) => {
-            if opts.strict {
-                let type_name = match lc {
-                    LogicalColumn::List { .. } => "List",
-                    LogicalColumn::Map { .. } => "Map",
-                    LogicalColumn::Union { .. } => "Union",
-                    _ => unreachable!(),
-                };
+        // ── Everything else → one flat column ────────────────────────────────
+        // `format_cell` handles the other Nullable variants recursively.
+        _ => {
+            if opts.strict
+                && let Some(type_name) = json_cell_type(lt)
+            {
                 return Err(ProtiumError::Schema {
                     column: prefix.to_string(),
                     reason: format!(
@@ -547,31 +537,28 @@ fn flatten_column<'a>(
                     ),
                 });
             }
-            push_simple(prefix, lc, lt, gates, flat)?;
-        }
-
-        // ── Everything else → one flat column ────────────────────────────────
-        _ => {
-            push_simple(prefix, lc, lt, gates, flat)?;
+            flat.push(FlatCol {
+                header: prefix.to_string(),
+                source: RowView::new(lc, lt)?,
+                gates: gates.to_vec(),
+            });
         }
     }
     Ok(())
 }
 
-/// Push a single non-struct flat column that sits inside `gates`.
-fn push_simple<'a>(
-    header: &str,
-    source: &'a LogicalColumn,
-    lt: &'a LogicalType,
-    gates: &[Rc<PresenceIndex<'a>>],
-    flat: &mut Vec<FlatCol<'a>>,
-) -> Result<()> {
-    flat.push(FlatCol {
-        header: header.to_string(),
-        source: RowView::new(source, lt)?,
-        gates: gates.to_vec(),
-    });
-    Ok(())
+/// The type whose values [`format_cell`] writes as JSON, if `lt` is or holds one.
+fn json_cell_type(lt: &LogicalType) -> Option<&'static str> {
+    match lt {
+        LogicalType::Struct { .. } => Some("Struct"),
+        LogicalType::List { .. } => Some("List"),
+        LogicalType::Map { .. } => Some("Map"),
+        LogicalType::Union { .. } => Some("Union"),
+        LogicalType::Nullable { inner } | LogicalType::Dictionary { inner } => {
+            json_cell_type(inner)
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,14 +606,16 @@ pub fn write_csv<W: std::io::Write>(
 ///
 /// Struct columns are always flattened to dotted sub-columns (e.g. `addr.street`).
 /// When `options.strict` is `true`, List / Map / Union columns produce an error
-/// instead of being JSON-stringified.
+/// instead of being JSON-stringified, also inside of other types.
 ///
 /// # Errors
 ///
 /// Returns [`ProtiumError::Schema`] if:
 /// - A column referenced in `schema` is missing from `columns`.
 /// - Row counts are inconsistent across top-level columns.
-/// - `options.strict` is `true` and a List / Map / Union column is encountered.
+/// - `options.strict` is `true` and a cell would have to hold JSON.
+/// - Two columns would have the same name, such as `addr.zip` and the field `zip` of
+///   the struct `addr`.
 pub fn write_csv_with_options<W: std::io::Write>(
     schema: &Schema,
     columns: &std::collections::HashMap<String, LogicalColumn>,
@@ -673,6 +662,15 @@ pub fn write_csv_with_options<W: std::io::Write>(
     for (col_name, lc, lt) in &top_cols {
         flatten_column(col_name, lc, lt, &[], options, &mut flat)?;
     }
+    let mut names = HashSet::with_capacity(flat.len());
+    if let Some(second) = flat.iter().find(|fc| !names.insert(fc.header.as_str())) {
+        return Err(ProtiumError::Schema {
+            column: second.header.clone(),
+            reason: "two columns would have this name in a CSV file, where the fields of a \
+                     struct are columns with a dot in the name; use JSON or Parquet instead"
+                .into(),
+        });
+    }
 
     // Build a csv::Writer wrapping our writer.
     let mut csv_wtr = csv::WriterBuilder::new()
@@ -686,8 +684,12 @@ pub fn write_csv_with_options<W: std::io::Write>(
         .map_err(|e| ProtiumError::Format(format!("CSV write error: {e}")))?;
 
     // Data rows.
+    let mut record = Vec::with_capacity(flat.len());
     for row in 0..row_count {
-        let record: Vec<String> = flat.iter().map(|fc| fc.cell_at(row)).collect();
+        record.clear();
+        for fc in &flat {
+            record.push(fc.cell_at(row)?);
+        }
         csv_wtr
             .write_record(&record)
             .map_err(|e| ProtiumError::Format(format!("CSV write error: {e}")))?;
@@ -704,15 +706,15 @@ pub fn write_csv_with_options<W: std::io::Write>(
 ///
 /// This is called from [`FlatCol::cell_at`] after null-checks and compaction
 /// have already been applied — `row` indexes the view's own column.
-fn format_cell(view: &RowView<'_>, row: usize) -> String {
-    match view.col {
+fn format_cell(view: &RowView<'_>, row: usize) -> Result<String> {
+    Ok(match view.col {
         LogicalColumn::Primitive(cd) => format_column_data_cell(cd, row),
         LogicalColumn::Utf8(v) => v.get(row).unwrap_or_default().to_owned(),
         LogicalColumn::Binary(v) => v.get(row).map(hex_encode).unwrap_or_default(),
-        LogicalColumn::Nullable { .. } => view
-            .compact(row)
-            .map(|idx| format_cell(&view.children[0], idx))
-            .unwrap_or_default(),
+        LogicalColumn::Nullable { .. } => match view.compact(row) {
+            Some(idx) => format_cell(&view.children[0], idx)?,
+            None => String::new(),
+        },
         // Semantic types — render as human-readable strings.
         LogicalColumn::Bool(v) => v.get(row).map(|b| b.to_string()).unwrap_or_default(),
         LogicalColumn::Decimal128 { .. }
@@ -726,16 +728,15 @@ fn format_cell(view: &RowView<'_>, row: usize) -> String {
         // Dictionary{inner}: look up the dictionary entry for this row's index.
         LogicalColumn::Dictionary { indices, .. } => {
             let idx = indices.get(row).copied().unwrap_or(0) as usize;
-            format_cell(&view.children[0], idx)
+            format_cell(&view.children[0], idx)?
         }
         // Nested / complex types: stringify as compact JSON.
         LogicalColumn::Struct { .. }
         | LogicalColumn::List { .. }
         | LogicalColumn::Map { .. }
-        | LogicalColumn::Union { .. } => logical_column_row_to_json(view, row)
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
-    }
+        | LogicalColumn::Union { .. } => serde_json::to_string(&JsonValue { view, row })
+            .map_err(|e| ProtiumError::Format(format!("CSV write error: {e}")))?,
+    })
 }
 
 /// Format a [`ColumnData`] value at `row` as a display string.
@@ -754,142 +755,6 @@ fn format_column_data_cell(cd: &ColumnData, row: usize) -> String {
         ColumnData::F64(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::Bytes(v) => hex_encode(v.as_slice()),
     }
-}
-
-/// Hex-encode a byte slice.
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Attempt to convert a single row of a [`LogicalColumn`] to a
-/// [`serde_json::Value`] for use as a CSV cell.
-fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_json::Value> {
-    use serde_json::{Value, json};
-    match view.col {
-        LogicalColumn::Primitive(cd) => Some(column_data_row_to_json(cd, row)),
-        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.to_owned())),
-        LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
-        LogicalColumn::Struct { fields } => {
-            let mut obj = serde_json::Map::new();
-            for ((name, _), child) in fields.iter().zip(&view.children) {
-                if let Some(val) = logical_column_row_to_json(child, row) {
-                    obj.insert(name.clone(), val);
-                }
-            }
-            Some(Value::Object(obj))
-        }
-        LogicalColumn::List { offsets, .. } => {
-            let start = *offsets.get(row)? as usize;
-            let end = *offsets.get(row + 1)? as usize;
-            let arr: Vec<Value> = (start..end)
-                .filter_map(|i| logical_column_row_to_json(&view.children[0], i))
-                .collect();
-            Some(Value::Array(arr))
-        }
-        LogicalColumn::Map { offsets, .. } => {
-            let start = *offsets.get(row)? as usize;
-            let end = *offsets.get(row + 1)? as usize;
-            let mut obj = serde_json::Map::new();
-            for i in start..end {
-                let k = logical_column_row_to_json(&view.children[0], i)
-                    .map(|v| match v {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                let v = logical_column_row_to_json(&view.children[1], i).unwrap_or(Value::Null);
-                obj.insert(k, v);
-            }
-            Some(Value::Object(obj))
-        }
-        LogicalColumn::Nullable { .. } => match view.compact(row) {
-            Some(idx) => logical_column_row_to_json(&view.children[0], idx),
-            None => Some(Value::Null),
-        },
-        LogicalColumn::Union { tags, variants } => {
-            let tag = *tags.get(row)? as usize;
-            let (vname, _) = variants.get(tag)?;
-            let vrow = view.compact(row)?;
-            let val = logical_column_row_to_json(&view.children[tag], vrow).unwrap_or(Value::Null);
-            Some(json!({ vname.as_str(): val }))
-        }
-        // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary { indices, .. } => {
-            let idx = *indices.get(row)? as usize;
-            logical_column_row_to_json(&view.children[0], idx)
-        }
-        LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
-        // Semantic types — render as JSON strings.
-        LogicalColumn::Decimal128 { .. }
-        | LogicalColumn::Date32 { .. }
-        | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. }
-        | LogicalColumn::Time { .. }
-        | LogicalColumn::Duration { .. }
-        | LogicalColumn::Decimal256 { .. }
-        | LogicalColumn::Uuid(_) => view.text(row).map(Value::String),
-    }
-}
-
-/// Convert a single [`ColumnData`] element at `row` to a [`serde_json::Value`].
-fn column_data_row_to_json(cd: &ColumnData, row: usize) -> serde_json::Value {
-    use serde_json::Value;
-    match cd {
-        ColumnData::I8(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::I16(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::I32(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::I64(v) => v.get(row).map(|x| json_number(*x)).unwrap_or(Value::Null),
-        ColumnData::U8(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::U16(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::U32(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::U64(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::F16(v) => v
-            .get(row)
-            .and_then(|x| serde_json::Number::from_f64(x.to_f64()))
-            .map_or(Value::Null, Value::Number),
-        ColumnData::F32(v) => v
-            .get(row)
-            .map(|x| {
-                serde_json::Number::from_f64(*x as f64)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null),
-        ColumnData::F64(v) => v
-            .get(row)
-            .map(|x| {
-                serde_json::Number::from_f64(*x)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null),
-        ColumnData::Bytes(v) => Value::String(hex_encode(v.as_slice())),
-    }
-}
-
-fn json_number(n: i64) -> serde_json::Value {
-    serde_json::Value::Number(serde_json::Number::from(n))
 }
 
 // ---------------------------------------------------------------------------
@@ -991,6 +856,95 @@ mod tests {
             })
             .collect();
         assert_eq!(parsed[1][0], ""); // null row produces empty cell
+    }
+
+    /// The cells of a CSV file with one column.
+    fn cells(lt: LogicalType, column: LogicalColumn) -> Vec<String> {
+        let schema = Schema::new(vec![ColumnSpec::new("v", lt, vec![])]);
+        let mut out = Vec::new();
+        write_csv(&schema, &HashMap::from([("v".into(), column)]), &mut out).unwrap();
+        csv::Reader::from_reader(out.as_slice())
+            .records()
+            .map(|record| record.unwrap()[0].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn numbers_in_lists_maps_and_unions_are_exact() {
+        use ColumnData::*;
+        let numbers = [
+            (I8(vec![i8::MIN, i8::MAX]), "[-128,127]"),
+            (I16(vec![i16::MIN, i16::MAX]), "[-32768,32767]"),
+            (I32(vec![i32::MIN, i32::MAX]), "[-2147483648,2147483647]"),
+            (
+                I64(vec![i64::MIN, i64::MAX]),
+                "[-9223372036854775808,9223372036854775807]",
+            ),
+            (U8(vec![0, u8::MAX]), "[0,255]"),
+            (U16(vec![0, u16::MAX]), "[0,65535]"),
+            (U32(vec![0, u32::MAX]), "[0,4294967295]"),
+            (U64(vec![0, u64::MAX]), "[0,18446744073709551615]"),
+            (
+                F16([-0.5, 65504.0].map(crate::f16::from_f32).into()),
+                "[-0.5,65504.0]",
+            ),
+            (F32(vec![-0.5, 0.25]), "[-0.5,0.25]"),
+            (F64(vec![0.1, -1.5]), "[0.1,-1.5]"),
+            // JSON does not have these.
+            (F64(vec![f64::NAN, f64::INFINITY]), "[null,null]"),
+        ];
+        for (values, want) in numbers {
+            let inner = Box::new(LogicalType::Primitive {
+                data_type: values.data_type(),
+            });
+            let list = LogicalColumn::List {
+                offsets: vec![0, 2],
+                values: Box::new(LogicalColumn::Primitive(values)),
+            };
+            assert_eq!(cells(LogicalType::List { inner }, list), [want]);
+        }
+
+        let u64s = || LogicalColumn::Primitive(U64(vec![u64::MAX]));
+        let number = || LogicalType::Primitive {
+            data_type: DataType::U64,
+        };
+        let map = LogicalType::Map {
+            key: Box::new(number()),
+            value: Box::new(number()),
+        };
+        let entries = LogicalColumn::Map {
+            offsets: vec![0, 1],
+            keys: Box::new(u64s()),
+            values: Box::new(u64s()),
+        };
+        assert_eq!(
+            cells(map, entries),
+            [r#"{"18446744073709551615":18446744073709551615}"#]
+        );
+        let union = LogicalType::Union {
+            variants: vec![("n".into(), number())],
+        };
+        let values = LogicalColumn::Union {
+            tags: vec![0],
+            variants: vec![("n".into(), u64s())],
+        };
+        assert_eq!(cells(union, values), [r#"{"n":18446744073709551615}"#]);
+    }
+
+    /// Parquet files can have maps like that.
+    #[test]
+    fn entries_of_a_map_with_the_same_key_are_all_written() {
+        let map = LogicalType::Map {
+            key: Box::new(LogicalType::Utf8),
+            value: Box::new(LogicalType::Bool),
+        };
+        let entries = LogicalColumn::Map {
+            offsets: vec![0, 0, 3],
+            keys: Box::new(LogicalColumn::utf8(["a", "b", "a"]).unwrap()),
+            values: Box::new(LogicalColumn::Bool(vec![true, true, false])),
+        };
+        let want = ["{}", r#"{"a":true,"b":true,"a":false}"#];
+        assert_eq!(cells(map, entries), want);
     }
 
     #[test]

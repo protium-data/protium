@@ -16,6 +16,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   of 2 MB. The process needs no more memory than before, and gives nearly all of it back.
 - Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
   that is needed, not to the end of the page.
+- Exports to JSON take 45 to 60 % less CPU time, and JSON input 15 to 45 % (three tables). JSON
+  input also needs only half as much memory, and an array of objects a quarter.
 - `infer-schema`, `optimize-schema` and `convert` find the types of CSV and NDJSON files while
   they read them, instead of loading the whole file first. For a CSV file of 455 MB,
   `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
@@ -53,10 +55,17 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   needs pyarrow 16 or later, and says so if it finds an older one.
 - Exports to Avro wrote unsigned 64-bit numbers above 9223372036854775807 as negative ones.
   Avro has no type for them, so they are an error now, with the column and the row.
+- Exports to CSV wrote such numbers inside of lists, maps and unions as negative ones too.
+- `convert --csv-strict` did not notice lists, maps and unions that can be null or that are
+  inside of a dictionary.
+- Exports to CSV could write two columns with the same name: a column `pos.lat` next to the
+  field `lat` of a struct `pos`. This is an error now, and so is reading such files with
+  `convert --schema`, which took only the last of the columns.
 - Avro files with a `duration` can be converted. It becomes its 12 bytes, because Protium has no
   type for months, days and milliseconds in one value.
 - Avro decimals with more than 128 bits are an error if their type has 38 digits or fewer. The
   first digits were lost without a message.
+- `--delimiter` accepted a quote, with which texts were read and written wrongly.
 - ASN.1: records with a `CHOICE` that has alternatives after `...` could not be exported to
   Parquet, because these alternatives were nullable in the schema. They never are now, so
   such schemas are different from before.
@@ -79,6 +88,23 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   another order in every run.
 - Files with more than 40 structs inside of each other could be written but not opened: "json
   error: recursion limit exceeded". The limit is 64 levels of types, as documented.
+- JSON: columns and fields have the order of the file, and exported objects that of the
+  columns. The program sorted them by the alphabet, in both directions and also in the nested
+  cells of CSV files.
+- JSON objects that have a name twice are an error, with the line and the character. The last
+  value was kept, and the others were lost without a message.
+- The message for JSON objects that are written over several lines says what to do with them. It
+  was "EOF while parsing an object".
+- JSON values that are nested more than 16 levels deep can be converted, up to the 64 levels
+  that types can have. Beyond it, the message names the column and the limit. Parquet files
+  with 64 levels can be read too, not only written.
+- JSON files that begin with a byte order mark can be converted, like CSV files.
+- JSON objects that are always `{}`, and Avro records without fields, become maps of texts,
+  which stay `{}` in all formats. They were an error, or the rows were lost.
+- JSON fields with negative integers and others above 9223372036854775807 become texts, as in
+  CSV files. They could not be converted.
+- Maps with a key twice, as Parquet files can have: exports to JSON and CSV wrote only the last
+  of the values. They write all of them, and an export to Avro, which cannot, is an error.
 - `protium slice` emptied its output before it read the input. If both were the same file, the
   data was lost, and a wrong column name left an empty file. The output is replaced only when
   the new one is complete, as `convert` does it. The message at the end goes to stderr, so

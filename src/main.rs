@@ -42,13 +42,17 @@ mod cli;
 
 /// Parse a `--delimiter` string into a single ASCII byte.
 ///
-/// Accepts any single ASCII character (e.g. `","`, `";"`, `"|"`).
+/// Accepts any single ASCII character (e.g. `","`, `";"`, `"|"`) other than
+/// those that CSV needs itself: the quote and the line breaks.
 /// Returns an error for empty strings, multi-character strings, or
 /// non-ASCII characters.
 fn parse_delimiter(s: &str) -> anyhow::Result<u8> {
     match s.as_bytes() {
-        [b] if b.is_ascii() => Ok(*b),
-        _ => anyhow::bail!("--delimiter must be a single ASCII character, got {s:?}"),
+        [b] if b.is_ascii() && !b"\"\r\n".contains(b) => Ok(*b),
+        _ => anyhow::bail!(
+            "--delimiter must be a single ASCII character other than a quote or a line break, \
+             got {s:?}"
+        ),
     }
 }
 

@@ -21,12 +21,12 @@
 //!
 //! | Observed JSON value(s) | Inferred [`crate::LogicalType`] |
 //! |---|---|
-//! | Integer numbers only | `Primitive(I64)`; `Primitive(U64)` if one is too large |
+//! | Integer numbers only | `Primitive(I64)`; `Primitive(U64)` if one is too large for it; `Utf8` if there are negative ones too |
 //! | Float numbers only | `Primitive(F64)` |
 //! | Boolean values only | `Bool` |
 //! | Integer + Float | `Primitive(F64)` if it holds all the integers exactly, otherwise `Union` |
 //! | Strings only | `Utf8`; `Uuid` if all are UUIDs in lower case with hyphens |
-//! | Objects only | `Struct { fields }` (recursive) |
+//! | Objects only | `Struct { fields }` (recursive); `Map` of texts if all are `{}` |
 //! | Arrays only | `List { inner }` (element type merged across all rows) |
 //! | `null` + one other type | `Nullable { inner: T }` |
 //! | Several incompatible non-null types | `Union { variants }` |
@@ -39,8 +39,8 @@
 //!
 //! # Limitations
 //!
-//! * Nested types are inferred recursively but depth is capped at
-//!   16 levels (`JSON_MAX_DEPTH`) to avoid unbounded recursion.
+//! * Values can be nested as deeply as types, which is 64 levels
+//!   ([`crate::MAX_NESTED_DEPTH`]). Deeper ones are an error.
 //! * Union variant names are fixed: `"bool"`, `"int"`, `"float"`, `"string"`,
 //!   `"object"`, `"array"` — these become wire-frozen once written to a `.protium`
 //!   file (per Protium Union semantics).
@@ -50,20 +50,24 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use serde_json::{Map, Number, Value};
+use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::map::{Entry, Map};
+use serde_json::{Number, Value};
 
-use crate::{ColumnSpec, DataType, FieldSpec, LogicalType, ProtiumError, Result, Schema};
+use crate::{
+    ColumnSpec, DataType, FieldSpec, LogicalType, MAX_NESTED_DEPTH, ProtiumError, Result, Schema,
+};
 
 use super::encodings::default_encodings;
-use super::row_view::RowView;
+use super::record_type;
+use super::row_view::{JsonValue, RowView};
 use super::text::is_uuid;
 
-/// Maximum JSON nesting depth for type inference.
+/// How many levels of objects and arrays the value of a field can have. Types have fewer
+/// ([`MAX_NESTED_DEPTH`]), but not every field becomes a column.
 ///
-/// Values deeper than this are treated as `Utf8` (raw JSON string).
-/// The value 16 limits recursion during type inference to avoid unbounded
-/// stack usage on pathologically nested input.
-const JSON_MAX_DEPTH: usize = 16;
+/// It has to stay below the limit of `serde_json`, which counts the record too: 127.
+const JSON_MAX_DEPTH: usize = 124;
 
 /// Integers up to here have an exact `f64`.
 const MAX_EXACT_F64: u64 = 1 << 53;
@@ -149,22 +153,22 @@ impl JsonInferrer {
         self.add_reader(json.as_bytes())
     }
 
-    /// Like [`JsonInferrer::add`], but keeps only one line of NDJSON in memory. A JSON array
-    /// is read completely.
+    /// Like [`JsonInferrer::add`], but keeps only one line of NDJSON in memory, or the text
+    /// of a JSON array.
     pub fn add_reader(&mut self, json: impl BufRead) -> Result<()> {
         let left = self.opts.max_records - self.acc.total_records;
-        for record in records(json, None)?.take(left) {
-            self.acc.observe(&record?, 0);
-        }
-        Ok(())
+        for_each_record(json, None, left, |record| {
+            self.acc.observe(&record);
+            Ok(())
+        })
     }
 
-    /// The schema for the files so far. An error if they have no records.
+    /// The schema for the files so far. An error if they have no records with fields.
     pub fn schema(&self) -> Result<Schema> {
-        if self.acc.total_records == 0 {
+        if self.acc.fields.is_empty() {
             return Err(ProtiumError::Schema {
                 column: "<json>".into(),
-                reason: "JSON input has no objects to infer a schema from".into(),
+                reason: "JSON input has no objects with fields to infer a schema from".into(),
             });
         }
         let schema = Schema::new(columns_from_acc(&self.acc, &self.opts));
@@ -177,17 +181,26 @@ impl JsonInferrer {
 // Record parsing
 // ---------------------------------------------------------------------------
 
-/// The objects of a JSON array, or of NDJSON, which has one on every line. The first line
-/// that is not blank shows which of them `input` is.
+/// Call `f` on up to `max_records` objects of a JSON array, or of NDJSON, which has one on
+/// every line.
 ///
-/// `input` is read once. An array is read completely, NDJSON one line at a time.
+/// `input` is read once. Only one object at a time is in memory. The text of an array is
+/// read completely, NDJSON line by line.
 ///
 /// Integers that are too large for 64 bits are strings if a float does not have all of their
 /// digits. So are fractions, but only where `schema` has decimals.
-pub fn records(
+///
+/// # Errors
+///
+/// [`ProtiumError::Format`] with the place in the file, for text that is not JSON and for
+/// objects that have a name twice, because only one of the values could be kept.
+/// [`ProtiumError::Schema`] for values that are not objects. The errors of `f`.
+pub fn for_each_record<E: From<ProtiumError>>(
     mut input: impl BufRead,
     schema: Option<&Schema>,
-) -> Result<impl Iterator<Item = Result<Map<String, Value>>>> {
+    max_records: usize,
+    mut f: impl FnMut(Map<String, Value>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     // The type of a record, as far as it has decimals.
     let columns = schema.into_iter().flat_map(|schema| &schema.columns);
     let decimals = columns.filter(|c| has_decimals(&c.logical_type));
@@ -195,79 +208,134 @@ pub fn records(
     let lt = LogicalType::Struct {
         fields: fields.collect(),
     };
-
-    let mut line = String::new();
-    let mut number = 0;
-    next_line(&mut input, &mut line, &mut number)?;
-
-    let mut array = Vec::new();
-    if line.trim_start().starts_with('[') {
-        input.read_to_string(&mut line)?;
-        let inner = Box::new(lt.clone());
-        array = match parse(&line, &LogicalType::List { inner }) {
-            Ok(Value::Array(items)) => items,
-            Ok(value) => vec![value],
-            Err(e) => return Err(ProtiumError::Format(format!("JSON parse error: {e}"))),
-        };
-        line = String::new();
-    }
-    let array = array.into_iter().map(|item| match item {
-        Value::Object(record) => Ok(record),
-        _ => Err(ProtiumError::Schema {
-            column: "<json>".into(),
-            reason: "JSON array must contain only objects".into(),
-        }),
-    });
-
-    // Nothing is left after an array.
-    let mut next = move || {
-        if line.is_empty() {
-            next_line(&mut input, &mut line, &mut number)?;
-        }
-        if line.is_empty() {
-            return Ok(None);
-        }
-        let value = parse(&line, &lt);
-        line.clear();
-        match value {
-            Ok(Value::Object(record)) => Ok(Some(record)),
-            Ok(_) => Err(ProtiumError::Schema {
-                column: "<json>".into(),
-                reason: format!("NDJSON line {number} is not a JSON object"),
-            }),
-            Err(e) => Err(ProtiumError::Format(format!(
-                "NDJSON parse error at line {number}: {e}"
-            ))),
-        }
+    let unreadable = |place: String, error: std::io::Error| {
+        ProtiumError::Format(format!("JSON error {place}: {error}"))
     };
-    Ok(array.chain(std::iter::from_fn(move || next().transpose())))
+    let mut records = 0;
+    let mut line = 0;
+    let mut text = String::new();
+    while records < max_records {
+        text.clear();
+        line += 1;
+        let bytes = input.read_line(&mut text);
+        if bytes.map_err(|e| unreadable(format!("at line {line}"), e))? == 0 {
+            break;
+        }
+        // Some programs write a byte order mark first.
+        if line == 1 && text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        if records == 0 && text.trim_start().starts_with('[') {
+            let bytes = input.read_to_string(&mut text);
+            bytes.map_err(|e| unreadable(format!("after line {line}"), e))?;
+            return for_each_item(text.trim_end(), line, &lt, max_records, f);
+        }
+        // Without the line break, or the end of the record would be in the next line.
+        let text = text.trim_end();
+        let cut = "the object does not end in this line; write every object on one line, or \
+                   all of them in one array";
+        let (value, len) =
+            parse_record(text, &lt).map_err(|e| with_place(e, text, 0, line, cut))?;
+        let Value::Object(record) = value else {
+            return Err(no_object(format!("NDJSON line {line} is not a JSON object")).into());
+        };
+        check_end(text, len, line, "there is more after the object")?;
+        f(record)?;
+        records += 1;
+    }
+    Ok(())
 }
 
-/// Read the next line that is not blank, and count the lines in `number`. At the end of
-/// `input`, `line` is empty.
-fn next_line(input: &mut impl BufRead, line: &mut String, number: &mut usize) -> Result<()> {
-    loop {
-        line.clear();
-        *number += 1;
-        let bytes = input
-            .read_line(line)
-            .map_err(|e| ProtiumError::Format(format!("NDJSON line {number}: {e}")))?;
-        if bytes == 0 || !line.trim().is_empty() {
+/// Call `f` on up to `max_records` objects of the array in `text`, whose first line is line
+/// `first_line` of a file. The objects have type `lt`.
+fn for_each_item<E: From<ProtiumError>>(
+    text: &str,
+    first_line: usize,
+    lt: &LogicalType,
+    max_records: usize,
+    mut f: impl FnMut(Map<String, Value>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let cut = "the file ends inside of the array";
+    let byte = |at: usize| text.as_bytes().get(at);
+    let start = text.find('[').map_or(text.len(), |at| at + 1);
+    let mut at = skip_space(text, start);
+    let mut is_end = byte(at) == Some(&b']');
+    let mut records = 0;
+    while !is_end {
+        if records == max_records {
             return Ok(());
         }
+        let result = parse_record(&text[at..], lt);
+        let (value, len) = result.map_err(|e| with_place(e, text, at, first_line, cut))?;
+        let Value::Object(record) = value else {
+            return Err(no_object("JSON array must contain only objects".into()).into());
+        };
+        f(record)?;
+        records += 1;
+        at = skip_space(text, at + len);
+        is_end = match byte(at) {
+            Some(b',') => {
+                at = skip_space(text, at + 1);
+                false
+            }
+            Some(b']') => true,
+            Some(_) => {
+                let reason = "expected `,` or `]` after an object";
+                return Err(error_before(text, at + 1, first_line, reason).into());
+            }
+            None => return Err(error_before(text, at, first_line, cut).into()),
+        };
+    }
+    let reason = "there is more after the array";
+    check_end(text, at + 1, first_line, reason).map_err(E::from)
+}
+
+fn no_object(reason: String) -> ProtiumError {
+    ProtiumError::Schema {
+        column: "<json>".into(),
+        reason,
     }
 }
 
-/// Parse JSON. serde_json makes floats of fractions, and of integers that are too large for
+/// The position of the first character from `at` on that is not white space in JSON.
+fn skip_space(text: &str, at: usize) -> usize {
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    at + text.as_bytes()[at..]
+        .iter()
+        .take_while(|&b| is_space(b))
+        .count()
+}
+
+/// Fail for `reason` if `text` has more than white space from `at` on.
+fn check_end(text: &str, at: usize, first_line: usize, reason: &str) -> Result<()> {
+    let next = skip_space(text, at);
+    if next == text.len() {
+        return Ok(());
+    }
+    Err(error_before(text, next + 1, first_line, reason))
+}
+
+/// Parse the record at the start of `json`, which has type `lt`. Returns it with the length of
+/// its text.
+///
+/// serde_json makes floats of fractions, and of integers that are too large for
 /// 64 bits. Here, integers that lose digits by that become strings, and so do fractions where
 /// type `lt` has decimals.
-fn parse(json: &str, lt: &LogicalType) -> serde_json::Result<Value> {
-    let json = json.trim();
-    let mut value = serde_json::from_str(json)?;
+fn parse_record(json: &str, lt: &LogicalType) -> serde_json::Result<(Value, usize)> {
+    let read = |json: &str| {
+        let mut parser = serde_json::Deserializer::from_str(json);
+        let value = ValueReader { depth: 0 }.deserialize(&mut parser)?;
+        serde_json::Result::Ok((value, parser.into_iter::<IgnoredAny>().byte_offset()))
+    };
+    let (mut value, len) = read(json)?;
+    let json = &json[..len];
     if has_large_float(&value)
         && let Some(quoted) = quote_numbers(json, is_large_integer)
     {
-        value = serde_json::from_str(&quoted)?;
+        value = read(&quoted)?.0;
     }
     // Short fractions keep their digits, unless they have an exponent that is too small.
     let is_long = |number: &str| {
@@ -277,9 +345,9 @@ fn parse(json: &str, lt: &LogicalType) -> serde_json::Result<Value> {
     if has_decimals(lt)
         && let Some(quoted) = quote_numbers(json, is_long)
     {
-        take_decimals(lt, &mut value, &mut serde_json::from_str(&quoted)?);
+        take_decimals(lt, &mut value, &mut read(&quoted)?.0);
     }
-    Ok(value)
+    Ok((value, len))
 }
 
 /// Take the decimals in `value`, which has type `lt`, from `quoted`, the same value with
@@ -404,6 +472,141 @@ fn digits(number: &str) -> impl Iterator<Item = char> {
     digits.chars().filter(|&c| c != '.')
 }
 
+/// An error of `serde_json` in the part of `text` that begins at `at`. `cut` says what is
+/// wrong if the text ends too early.
+fn with_place(
+    error: serde_json::Error,
+    text: &str,
+    at: usize,
+    first_line: usize,
+    cut: &str,
+) -> ProtiumError {
+    // `serde_json` counts lines and bytes from `at` on.
+    let (line, column) = (error.line(), error.column());
+    let error = error.to_string();
+    let place = format!(" at line {line} column {column}");
+    let reason = error.strip_suffix(&place).unwrap_or(&error);
+    // The name of the column may come first.
+    let reason = match reason.split_once("EOF while parsing") {
+        Some((column, _)) => format!("{column}{cut}"),
+        None => reason.to_owned(),
+    };
+    let lines = text[at..].split_inclusive('\n').map(str::len);
+    let end = at + lines.take(line.saturating_sub(1)).sum::<usize>() + column;
+    error_before(text, end, first_line, &reason)
+}
+
+/// An error at the character of `text` that ends at `end`. The first line of `text` is line
+/// `first_line` of a file.
+fn error_before(text: &str, end: usize, first_line: usize, reason: &str) -> ProtiumError {
+    let before = text.char_indices().take_while(|(start, _)| *start < end);
+    let (line, character) = before.fold((first_line, 0), |(line, n), (_, c)| match c {
+        '\n' => (line + 1, 0),
+        _ => (line, n + 1),
+    });
+    ProtiumError::Format(format!(
+        "JSON error at line {line}, character {character}: {reason}"
+    ))
+}
+
+/// Reads a [`Value`] like `serde_json`, but fails for a name that is in an object twice,
+/// where `serde_json` keeps the last value.
+#[derive(Clone, Copy)]
+struct ValueReader {
+    /// How many objects and arrays are around the value: 0 for a record.
+    depth: usize,
+}
+
+type Parsed<E> = std::result::Result<Value, E>;
+
+impl ValueReader {
+    /// The reader for the values inside of an object or array.
+    fn inner<E: Error>(self) -> std::result::Result<Self, E> {
+        if self.depth > JSON_MAX_DEPTH {
+            return Err(E::custom(format!(
+                "its value is nested more than {MAX_NESTED_DEPTH} levels deep"
+            )));
+        }
+        let depth = self.depth + 1;
+        Ok(Self { depth })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for ValueReader {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, value: D) -> Parsed<D::Error> {
+        value.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValueReader {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Parsed<E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Parsed<E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Parsed<E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Parsed<E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Parsed<E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Parsed<E> {
+        Ok(value.into())
+    }
+
+    fn visit_string<E>(self, value: String) -> Parsed<E> {
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Parsed<A::Error> {
+        let inner = self.inner()?;
+        let mut array = Vec::new();
+        while let Some(item) = items.next_element_seed(inner)? {
+            array.push(item);
+        }
+        Ok(Value::Array(array))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Parsed<A::Error> {
+        let inner = self.inner()?;
+        let mut object = Map::new();
+        while let Some(name) = fields.next_key::<String>()? {
+            let value = match fields.next_value_seed(inner) {
+                // The fields of the records are the columns.
+                Err(e) if self.depth == 0 => {
+                    return Err(A::Error::custom(format!("column '{name}': {e}")));
+                }
+                value => value?,
+            };
+            match object.entry(name) {
+                Entry::Vacant(place) => place.insert(value),
+                Entry::Occupied(field) => {
+                    let reason = format!("an object has the name '{}' twice", field.key());
+                    return Err(A::Error::custom(reason));
+                }
+            };
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Type inference internals
 // ---------------------------------------------------------------------------
@@ -421,6 +624,7 @@ struct FieldAcc {
     seen_wide_int: bool,
     /// An integer that is too large for an `i64`.
     seen_u64: bool,
+    seen_negative: bool,
     seen_float: bool,
     seen_str: bool,
     /// A string that is not a UUID.
@@ -438,8 +642,10 @@ struct FieldAcc {
 /// Accumulator for nested JSON object fields.
 #[derive(Debug, Default)]
 struct ObjAcc {
-    field_order: Vec<String>,
-    fields: HashMap<String, FieldAcc>,
+    /// In the order in which they appeared.
+    fields: Vec<(String, FieldAcc)>,
+    /// The position of every name in `fields`.
+    positions: HashMap<String, usize>,
     total_records: usize,
 }
 
@@ -452,19 +658,28 @@ struct ArrAcc {
 }
 
 impl ObjAcc {
-    /// Take one object into account. `depth` is the nesting depth of its values.
+    /// Take one object into account.
     ///
     /// A field that is missing here is nullable: its `record_count` stays below
     /// `total_records`.
-    fn observe(&mut self, obj: &serde_json::Map<String, serde_json::Value>, depth: usize) {
+    fn observe(&mut self, obj: &Map<String, Value>) {
         self.total_records += 1;
-        for (key, value) in obj {
-            if let Some(field) = self.fields.get_mut(key) {
-                field.observe(value, depth);
+        for (place, (name, value)) in obj.iter().enumerate() {
+            // Most objects have the same fields in the same order.
+            let same = |(field, _): &(String, FieldAcc)| field == name;
+            let known = if self.fields.get(place).is_some_and(same) {
+                Some(place)
             } else {
-                self.field_order.push(key.clone());
-                let field = self.fields.entry(key.clone()).or_default();
-                field.observe(value, depth);
+                self.positions.get(name).copied()
+            };
+            let position = known.unwrap_or_else(|| {
+                self.positions.insert(name.clone(), self.fields.len());
+                self.fields.push((name.clone(), FieldAcc::default()));
+                self.fields.len() - 1
+            });
+            if let Some((_, field)) = self.fields.get_mut(position) {
+                field.observe(value);
+                field.record_count += 1;
             }
         }
     }
@@ -480,42 +695,38 @@ impl FieldAcc {
         LogicalType::Primitive { data_type }
     }
 
-    fn observe(&mut self, v: &serde_json::Value, depth: usize) {
-        self.record_count += 1;
+    fn observe(&mut self, v: &Value) {
         match v {
-            serde_json::Value::Null => self.seen_null = true,
-            serde_json::Value::Bool(_) => self.seen_bool = true,
-            serde_json::Value::Number(n) => {
+            Value::Null => self.seen_null = true,
+            Value::Bool(_) => self.seen_bool = true,
+            Value::Number(n) => {
                 if n.is_i64() || n.is_u64() {
                     self.seen_int = true;
                     let size = n.as_i64().map_or(u64::MAX, i64::unsigned_abs);
                     self.seen_wide_int |= size > MAX_EXACT_F64;
                     self.seen_u64 |= !n.is_i64();
+                    self.seen_negative |= n.as_i64().is_some_and(i64::is_negative);
                 } else {
                     self.seen_float = true;
                     self.seen_no_large_int |= !is_large_float(n);
                 }
             }
-            serde_json::Value::String(s) => {
+            Value::String(s) => {
                 self.seen_str = true;
                 self.seen_text = self.seen_text || !is_uuid(s);
                 self.seen_no_large_int = self.seen_no_large_int || !is_large_integer(s);
             }
-            serde_json::Value::Object(obj) => {
-                if depth < JSON_MAX_DEPTH {
-                    self.obj_acc
-                        .get_or_insert_with(ObjAcc::default)
-                        .observe(obj, depth + 1);
-                }
+            Value::Object(obj) => {
+                self.obj_acc
+                    .get_or_insert_with(ObjAcc::default)
+                    .observe(obj);
             }
-            serde_json::Value::Array(arr) => {
-                if depth < JSON_MAX_DEPTH {
-                    let acc = self
-                        .arr_acc
-                        .get_or_insert_with(|| Box::new(ArrAcc::default()));
-                    for elem in arr {
-                        acc.inner.observe(elem, depth + 1);
-                    }
+            Value::Array(arr) => {
+                let acc = self
+                    .arr_acc
+                    .get_or_insert_with(|| Box::new(ArrAcc::default()));
+                for elem in arr {
+                    acc.inner.observe(elem);
                 }
             }
         }
@@ -536,8 +747,11 @@ impl FieldAcc {
 
         let total_kinds = scalar_count + usize::from(has_obj) + usize::from(has_arr);
 
-        let leaf = if total_kinds == 0 {
-            // Only nulls seen.
+        // No type of numbers has both, so all values are texts, as in CSV files.
+        let texts = self.seen_negative && self.seen_u64 && !has_obj && !has_arr;
+
+        let leaf = if total_kinds == 0 || texts {
+            // Only nulls seen, or texts.
             LogicalType::Utf8
         } else if total_kinds == 1 {
             // Single non-null type.
@@ -599,16 +813,15 @@ impl FieldAcc {
 
 fn obj_acc_to_struct(acc: &ObjAcc, max_union_variants: usize) -> LogicalType {
     let fields: Vec<FieldSpec> = acc
-        .field_order
+        .fields
         .iter()
-        .map(|name| {
-            let field_acc = &acc.fields[name];
+        .map(|(name, field_acc)| {
             let lt = field_acc.to_logical_type(acc.total_records, max_union_variants);
             let enc = default_encodings(&lt);
             FieldSpec::new(name.clone(), lt, enc)
         })
         .collect();
-    LogicalType::Struct { fields }
+    record_type(fields)
 }
 
 /// Build a Union from a multi-kind [`FieldAcc`].
@@ -656,10 +869,10 @@ fn build_union(acc: &FieldAcc, max_union_variants: usize) -> LogicalType {
 // ---------------------------------------------------------------------------
 
 fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
-    acc.field_order
+    acc.fields
         .iter()
-        .map(|name| {
-            let lt = acc.fields[name].to_logical_type(acc.total_records, opts.max_union_variants);
+        .map(|(name, field_acc)| {
+            let lt = field_acc.to_logical_type(acc.total_records, opts.max_union_variants);
             let enc = default_encodings(&lt);
             ColumnSpec::new(name.clone(), lt, enc)
         })
@@ -680,7 +893,7 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// | Protium type | JSON form |
 /// |---|---|
 /// | `Primitive(int)` | JSON number |
-/// | `Primitive(float)` | JSON number (NaN → `null`) |
+/// | `Primitive(float)` | JSON number (NaN and infinity → `null`) |
 /// | `Utf8` | JSON string |
 /// | `Binary` | JSON string (lowercase hex) |
 /// | `Decimal128`, `Decimal256` | JSON string with all the fractional digits of its scale |
@@ -691,7 +904,7 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// | `Nullable<T>` | `null` or T's form |
 /// | `Struct` | JSON object |
 /// | `List<T>` | JSON array |
-/// | `Map<K,V>` | JSON object (keys coerced to string) |
+/// | `Map<K,V>` | JSON object (keys coerced to string), with a name twice if the map has a key twice |
 /// | `Union` | `{"variant_name": value}` |
 ///
 /// # Errors
@@ -704,6 +917,7 @@ pub fn write_json<W: std::io::Write>(
     mut writer: W,
 ) -> crate::Result<()> {
     use crate::ProtiumError;
+    use serde::Serializer;
     use std::io::Write as IoWrite;
 
     // Resolve columns in schema order.
@@ -742,159 +956,19 @@ pub fn write_json<W: std::io::Write>(
         .iter()
         .map(|(name, lc, lt)| Ok((*name, RowView::new(lc, lt)?)))
         .collect::<crate::Result<_>>()?;
+    let mut line = Vec::new();
     for row in 0..row_count {
-        let mut obj = serde_json::Map::new();
-        for (name, view) in &views {
-            let val =
-                logical_column_row_to_json_value(view, row).unwrap_or(serde_json::Value::Null);
-            obj.insert((*name).to_string(), val);
-        }
-        let line = serde_json::to_string(&serde_json::Value::Object(obj))
+        line.clear();
+        let values = views
+            .iter()
+            .map(|(name, view)| (name, JsonValue { view, row }));
+        serde_json::Serializer::new(&mut line)
+            .collect_map(values)
             .map_err(|e| ProtiumError::Format(format!("JSON serialisation error: {e}")))?;
-        IoWrite::write_all(&mut writer, line.as_bytes()).map_err(ProtiumError::Io)?;
-        IoWrite::write_all(&mut writer, b"\n").map_err(ProtiumError::Io)?;
+        line.push(b'\n');
+        IoWrite::write_all(&mut writer, &line).map_err(ProtiumError::Io)?;
     }
     Ok(())
-}
-
-/// Convert a single row of a [`LogicalColumn`] to a [`serde_json::Value`].
-fn logical_column_row_to_json_value(view: &RowView<'_>, row: usize) -> Option<serde_json::Value> {
-    use crate::LogicalColumn;
-    use serde_json::{Value, json};
-
-    match view.col {
-        LogicalColumn::Primitive(cd) => Some(column_data_to_json(cd, row)),
-        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.to_owned())),
-        LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
-        LogicalColumn::Nullable { .. } => match view.compact(row) {
-            Some(idx) => logical_column_row_to_json_value(&view.children[0], idx),
-            None => Some(Value::Null),
-        },
-        LogicalColumn::Struct { fields } => {
-            let mut obj = serde_json::Map::new();
-            for ((name, _), child) in fields.iter().zip(&view.children) {
-                let val = logical_column_row_to_json_value(child, row).unwrap_or(Value::Null);
-                obj.insert(name.clone(), val);
-            }
-            Some(Value::Object(obj))
-        }
-        LogicalColumn::List { offsets, .. } => {
-            let start = *offsets.get(row)? as usize;
-            let end = *offsets.get(row + 1)? as usize;
-            let arr: Vec<Value> = (start..end)
-                .map(|i| {
-                    logical_column_row_to_json_value(&view.children[0], i).unwrap_or(Value::Null)
-                })
-                .collect();
-            Some(Value::Array(arr))
-        }
-        LogicalColumn::Map { offsets, .. } => {
-            let start = *offsets.get(row)? as usize;
-            let end = *offsets.get(row + 1)? as usize;
-            let mut obj = serde_json::Map::new();
-            for i in start..end {
-                let k = logical_column_row_to_json_value(&view.children[0], i)
-                    .map(|v| match v {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                let v =
-                    logical_column_row_to_json_value(&view.children[1], i).unwrap_or(Value::Null);
-                obj.insert(k, v);
-            }
-            Some(Value::Object(obj))
-        }
-        LogicalColumn::Union { tags, variants } => {
-            let tag = *tags.get(row)? as usize;
-            let (vname, _) = variants.get(tag)?;
-            let vrow = view.compact(row)?;
-            let val =
-                logical_column_row_to_json_value(&view.children[tag], vrow).unwrap_or(Value::Null);
-            Some(json!({ vname.as_str(): val }))
-        }
-        // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary { indices, .. } => {
-            let idx = *indices.get(row)? as usize;
-            logical_column_row_to_json_value(&view.children[0], idx)
-        }
-        LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
-        // Semantic types — the same text as in CSV.
-        LogicalColumn::Decimal128 { .. }
-        | LogicalColumn::Date32 { .. }
-        | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. }
-        | LogicalColumn::Time { .. }
-        | LogicalColumn::Duration { .. }
-        | LogicalColumn::Decimal256 { .. }
-        | LogicalColumn::Uuid(_) => view.text(row).map(Value::String),
-    }
-}
-
-/// Convert a single element of [`ColumnData`] to a [`serde_json::Value`].
-fn column_data_to_json(cd: &crate::ColumnData, row: usize) -> serde_json::Value {
-    use crate::ColumnData;
-    use serde_json::Value;
-    match cd {
-        ColumnData::I8(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x as i64).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::I16(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x as i64).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::I32(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x as i64).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::I64(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::U8(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x as u64).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::U16(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x as u64).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::U32(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x as u64).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::U64(v) => v
-            .get(row)
-            .map(|x| Value::Number((*x).into()))
-            .unwrap_or(Value::Null),
-        ColumnData::F16(v) => v
-            .get(row)
-            .and_then(|x| serde_json::Number::from_f64(x.to_f64()))
-            .map_or(Value::Null, Value::Number),
-        ColumnData::F32(v) => v
-            .get(row)
-            .map(|x| {
-                serde_json::Number::from_f64(*x as f64)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null),
-        ColumnData::F64(v) => v
-            .get(row)
-            .map(|x| {
-                serde_json::Number::from_f64(*x)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null),
-        ColumnData::Bytes(v) => Value::String(hex_encode(v.as_slice())),
-    }
-}
-
-/// Hex-encode a byte slice.
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -978,5 +1052,164 @@ mod tests {
         assert_eq!(rows[0]["val"], serde_json::json!(1));
         assert_eq!(rows[1]["val"], serde_json::Value::Null);
         assert_eq!(rows[2]["val"], serde_json::json!(3));
+    }
+
+    /// So that an array takes little more memory than its text.
+    #[test]
+    fn records_are_read_one_at_a_time() {
+        for (open, between, close) in [("", "\n", ""), ("[", ",", "]"), ("\n [\n", ",\n", "\n]\n")]
+        {
+            let read = |records: &[&str], max_records| {
+                let json = format!("{open}{}{close}", records.join(between));
+                let mut ids = Vec::new();
+                let result = for_each_record(json.as_bytes(), None, max_records, |record| {
+                    ids.push(record["id"].to_string());
+                    match record["id"] == 3 {
+                        true => Err(ProtiumError::Format("three".into())),
+                        false => Ok(()),
+                    }
+                });
+                let error = result.err().map(|e| e.to_string());
+                (ids.concat(), error.unwrap_or_default())
+            };
+            let (one, two) = (r#"{"id":1}"#, r#"{"id":2}"#);
+            assert_eq!(read(&[], 9), Default::default());
+            assert_eq!(read(&[one, two], 9), ("12".into(), String::new()));
+            assert_eq!(read(&[one, two, "3"], 2), ("12".into(), String::new()));
+
+            let (ids, error) = read(&[one, two, "{", one], 9);
+            assert_eq!(ids, "12", "{error}");
+            assert!(error.contains("JSON error at line"), "{error}");
+            let (ids, error) = read(&[one, two, "3", one], 9);
+            assert_eq!(ids, "12", "{error}");
+            assert!(error.contains("object"), "{error}");
+            // The errors of the function come out as they are.
+            let stopped = read(&[one, r#"{"id":3}"#, two, "{"], 9);
+            assert_eq!(stopped, ("13".into(), "file format: three".into()));
+        }
+    }
+
+    #[test]
+    fn errors_name_the_line_and_the_character() {
+        for (json, place) in [
+            (&b"{\"a\":1\n{\"a\":2}\n"[..], "at line 1, character 6: "),
+            (b"{}\n\n {\"\xc3\xa4\":x}\r\n", "at line 3, character 7: "),
+            (b"\n[{},\n {}\r\n\n", "at line 3, character 3: "),
+            // Bytes that are not text.
+            (b"{}\n\n{\"a\":\"\xff\"}\n", "at line 3: "),
+            (b"\n[{},\n{\"a\":\"\xff\"}]\n", "after line 2: "),
+        ] {
+            let result = for_each_record(json, None, usize::MAX, |_| Ok::<_, ProtiumError>(()));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&format!("JSON error {place}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn white_space_is_allowed_between_objects_and_nothing_else() {
+        let count = |json: &str| {
+            let mut records = 0;
+            let result = for_each_record(json.as_bytes(), None, usize::MAX, |_| {
+                records += 1;
+                Ok::<_, ProtiumError>(())
+            });
+            result.map(|()| records).map_err(|e| e.to_string())
+        };
+        for (json, records) in [
+            ("", 0),
+            ("[]", 0),
+            (" [ \n] \n\n", 0),
+            ("[{}]", 1),
+            ("\t[ {}\r\n,\n\n{\"a\":[{},[]]} , {} ]\n", 3),
+            ("{}\n\n {} \r\n{}", 3),
+        ] {
+            assert_eq!(count(json), Ok(records), "{json:?}");
+        }
+        let separator = "expected `,` or `]` after an object";
+        for (json, line, character, reason) in [
+            ("[{} {}]", 1, 5, separator),
+            ("[{},\n{\"ä\":\"ü\"}\n ;{}]", 3, 2, separator),
+            ("[{},]", 1, 5, "expected value"),
+            ("[,{}]", 1, 2, "expected value"),
+            ("[{}]\n\n]", 3, 1, "there is more after the array"),
+            ("[{}],{}", 1, 5, "there is more after the array"),
+            ("{}\n{}{}", 2, 3, "there is more after the object"),
+            ("\u{a0}[{}]é", 1, 6, "there is more after the array"),
+            ("\u{a0}{}", 1, 1, "expected value"),
+        ] {
+            let error = format!("JSON error at line {line}, character {character}: {reason}");
+            assert_eq!(
+                count(json),
+                Err(format!("file format: {error}")),
+                "{json:?}"
+            );
+        }
+    }
+
+    /// Many programs write objects like that, to be read by people.
+    #[test]
+    fn errors_for_objects_that_do_not_end_say_what_to_do() {
+        let one_line = "the object does not end in this line; write every object on one line, or \
+                        all of them in one array";
+        for (json, error) in [
+            ("{\n  \"a\": 1\n}\n", format!("character 1: {one_line}")),
+            (
+                "{\"a\": {\n  \"b\": 1}}\n",
+                format!("character 7: column 'a': {one_line}"),
+            ),
+            (
+                "[{\"a\": 1},",
+                "character 10: the file ends inside of the array".into(),
+            ),
+            (
+                "[{\"a\": \"x",
+                "character 9: column 'a': the file ends inside of the array".into(),
+            ),
+        ] {
+            let result = for_each_record(json.as_bytes(), None, usize::MAX, |_| {
+                Ok::<_, ProtiumError>(())
+            });
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("file format: JSON error at line 1, {error}")
+            );
+        }
+    }
+
+    /// Programs for Windows write one.
+    #[test]
+    fn a_byte_order_mark_is_not_a_part_of_the_first_record() {
+        for (json, count) in [
+            ("\u{feff}{\"a\":1}\n{\"a\":1}\n", 2),
+            ("\u{feff}[{\"a\":1}]", 1),
+            ("\u{feff}\n{\"a\":1}", 1),
+        ] {
+            let mut records = Vec::new();
+            for_each_record(json.as_bytes(), None, usize::MAX, |record| {
+                records.push(serde_json::to_string(&record)?);
+                Ok::<_, ProtiumError>(())
+            })
+            .unwrap();
+            assert_eq!(records, vec!["{\"a\":1}"; count]);
+        }
+    }
+
+    /// Parquet files can have maps like that.
+    #[test]
+    fn entries_of_a_map_with_the_same_key_are_all_written() {
+        let lt = LogicalType::Map {
+            key: Box::new(LogicalType::Utf8),
+            value: Box::new(LogicalType::Bool),
+        };
+        let schema = Schema::new(vec![ColumnSpec::new("m", lt, vec![])]);
+        let map = LogicalColumn::Map {
+            offsets: vec![0, 0, 3],
+            keys: Box::new(LogicalColumn::utf8(["a", "b", "a"]).unwrap()),
+            values: Box::new(LogicalColumn::Bool(vec![true, true, false])),
+        };
+        let mut out = Vec::new();
+        write_json(&schema, &HashMap::from([("m".to_owned(), map)]), &mut out).unwrap();
+        let want = "{\"m\":{}}\n{\"m\":{\"a\":true,\"b\":true,\"a\":false}}\n";
+        assert_eq!(String::from_utf8(out).unwrap(), want);
     }
 }

@@ -34,10 +34,11 @@
 //! - **Avro** — `apache_avro::Reader` iterates one record at a time (one OCF
 //!   block buffered internally); true streaming.
 //! - **BER** — one record at a time; true streaming.
-//! - **JSON-array** (`[{…}, …]` top-level array) — parsed as a whole, so all of it
-//!   is in memory.
+//! - **JSON array** (`[{…}, …]` at the top level) — one record at a time, but the text of
+//!   the whole file is in memory.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::BufReader;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -45,6 +46,7 @@ use anyhow::{Context, anyhow, bail};
 use protium::optimizer::reshape_to_schema_type;
 use protium::schema::asn1::{BerDecoder, BerReader};
 use protium::schema::csv::CsvInferOptions;
+use protium::schema::json::for_each_record;
 use protium::{
     ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, I256, LogicalColumn, LogicalType,
     Schema, StringColumn, TimeUnit, f16,
@@ -286,11 +288,8 @@ pub fn load_data_sample(
 
 /// Streaming loader: reads `chunk_rows` rows at a time and invokes `on_chunk`
 /// with each chunk's `LoadedData`.  Peak memory is
-/// `O(chunk_rows × column_count)` for formats that support row-at-a-time
-/// iteration (CSV, Parquet, NDJSON, Avro).
-///
-/// A top-level JSON array (`[{…}, {…}, …]`) is parsed as a whole before the first
-/// chunk, so only NDJSON gets this guarantee.
+/// `O(chunk_rows × column_count)`, plus the text of the file if it is a JSON array
+/// (`[{…}, {…}, …]`).
 ///
 /// # Errors
 ///
@@ -976,7 +975,7 @@ fn read_parquet_chunks(
 }
 
 // ---------------------------------------------------------------------------
-// NDJSON chunked loader
+// JSON chunked loader
 // ---------------------------------------------------------------------------
 
 fn read_json_chunks(
@@ -985,49 +984,56 @@ fn read_json_chunks(
     chunk_rows: usize,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    let mut left_out = BTreeSet::new();
-    let mut first_row = 0;
-    let mut emit = |records: &[serde_json::Map<String, serde_json::Value>]| {
-        // How many fields of every record the schema has.
-        let mut known = vec![0; records.len()];
-        let mut columns = Vec::with_capacity(schema.columns.len());
-        for spec in &schema.columns {
-            let values = records.iter().zip(&mut known).map(|(record, known)| {
-                let value = record.get(&spec.name)?;
-                *known += 1;
-                json_fields_left_out(value, &spec.logical_type, &spec.name, &mut left_out);
-                Some(value.clone())
-            });
-            columns.push(Values::Json(
-                values.map(Option::unwrap_or_default).collect(),
-            ));
-        }
-        for (record, known) in records.iter().zip(known) {
-            if known < record.len() {
-                let names = record.keys().filter(|name| schema.column(name).is_none());
-                left_out.extend(names.cloned());
-            }
-        }
-        let chunk = RawChunk { first_row, columns };
-        first_row += records.len();
-        on_chunk(chunk)
-    };
+    use serde_json::Value;
 
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening JSON file '{}'", path.display()))?;
-    let records = protium::schema::json::records(std::io::BufReader::new(file), Some(schema))?;
-    let mut records = records.fuse().peekable();
-    let mut chunk = Vec::new();
-    // An empty input is one empty chunk.
-    loop {
-        for record in records.by_ref().take(chunk_rows.max(1)) {
-            chunk.push(record?);
+
+    let names = schema.columns.iter().map(|spec| spec.name.as_str());
+    let places: HashMap<&str, usize> = names.zip(0..).collect();
+    let empty = || vec![Vec::new(); places.len()];
+    let mut raw: Vec<Vec<Value>> = empty();
+    let mut rows = 0;
+    let mut first_row = 0;
+    let mut left_out = BTreeSet::new();
+    let mut emit = |raw: Vec<Vec<Value>>, first_row| {
+        let columns = raw.into_iter().map(Values::Json).collect();
+        on_chunk(RawChunk { first_row, columns })
+    };
+
+    for_each_record(BufReader::new(file), Some(schema), usize::MAX, |record| {
+        rows += 1;
+        for (i, (name, value)) in record.into_iter().enumerate() {
+            // Most records have their fields in the order of the columns.
+            let place = match schema.columns.get(i) {
+                Some(spec) if spec.name == name => i,
+                _ => match places.get(name.as_str()) {
+                    Some(place) => *place,
+                    None => {
+                        left_out.insert(name);
+                        continue;
+                    }
+                },
+            };
+            let lt = &schema.columns[place].logical_type;
+            json_fields_left_out(&value, lt, &name, &mut left_out);
+            raw[place].push(value);
         }
-        emit(&chunk)?;
-        chunk.clear();
-        if records.peek().is_none() {
-            break;
+        for values in &mut raw {
+            // The record may not have the field.
+            values.resize(rows, Value::Null);
         }
+        if rows == chunk_rows {
+            emit(std::mem::replace(&mut raw, empty()), first_row)?;
+            first_row += rows;
+            rows = 0;
+        }
+        anyhow::Ok(())
+    })?;
+    // Flush the final partial chunk (or, for zero-row files, emit one empty
+    // chunk so that load_data_for_fmt always receives at least one LoadedData).
+    if rows > 0 || first_row == 0 {
+        emit(raw, first_row)?;
     }
     Ok(left_out.into_iter().collect())
 }
@@ -1054,13 +1060,14 @@ fn json_fields_left_out(
         }
         (Value::Object(object), LogicalType::Struct { fields }) => {
             for (name, value) in object {
-                let path = format!("{path}.{name}");
+                let path = || format!("{path}.{name}");
                 match fields.iter().find(|f| f.name == *name) {
-                    Some(field) => {
-                        json_fields_left_out(value, &field.logical_type, &path, left_out);
+                    Some(field) if value.is_object() || value.is_array() => {
+                        json_fields_left_out(value, &field.logical_type, &path(), left_out);
                     }
+                    Some(_) => {}
                     None => {
-                        left_out.insert(path);
+                        left_out.insert(path());
                     }
                 }
             }
@@ -1202,6 +1209,14 @@ pub fn json_values_to_logical_column(
     values: &[serde_json::Value],
     lt: &LogicalType,
 ) -> anyhow::Result<LogicalColumn> {
+    json_refs_to_logical_column(&values.iter().collect::<Vec<_>>(), lt)
+}
+
+/// [`json_values_to_logical_column`] for values inside of others, which are not copied.
+fn json_refs_to_logical_column(
+    values: &[&serde_json::Value],
+    lt: &LogicalType,
+) -> anyhow::Result<LogicalColumn> {
     match lt {
         LogicalType::Unknown { reason } => bail!("{reason}"),
         // ----------------------------------------------------------------
@@ -1291,17 +1306,17 @@ pub fn json_values_to_logical_column(
         // ----------------------------------------------------------------
         LogicalType::Nullable { inner } => {
             let mut present = Vec::with_capacity(values.len());
-            let mut non_null: Vec<serde_json::Value> = Vec::new();
+            let mut non_null: Vec<&serde_json::Value> = Vec::new();
             for v in values {
                 if matches!(v, serde_json::Value::Null) {
                     present.push(false);
                 } else {
                     present.push(true);
-                    non_null.push(v.clone());
+                    non_null.push(v);
                 }
             }
             let value =
-                json_values_to_logical_column(&non_null, inner).context("inside Nullable inner")?;
+                json_refs_to_logical_column(&non_null, inner).context("inside Nullable inner")?;
             Ok(LogicalColumn::Nullable {
                 present,
                 value: Box::new(value),
@@ -1314,11 +1329,11 @@ pub fn json_values_to_logical_column(
         LogicalType::List { inner } => {
             let mut offsets: Vec<u32> = Vec::with_capacity(values.len() + 1);
             offsets.push(0);
-            let mut flat_items: Vec<serde_json::Value> = Vec::new();
+            let mut flat_items: Vec<&serde_json::Value> = Vec::new();
             for (i, v) in values.iter().enumerate() {
                 match v {
                     serde_json::Value::Array(arr) => {
-                        flat_items.extend(arr.iter().cloned());
+                        flat_items.extend(arr);
                         let len = flat_items.len();
                         offsets.push(
                             len.try_into()
@@ -1333,7 +1348,7 @@ pub fn json_values_to_logical_column(
                 }
             }
             let inner_col =
-                json_values_to_logical_column(&flat_items, inner).context("inside List inner")?;
+                json_refs_to_logical_column(&flat_items, inner).context("inside List inner")?;
             Ok(LogicalColumn::List {
                 offsets,
                 values: Box::new(inner_col),
@@ -1366,13 +1381,13 @@ pub fn json_values_to_logical_column(
             let mut offsets: Vec<u32> = Vec::with_capacity(values.len() + 1);
             offsets.push(0);
             let mut flat_keys: Vec<serde_json::Value> = Vec::new();
-            let mut flat_vals: Vec<serde_json::Value> = Vec::new();
+            let mut flat_vals: Vec<&serde_json::Value> = Vec::new();
             for (i, v) in values.iter().enumerate() {
                 match v {
                     serde_json::Value::Object(obj) => {
                         for (k, vv) in obj {
                             flat_keys.push(serde_json::Value::String(k.clone()));
-                            flat_vals.push(vv.clone());
+                            flat_vals.push(vv);
                         }
                         let len = flat_keys.len();
                         offsets.push(
@@ -1390,7 +1405,7 @@ pub fn json_values_to_logical_column(
             let keys_col =
                 json_values_to_logical_column(&flat_keys, key).context("inside Map key")?;
             let vals_col =
-                json_values_to_logical_column(&flat_vals, value).context("inside Map value")?;
+                json_refs_to_logical_column(&flat_vals, value).context("inside Map value")?;
             Ok(LogicalColumn::Map {
                 offsets,
                 keys: Box::new(keys_col),
@@ -1411,11 +1426,11 @@ pub fn json_values_to_logical_column(
             // For each field, collect one Value per row.
             let mut field_columns: Vec<(String, LogicalColumn)> = Vec::with_capacity(fields.len());
             for fspec in fields {
-                let field_vals: Vec<serde_json::Value> = values
+                let field_vals: Vec<&serde_json::Value> = values
                     .iter()
-                    .map(|v| v.get(&fspec.name).cloned().unwrap_or_default())
+                    .map(|v| v.get(&fspec.name).unwrap_or(&serde_json::Value::Null))
                     .collect();
-                let fc = json_values_to_logical_column(&field_vals, &fspec.logical_type)
+                let fc = json_refs_to_logical_column(&field_vals, &fspec.logical_type)
                     .with_context(|| format!("inside Struct field '{}'", fspec.name))?;
                 field_columns.push((fspec.name.clone(), fc));
             }
@@ -1434,7 +1449,7 @@ pub fn json_values_to_logical_column(
             let n_variants = variants.len();
             let mut tags: Vec<u8> = Vec::with_capacity(values.len());
             // Per-variant compacted value buffers.
-            let mut variant_bufs: Vec<Vec<serde_json::Value>> = vec![Vec::new(); n_variants];
+            let mut variant_bufs: Vec<Vec<&serde_json::Value>> = vec![Vec::new(); n_variants];
 
             for (row_i, v) in values.iter().enumerate() {
                 let tag = if matches!(v, serde_json::Value::Null) {
@@ -1459,12 +1474,12 @@ pub fn json_values_to_logical_column(
                 tags.push(tag.try_into().with_context(|| {
                     format!("row {row_i}: union variant index {tag} exceeds u8::MAX")
                 })?);
-                variant_bufs[tag].push(v.clone());
+                variant_bufs[tag].push(v);
             }
 
             let mut result_variants: Vec<(String, LogicalColumn)> = Vec::with_capacity(n_variants);
             for (vi, (vname, vlt)) in variants.iter().enumerate() {
-                let vc = json_values_to_logical_column(&variant_bufs[vi], vlt)
+                let vc = json_refs_to_logical_column(&variant_bufs[vi], vlt)
                     .with_context(|| format!("inside Union variant '{vname}'"))?;
                 result_variants.push((vname.clone(), vc));
             }
@@ -1477,7 +1492,7 @@ pub fn json_values_to_logical_column(
         LogicalType::Dictionary { inner } => {
             // The optimizer can promote a column to Dictionary. Load the plain
             // inner column from JSON, then dict-encode it to match the schema.
-            let inner_col = json_values_to_logical_column(values, inner)?;
+            let inner_col = json_refs_to_logical_column(values, inner)?;
             Ok(reshape_to_schema_type(inner_col, lt)?)
         }
         // Semantic types: delegate to string parser.
@@ -1488,7 +1503,8 @@ pub fn json_values_to_logical_column(
         | LogicalType::Duration { .. }
         | LogicalType::Decimal256 { .. }
         | LogicalType::Uuid => {
-            let texts = StringColumn::from_values(values.iter().map(json_value_to_string))?;
+            let texts = values.iter().map(|v| json_value_to_string(v));
+            let texts = StringColumn::from_values(texts)?;
             strings_to_logical_column(&texts, lt, &[])
         }
     }

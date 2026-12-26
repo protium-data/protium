@@ -38,7 +38,7 @@ mod avro_semantic {
         );
     }
 
-    // Avro `timestamp-millis` over `long` → Datetime { Millis, None }
+    // Avro `timestamp-millis` over `long` → Datetime { Millis, UTC }
     #[test]
     fn avro_timestamp_millis_maps_to_datetime() {
         let avsc = r#"{"type": "long", "logicalType": "timestamp-millis"}"#;
@@ -46,12 +46,12 @@ mod avro_semantic {
             lt(avsc),
             LogicalType::Datetime {
                 unit: TimeUnit::Millis,
-                timezone: None
+                timezone: Some("UTC".into())
             }
         );
     }
 
-    // Avro `timestamp-micros` over `long` → Datetime { Micros, None }
+    // Avro `timestamp-micros` over `long` → Datetime { Micros, UTC }
     #[test]
     fn avro_timestamp_micros_maps_to_datetime() {
         let avsc = r#"{"type": "long", "logicalType": "timestamp-micros"}"#;
@@ -59,7 +59,7 @@ mod avro_semantic {
             lt(avsc),
             LogicalType::Datetime {
                 unit: TimeUnit::Micros,
-                timezone: None
+                timezone: Some("UTC".into())
             }
         );
     }
@@ -211,7 +211,7 @@ mod avro_semantic {
             schema.column("updated_at").unwrap().logical_type,
             LogicalType::Datetime {
                 unit: TimeUnit::Millis,
-                timezone: None
+                timezone: Some("UTC".into())
             }
         );
     }

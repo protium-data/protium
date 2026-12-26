@@ -741,7 +741,7 @@ fn comma_is_the_default_delimiter() {
 }
 
 // ---------------------------------------------------------------------------
-// 13. Bad delimiter: multi-char or empty → non-zero exit with clear error
+// 13. Bad delimiter: multi-char, empty, quote or line break → non-zero exit with clear error
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -783,6 +783,26 @@ fn bad_delimiter_empty_fails() {
             predicate::str::contains("single ASCII character")
                 .or(predicate::str::contains("error")),
         );
+}
+
+/// These characters have a meaning of their own in CSV files.
+#[test]
+fn bad_delimiter_quote_or_line_break_fails() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_fixture(&dir);
+    for delimiter in ["\"", "\n", "\r"] {
+        protium_cmd()
+            .arg("convert")
+            .arg(&csv)
+            .arg("-o")
+            .arg(dir.path().join("data.protium"))
+            .args(["--delimiter", delimiter])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "other than a quote or a line break",
+            ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -867,15 +887,30 @@ fn csv_values_survive_as_written() {
 fn csv_errors_name_the_reason() {
     let dir = TempDir::new().unwrap();
     let csv_in = dir.path().join("in.csv");
-    fs::write(&csv_in, "a,a\n1,2\n").unwrap();
-    protium_cmd()
-        .arg("convert")
-        .arg(&csv_in)
-        .arg("-o")
-        .arg(dir.path().join("a.protium"))
-        .assert()
+    let run = |command: &str, options: &[&str]| {
+        let mut run = protium_cmd();
+        run.arg(command).arg(&csv_in).args(options);
+        run.current_dir(&dir).assert()
+    };
+    fs::write(&csv_in, "a,b\n1,2\n").unwrap();
+    run("optimize-schema", &["--out", "s.json"]).success();
+
+    fs::write(&csv_in, "a,a,b,x,x\n1,2,3,4,5\n").unwrap();
+    run("convert", &["-o", "a.protium"])
         .failure()
         .stderr(predicate::str::contains("duplicate column name"));
+    let error = "the first line has the column 'a' more than once";
+    for strict in [&[][..], &["--strict-schema"]] {
+        run(
+            "convert",
+            &[&["-o", "a.protium", "--schema", "s.json"], strict].concat(),
+        )
+        .failure()
+        .stderr(predicate::str::contains(error));
+    }
+    // Columns that the schema does not have can have any names.
+    fs::write(&csv_in, "a,b,x,x\n1,2,3,4\n").unwrap();
+    run("convert", &["-o", "a.protium", "--schema", "s.json"]).success();
 }
 
 /// Such as nulls in a file with one column, where a blank line would not be a row.

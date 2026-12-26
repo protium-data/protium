@@ -553,14 +553,11 @@ fn json_nested_object_becomes_struct() {
     let LogicalType::Struct { fields } = &user.logical_type else {
         panic!("expected Struct, got {:?}", user.logical_type)
     };
-    assert_eq!(fields.len(), 2);
-    // serde_json's default Map type (BTreeMap) iterates keys in alphabetical order,
-    // so field order in the inferred Struct matches ASCII-sorted JSON key order.
-    let name_f = fields
-        .iter()
-        .find(|f| f.name == "name")
-        .expect("name field");
-    let age_f = fields.iter().find(|f| f.name == "age").expect("age field");
+    // The fields have the order of the file.
+    let [name_f, age_f] = fields.as_slice() else {
+        panic!("expected two fields, got {fields:?}")
+    };
+    assert_eq!((&*name_f.name, &*age_f.name), ("name", "age"));
     assert_eq!(name_f.logical_type, LogicalType::Utf8);
     assert_eq!(
         age_f.logical_type,
@@ -646,6 +643,83 @@ fn json_two_incompatible_types_produce_union() {
         "expected Union for 2 incompatible types, got {:?}",
         schema.columns[0].logical_type
     );
+}
+
+/// They are above `i64::MAX` and below 0, and become texts as in CSV files.
+#[test]
+fn json_integers_that_no_type_has_become_texts() {
+    let type_of = |values: &str| {
+        let rows = values.split(' ').map(|v| format!("{{\"x\":{v}}}\n"));
+        let mut schema = schema_from_json_str(&rows.collect::<String>()).expect("infer");
+        schema.columns.remove(0).logical_type
+    };
+    let number = |data_type| LogicalType::Primitive { data_type };
+    let (max, min) = ("18446744073709551615", "-9223372036854775808");
+    assert_eq!(type_of(max), number(DataType::U64));
+    assert_eq!(type_of(&format!("{max} 0")), number(DataType::U64));
+    assert_eq!(
+        type_of(&format!("9223372036854775807 {min}")),
+        number(DataType::I64)
+    );
+
+    let csv = schema_from_csv_str(&format!("x\n{max}\n{min}\n")).expect("infer");
+    assert_eq!(csv.columns[0].logical_type, LogicalType::Utf8);
+    for more in [
+        "",
+        " 1.5",
+        " \"text\"",
+        " \"6fa459ea-ee8a-3ca4-894e-db77e160355e\" 2",
+        " true 1.5",
+    ] {
+        assert_eq!(
+            type_of(&format!("{max} {min}{more}")),
+            LogicalType::Utf8,
+            "{more}"
+        );
+    }
+    // A type for fractions and one for integers are exact too.
+    let variants = vec![
+        ("int".to_string(), number(DataType::U64)),
+        ("float".to_string(), number(DataType::F64)),
+    ];
+    assert_eq!(
+        type_of(&format!("{max} -1.5")),
+        LogicalType::Union { variants }
+    );
+}
+
+/// A struct needs a field, and nothing says what the fields could be.
+#[test]
+fn json_objects_that_are_always_empty_become_maps_of_texts() {
+    let map = LogicalType::Map {
+        key: Box::new(LogicalType::Utf8),
+        value: Box::new(LogicalType::Utf8),
+    };
+    let json = r#"[{"a": {}, "b": [{}], "c": {"d": {}}, "e": {}, "f": 1},
+                   {"a": {}, "b": [], "c": {"d": null}, "e": {"x": 1}, "f": {}}]"#;
+    let schema = schema_from_json_str(json).expect("infer");
+    let type_of = |name: &str| &schema.column(name).unwrap().logical_type;
+    assert_eq!(type_of("a"), &map);
+    let LogicalType::List { inner } = type_of("b") else {
+        panic!("{:?}", type_of("b"))
+    };
+    assert_eq!(**inner, map);
+    let LogicalType::Struct { fields } = type_of("c") else {
+        panic!("{:?}", type_of("c"))
+    };
+    let inner = Box::new(map.clone());
+    assert_eq!(fields[0].logical_type, LogicalType::Nullable { inner });
+    let LogicalType::Struct { fields } = type_of("e") else {
+        panic!("{:?}", type_of("e"))
+    };
+    assert_eq!(fields[0].name, "x");
+    let LogicalType::Union { variants } = type_of("f") else {
+        panic!("{:?}", type_of("f"))
+    };
+    assert_eq!(variants[1], ("object".to_string(), map));
+
+    let error = schema_from_json_str("{}\n{}\n").unwrap_err().to_string();
+    assert!(error.contains("no objects with fields"), "{error}");
 }
 
 #[test]

@@ -109,8 +109,9 @@ fn flat_columns() -> Vec<(&'static str, LogicalType, LogicalColumn, [&'static st
             LogicalType::Date {
                 unit: DateUnit::Millis,
             },
+            // The last millisecond before 1970 is on the day before.
             LogicalColumn::Date64 {
-                values: vec![DAY * 1_000, -86_400_000, 0],
+                values: vec![DAY * 1_000, -1, 0],
             },
             ["2024-05-01", "1969-12-31", "1970-01-01"],
         ),
@@ -402,13 +403,107 @@ fn parquet_and_avro_keep_the_values() {
         convert(&external, &back, None);
         let (got_schema, got) = read_protium(&back);
         for (name, want) in &texts {
-            // Avro stores these without their unit, and neither has durations.
-            let bare = ["s_", "ns_", "day64_"].iter().any(|p| name.starts_with(p));
-            if (extension == "avro" && bare) || name.starts_with("dur_") {
+            // Neither has durations, and Avro has no times of day in nanoseconds.
+            if name.starts_with("dur_") || (extension == "avro" && name.starts_with("ns_time_")) {
                 continue;
             }
             assert_eq!(&rows(&got_schema, &got, name), want, "{extension} {name}");
         }
+    }
+}
+
+/// Both formats know whether a time is a point in time or the time on a local clock. Neither
+/// has seconds, nor the name of a time zone.
+#[test]
+fn parquet_and_avro_keep_the_unit_and_whether_there_is_a_time_zone() {
+    use TimeUnit::*;
+    let types: Vec<(String, LogicalType, LogicalType)> = [Seconds, Millis, Micros, Nanos]
+        .into_iter()
+        .flat_map(|unit| {
+            let kept = if unit == Seconds { Millis } else { unit };
+            [None, Some("UTC"), Some("Europe/Berlin")].map(|zone| {
+                let name = format!("{unit:?}_{}", zone.unwrap_or("local").replace('/', "_"));
+                let utc = zone.map(|_| "UTC");
+                (name, datetime(unit, zone), datetime(kept, utc))
+            })
+        })
+        .collect();
+    let specs = types
+        .iter()
+        .map(|(name, lt, _)| ColumnSpec::new(name.clone(), lt.clone(), default_encodings(lt)));
+    let schema = Schema::new(specs.collect());
+    let columns = types
+        .iter()
+        .map(|(name, ..)| (name.clone(), times(vec![DAY, -1])))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let protium = dir.path().join("in.protium");
+    write_protium(&protium, &schema, &columns);
+    for extension in ["parquet", "avro"] {
+        let external = dir.path().join("out").with_extension(extension);
+        let back = dir.path().join("back.protium");
+        convert(&protium, &external, None);
+        convert(&external, &back, None);
+        let (schema, columns) = read_protium(&back);
+        for (spec, (name, _, want)) in schema.columns.iter().zip(&types) {
+            // Parquet columns written here cannot be null either.
+            assert_eq!(&spec.logical_type, want, "{extension} {name}");
+            let factor = if name.starts_with("Seconds") {
+                1_000
+            } else {
+                1
+            };
+            assert_eq!(
+                columns[name],
+                times(vec![DAY * factor, -factor]),
+                "{extension} {name}"
+            );
+        }
+    }
+}
+
+/// Seconds become milliseconds, and dates have 32 bits.
+#[test]
+fn times_that_avro_cannot_hold_are_an_error_with_the_column_and_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let millis = LogicalType::Date {
+        unit: DateUnit::Millis,
+    };
+    let time = |unit| LogicalType::Time { unit };
+    let cases = [
+        (
+            datetime(TimeUnit::Seconds, None),
+            times(vec![0, i64::MAX]),
+            "row 2 has a time that is too far from 1970 for Avro; use JSON instead",
+        ),
+        (
+            millis,
+            LogicalColumn::Date64 {
+                values: vec![i64::MIN],
+            },
+            "row 1 has a date that is too far from 1970 for Avro; use JSON instead",
+        ),
+        (
+            time(TimeUnit::Seconds),
+            LogicalColumn::Time {
+                values: vec![0, 0, i64::MAX],
+            },
+            "row 3 has a time of day that is too large for Avro; use JSON instead",
+        ),
+        (
+            time(TimeUnit::Millis),
+            LogicalColumn::Time {
+                values: vec![i64::from(i32::MAX) + 1],
+            },
+            "row 1 has a time of day that is too large for Avro; use JSON instead",
+        ),
+    ];
+    for (lt, column, reason) in cases {
+        let schema = Schema::new(vec![ColumnSpec::new("v", lt, vec![])]);
+        let columns = HashMap::from([("v".to_owned(), column)]);
+        let path = dir.path().join("out.avro");
+        let error = protium::schema::write_avro_data(&path, &schema, &columns).unwrap_err();
+        assert_eq!(error.to_string(), format!("schema column 'v': {reason}"));
     }
 }
 

@@ -243,6 +243,27 @@ fn json_columns_get_a_type_that_all_values_fit() {
     assert!(message.contains(want), "{message}");
 }
 
+/// Objects without fields do not tell which ones they can have.
+#[test]
+fn empty_objects_keep_the_fields_of_the_schema() {
+    let field = |name: &str, lt: LogicalType| {
+        let encodings = default_encodings(&lt);
+        FieldSpec::new(name, lt, encodings)
+    };
+    let i64 = || primitive(DataType::I64);
+    let (lt, got, message) = reuse("json", r#"{"a":{"x":1,"y":2}}"#, r#"{"a":{}}"#);
+    let fields = vec![field("x", nullable(i64())), field("y", nullable(i64()))];
+    assert_eq!(lt, LogicalType::Struct { fields }, "{message}");
+    assert_eq!(got, "{\"a\":{\"x\":null,\"y\":null}}\n");
+
+    // The other way round, new fields are kept.
+    for data in [r#"{"x":"1","y":"2"}"#, r#"{"x":{"z":1.5}}"#] {
+        let data = format!("{{\"a\":{data}}}\n{{\"a\":{{}}}}\n");
+        let (_, got, message) = reuse("json", r#"{"a":{}}"#, &data);
+        assert_eq!(got, data, "{message}");
+    }
+}
+
 /// What a sample cannot show is taken from the schema, where it fits.
 #[test]
 fn other_fields_keep_their_types() {

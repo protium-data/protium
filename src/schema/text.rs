@@ -1,4 +1,4 @@
-//! Dates and times as text, for CSV and JSON.
+//! Dates, times and bytes as text, for CSV and JSON.
 
 use crate::TimeUnit;
 
@@ -48,6 +48,11 @@ pub(crate) fn format_time(value: i64, unit: TimeUnit) -> String {
     } else {
         format!("{sign}{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}")
     }
+}
+
+/// Render bytes as two lowercase hex digits each.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// How many `unit`s a second has, and with how many decimal digits.

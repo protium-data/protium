@@ -247,6 +247,10 @@ fn merge(declared: &LogicalType, found: &LogicalType, trust: bool) -> LogicalTyp
                 fields: fields.collect(),
             }
         }
+        // The type of objects that are all empty.
+        (T::Struct { .. }, T::Map { .. }) => {
+            merge(declared, &T::Struct { fields: Vec::new() }, trust)
+        }
         (a, b) if holds(a, b) || (trust && !can_be_found(a) && is_flat(a)) => a.clone(),
         (_, b) => b.clone(),
     }

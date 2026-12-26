@@ -3,6 +3,7 @@
 //! Covers:
 //!
 //! 1. Round-trip on `Struct<List<Struct<Map<Utf8, List<Nullable<Primitive(F64)>>>>>>` (5 levels)
+//!    and on types with the most levels that a schema can have
 //! 2. Column pruning — at the top-level logical column granularity, which
 //!    is the finest that the public reader API offers
 //! 3. Multi-stripe with the deeply-nested schema
@@ -13,12 +14,16 @@
 //! exercises Gorilla, the float-time-series coder.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use protium::catalog::Catalog;
+use protium::schema::encodings::default_encodings;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, FieldSpec, LogicalColumn,
-    LogicalType, ProtiumError, ProtiumReader, ProtiumWriter, Schema,
+    LogicalType, MAX_NESTED_DEPTH, ProtiumError, ProtiumReader, ProtiumWriter, Schema,
+    canonicalize_json,
 };
 
 // ---------------------------------------------------------------------------
@@ -194,6 +199,125 @@ fn deep_5_level_roundtrip() {
     let mut reader = ProtiumReader::new(&mut buf, &reg).expect("reader");
     let result = reader.read_column("rec").expect("read");
     assert_eq!(result, data, "deep round-trip must be byte-equal");
+}
+
+/// One row with a number inside of `levels` types.
+fn nested(kind: &str, levels: usize) -> (LogicalType, LogicalColumn) {
+    if levels == 0 {
+        let data_type = DataType::I64;
+        let value = LogicalColumn::Primitive(ColumnData::I64(vec![7]));
+        return (LogicalType::Primitive { data_type }, value);
+    }
+    let kind_here = match kind {
+        "nullable struct" if levels.is_multiple_of(2) => "nullable",
+        "nullable struct" => "struct",
+        other => other,
+    };
+    let (lt, value) = nested(kind, levels - 1);
+    let (inner, value) = (Box::new(lt.clone()), Box::new(value));
+    match kind_here {
+        "struct" => (
+            LogicalType::Struct {
+                fields: vec![FieldSpec::new("f", lt.clone(), default_encodings(&lt))],
+            },
+            LogicalColumn::Struct {
+                fields: vec![("f".into(), *value)],
+            },
+        ),
+        "union" => (
+            LogicalType::Union {
+                variants: vec![("v".into(), lt)],
+            },
+            LogicalColumn::Union {
+                tags: vec![0],
+                variants: vec![("v".into(), *value)],
+            },
+        ),
+        "map" => (
+            LogicalType::Map {
+                key: Box::new(LogicalType::Utf8),
+                value: inner,
+            },
+            LogicalColumn::Map {
+                offsets: vec![0, 1],
+                keys: Box::new(LogicalColumn::utf8(["k"]).unwrap()),
+                values: value,
+            },
+        ),
+        "list" => {
+            let offsets = vec![0, 1];
+            let values = value;
+            let list = LogicalColumn::List { offsets, values };
+            (LogicalType::List { inner }, list)
+        }
+        "nullable" => {
+            let present = vec![true];
+            let nullable = LogicalColumn::Nullable { present, value };
+            (LogicalType::Nullable { inner }, nullable)
+        }
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn types_can_have_64_levels_in_files_and_catalogs() {
+    fn check(kind: &str, dir: &Path) {
+        let (lt, value) = nested(kind, MAX_NESTED_DEPTH);
+        let schema = Schema::new(vec![ColumnSpec::new(
+            "a",
+            lt.clone(),
+            default_encodings(&lt),
+        )]);
+        let json = schema.to_json().unwrap();
+        assert_eq!(Schema::from_json(&json).unwrap(), schema);
+
+        let mut file = Cursor::new(Vec::new());
+        let mut writer = ProtiumWriter::new(&mut file, schema.clone(), &registry()).unwrap();
+        writer.write_column("a", value.clone()).unwrap();
+        writer.finish().unwrap();
+        file.set_position(0);
+        let mut reader = ProtiumReader::new(&mut file, &registry()).unwrap();
+        assert_eq!(reader.schema(), &schema);
+        assert_eq!(reader.read_column("a").unwrap(), value);
+
+        let catalog = Catalog::open(dir).unwrap();
+        let hash = catalog.add_schema(&schema).unwrap();
+        assert_eq!(catalog.lookup_by_hash(&hash).unwrap(), schema);
+        catalog.verify_consistency().unwrap();
+
+        let (lt, _) = nested(kind, MAX_NESTED_DEPTH + 1);
+        let schema = Schema::new(vec![ColumnSpec::new(
+            "a",
+            lt.clone(),
+            default_encodings(&lt),
+        )]);
+        assert_eq!(
+            schema.validate().unwrap_err().to_string(),
+            "schema column 'a': its type is nested more than 64 levels deep; a list, a map, a \
+             struct, a union and a value that can be null are one level each"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for kind in ["struct", "union", "map", "list", "nullable struct"] {
+        let dir = dir.path().to_owned();
+        // Debug builds need nearly 2 MB, and test threads have no more.
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        let result = thread.spawn(move || check(kind, &dir)).unwrap().join();
+        assert!(result.is_ok(), "{kind}");
+    }
+}
+
+/// And does not use up the stack.
+#[test]
+fn json_of_a_schema_with_too_many_levels_is_an_error() {
+    let types = r#"{"columns":[{"name":"a","logical_type":"#.to_string();
+    let types = types + &r#"{"kind":"nullable","inner":"#.repeat(200_000);
+    for json in ["[".repeat(200_000), r#"{"a":"#.repeat(200_000), types] {
+        assert!(Schema::from_json(json.as_bytes()).is_err());
+        let error = canonicalize_json(json.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("recursion limit"), "{error}");
+    }
 }
 
 // ---------------------------------------------------------------------------
