@@ -795,7 +795,7 @@ pub fn read_avro_data<P: AsRef<Path>>(path: P) -> Result<(Schema, HashMap<String
         all_rows.push(value);
     }
 
-    let columns = avro_rows_to_columns(&all_rows, &protium_schema, &avro_schema)?;
+    let columns = avro_rows_to_columns(&all_rows, 0, &protium_schema, &avro_schema)?;
     Ok((protium_schema, columns))
 }
 
@@ -849,19 +849,21 @@ where
     let protium_schema = avsc_to_schema(&schema_json)?;
 
     let mut chunk: Vec<apache_avro::types::Value> = Vec::with_capacity(chunk_rows);
+    let mut first_row = 0;
     for result in reader {
         let value =
             result.map_err(|e| ProtiumError::Format(format!("error reading Avro record: {e}")))?;
         chunk.push(value);
         if chunk.len() == chunk_rows {
-            let columns = avro_rows_to_columns(&chunk, &protium_schema, &avro_schema)?;
+            let columns = avro_rows_to_columns(&chunk, first_row, &protium_schema, &avro_schema)?;
             on_chunk(columns)?;
+            first_row += chunk.len();
             chunk = Vec::with_capacity(chunk_rows);
         }
     }
     // Flush final partial chunk.
     if !chunk.is_empty() {
-        let columns = avro_rows_to_columns(&chunk, &protium_schema, &avro_schema)?;
+        let columns = avro_rows_to_columns(&chunk, first_row, &protium_schema, &avro_schema)?;
         on_chunk(columns)?;
     }
 
@@ -1033,8 +1035,10 @@ impl<'a> AvroType<'a> {
     }
 }
 
+/// `rows` are those of the file from the row with the index `first_row` on.
 fn avro_rows_to_columns(
     rows: &[apache_avro::types::Value],
+    first_row: usize,
     schema: &Schema,
     avro_schema: &apache_avro::Schema,
 ) -> Result<HashMap<String, LogicalColumn>> {
@@ -1047,14 +1051,25 @@ fn avro_rows_to_columns(
             .iter()
             .map(|row| project_avro_field(row, &col_spec.name))
             .collect();
-        let lc =
-            avro_values_to_logical_column(&col_values, &col_spec.logical_type, row_type.child(i))
-                .map_err(|e| match e {
+        let convert = |values: &[&_]| {
+            avro_values_to_logical_column(values, &col_spec.logical_type, row_type.child(i))
+        };
+        let lc = convert(&col_values).map_err(|e| {
+            // The error can be about a value deep inside of a row. Look for the first row that
+            // cannot be converted alone.
+            let errors = col_values.iter().map(|value| convert(&[value]).err());
+            let first = errors.enumerate().find_map(|(row, e)| Some((row, e?)));
+            let (place, e) = match first {
+                Some((row, e)) => (format!(": row {}", first_row + row + 1), e),
+                None => (String::new(), e),
+            };
+            match e {
                 ProtiumError::Format(msg) => {
-                    ProtiumError::Format(format!("column '{}': {msg}", col_spec.name))
+                    ProtiumError::Format(format!("column '{}'{place}: {msg}", col_spec.name))
                 }
                 other => other,
-            })?;
+            }
+        })?;
         result.insert(col_spec.name.clone(), lc);
     }
     Ok(result)
@@ -1100,88 +1115,77 @@ fn avro_values_to_logical_column(
                 DataType::U8 => {
                     let v: Vec<u8> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_u8(val, i))
+                        .map(|val| avro_to_u8(val))
                         .collect::<Result<_>>()?;
                     ColumnData::U8(v)
                 }
                 DataType::I8 => {
                     let v: Vec<i8> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i64(val, i).map(|x| x as i8))
+                        .map(|val| avro_to_i64(val).map(|x| x as i8))
                         .collect::<Result<_>>()?;
                     ColumnData::I8(v)
                 }
                 DataType::I16 => {
                     let v: Vec<i16> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i64(val, i).map(|x| x as i16))
+                        .map(|val| avro_to_i64(val).map(|x| x as i16))
                         .collect::<Result<_>>()?;
                     ColumnData::I16(v)
                 }
                 DataType::I32 => {
                     let v: Vec<i32> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i32(val, i))
+                        .map(|val| avro_to_i32(val))
                         .collect::<Result<_>>()?;
                     ColumnData::I32(v)
                 }
                 DataType::I64 => {
                     let v: Vec<i64> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i64(val, i))
+                        .map(|val| avro_to_i64(val))
                         .collect::<Result<_>>()?;
                     ColumnData::I64(v)
                 }
                 DataType::U16 => {
                     let v: Vec<u16> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i64(val, i).map(|x| x as u16))
+                        .map(|val| avro_to_i64(val).map(|x| x as u16))
                         .collect::<Result<_>>()?;
                     ColumnData::U16(v)
                 }
                 DataType::U32 => {
                     let v: Vec<u32> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i64(val, i).map(|x| x as u32))
+                        .map(|val| avro_to_i64(val).map(|x| x as u32))
                         .collect::<Result<_>>()?;
                     ColumnData::U32(v)
                 }
                 DataType::U64 => {
                     let v: Vec<u64> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_i64(val, i).map(|x| x as u64))
+                        .map(|val| avro_to_i64(val).map(|x| x as u64))
                         .collect::<Result<_>>()?;
                     ColumnData::U64(v)
                 }
                 DataType::F16 => {
                     let v = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_f32(val, i).map(crate::f16::from_f32))
+                        .map(|val| avro_to_f32(val).map(crate::f16::from_f32))
                         .collect::<Result<_>>()?;
                     ColumnData::F16(v)
                 }
                 DataType::F32 => {
                     let v: Vec<f32> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_f32(val, i))
+                        .map(|val| avro_to_f32(val))
                         .collect::<Result<_>>()?;
                     ColumnData::F32(v)
                 }
                 DataType::F64 => {
                     let v: Vec<f64> = values
                         .iter()
-                        .enumerate()
-                        .map(|(i, val)| avro_to_f64(val, i))
+                        .map(|val| avro_to_f64(val))
                         .collect::<Result<_>>()?;
                     ColumnData::F64(v)
                 }
@@ -1199,8 +1203,8 @@ fn avro_values_to_logical_column(
         // ----------------------------------------------------------------
         LogicalType::Utf8 => {
             let mut texts = StringColumn::with_capacity(values.len(), 0);
-            for (i, value) in values.iter().enumerate() {
-                texts.push(avro_to_str(value, i)?)?;
+            for value in values {
+                texts.push(avro_to_str(value)?)?;
             }
             Ok(LogicalColumn::Utf8(texts))
         }
@@ -1210,8 +1214,8 @@ fn avro_values_to_logical_column(
         // ----------------------------------------------------------------
         LogicalType::Binary => {
             let mut blobs = BytesColumn::with_capacity(values.len(), 0);
-            for (i, value) in values.iter().enumerate() {
-                blobs.push(&avro_to_bytes(value, i)?)?;
+            for value in values {
+                blobs.push(&avro_to_bytes(value)?)?;
             }
             Ok(LogicalColumn::Binary(blobs))
         }
@@ -1251,18 +1255,18 @@ fn avro_values_to_logical_column(
             let mut offsets: Vec<u32> = Vec::with_capacity(values.len() + 1);
             offsets.push(0);
             let mut flat_items: Vec<&AV> = Vec::new();
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 match val {
                     AV::Array(arr) => {
                         flat_items.extend(arr.iter());
                         let len = u32::try_from(flat_items.len()).map_err(|_| {
-                            ProtiumError::Format(format!("row {i}: list offset overflows u32"))
+                            ProtiumError::Format("list offset overflows u32".into())
                         })?;
                         offsets.push(len);
                     }
                     other => {
                         return Err(ProtiumError::Format(format!(
-                            "row {i}: expected Avro Array for List, got {:?}",
+                            "expected Avro Array for List, got {:?}",
                             avro_value_kind(other)
                         )));
                     }
@@ -1284,7 +1288,7 @@ fn avro_values_to_logical_column(
             // The keys of Avro maps are always strings.
             let mut keys = StringColumn::with_capacity(values.len(), 0);
             let mut flat_vals: Vec<&AV> = Vec::new();
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 match val {
                     AV::Map(map) => {
                         // The library gives the entries in another order in every run.
@@ -1298,14 +1302,13 @@ fn avro_values_to_logical_column(
                     AV::Record(fields) if fields.is_empty() => {}
                     other => {
                         return Err(ProtiumError::Format(format!(
-                            "row {i}: expected Avro Map, got {:?}",
+                            "expected Avro Map, got {:?}",
                             avro_value_kind(other)
                         )));
                     }
                 }
-                let len = u32::try_from(flat_vals.len()).map_err(|_| {
-                    ProtiumError::Format(format!("row {i}: map offset overflows u32"))
-                })?;
+                let len = u32::try_from(flat_vals.len())
+                    .map_err(|_| ProtiumError::Format("map offset overflows u32".into()))?;
                 offsets.push(len);
             }
             let vals_col = avro_values_to_logical_column(&flat_vals, value, avro_type.child(0))?;
@@ -1356,10 +1359,10 @@ fn avro_values_to_logical_column(
                 |branch: &apache_avro::Schema| matches!(branch, apache_avro::Schema::Null);
             let null = avro_type.branches().iter().position(is_null);
 
-            for (row_i, val) in values.iter().enumerate() {
+            for val in values {
                 let AV::Union(branch, inner_val) = val else {
                     return Err(ProtiumError::Format(format!(
-                        "row {row_i}: expected an Avro union, got {}",
+                        "expected an Avro union, got {}",
                         avro_value_kind(val)
                     )));
                 };
@@ -1367,13 +1370,11 @@ fn avro_values_to_logical_column(
                 let tag = branch - usize::from(null.is_some_and(|null| null < branch));
                 if tag >= n {
                     return Err(ProtiumError::Format(format!(
-                        "row {row_i}: union variant index {tag} >= {n}"
+                        "union variant index {tag} >= {n}"
                     )));
                 }
                 let tag_u8 = u8::try_from(tag).map_err(|_| {
-                    ProtiumError::Format(format!(
-                        "row {row_i}: union variant index {tag} exceeds u8::MAX"
-                    ))
+                    ProtiumError::Format(format!("union variant index {tag} exceeds u8::MAX"))
                 })?;
                 tags.push(tag_u8);
                 variant_bufs[tag].push(inner_val);
@@ -1422,7 +1423,7 @@ fn avro_values_to_logical_column(
             // Avro Bytes / Fixed: big-endian two's-complement i128.
             // When read via OCF, the library may return AV::Decimal (logical-typed).
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 let v = match val {
                     AV::Bytes(b) | AV::Fixed(_, b) => avro_bytes_to_i128(b),
                     AV::Long(n) => Some(i128::from(*n)),
@@ -1430,19 +1431,19 @@ fn avro_values_to_logical_column(
                     AV::Decimal(d) => {
                         // Convert via big-endian bytes representation.
                         let bytes: Vec<u8> = d.try_into().map_err(|e| {
-                            ProtiumError::Format(format!("row {i}: Avro Decimal→bytes failed: {e}"))
+                            ProtiumError::Format(format!("Avro Decimal→bytes failed: {e}"))
                         })?;
                         avro_bytes_to_i128(&bytes)
                     }
                     _ => {
                         return Err(ProtiumError::Format(format!(
-                            "row {i}: expected Avro Bytes or Long for Decimal128, got {:?}",
+                            "expected Avro Bytes or Long for Decimal128, got {:?}",
                             avro_value_kind(val)
                         )));
                     }
                 };
                 out.push(v.ok_or_else(|| {
-                    ProtiumError::Format(format!("row {i}: a decimal has more than 128 bits"))
+                    ProtiumError::Format("a decimal has more than 128 bits".into())
                 })?);
             }
             Ok(LogicalColumn::Decimal128 { values: out })
@@ -1450,11 +1451,10 @@ fn avro_values_to_logical_column(
         LogicalType::Bool => {
             let v: Vec<bool> = values
                 .iter()
-                .enumerate()
-                .map(|(i, val)| match val {
+                .map(|val| match val {
                     AV::Boolean(b) => Ok(*b),
                     other => Err(ProtiumError::Format(format!(
-                        "row {i}: expected an Avro boolean, got {}",
+                        "expected an Avro boolean, got {}",
                         avro_value_kind(other)
                     ))),
                 })
@@ -1465,7 +1465,7 @@ fn avro_values_to_logical_column(
             unit: DateUnit::Days,
         } => {
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 let v = match val {
                     AV::Int(n) => *n,
                     AV::Long(n) => *n as i32,
@@ -1473,7 +1473,7 @@ fn avro_values_to_logical_column(
                     AV::Date(n) => *n,
                     _ => {
                         return Err(ProtiumError::Format(format!(
-                            "row {i}: expected Avro Int/Date for Date32, got {:?}",
+                            "expected Avro Int/Date for Date32, got {:?}",
                             avro_value_kind(val)
                         )));
                     }
@@ -1486,14 +1486,14 @@ fn avro_values_to_logical_column(
             unit: DateUnit::Millis,
         } => {
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 let v = match val {
                     AV::Long(n) => *n,
                     AV::Int(n) => *n as i64,
                     AV::Date(n) => *n as i64 * 86_400_000,
                     _ => {
                         return Err(ProtiumError::Format(format!(
-                            "row {i}: expected Avro Long for Date64, got {:?}",
+                            "expected Avro Long for Date64, got {:?}",
                             avro_value_kind(val)
                         )));
                     }
@@ -1504,7 +1504,7 @@ fn avro_values_to_logical_column(
         }
         LogicalType::Datetime { unit, .. } => {
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 let v = match val {
                     AV::Long(n) => *n,
                     AV::Int(n) => *n as i64,
@@ -1532,7 +1532,7 @@ fn avro_values_to_logical_column(
                     | AV::LocalTimestampNanos(n) => *n,
                     _ => {
                         return Err(ProtiumError::Format(format!(
-                            "row {i}: expected Avro Long/Timestamp for Datetime, got {:?}",
+                            "expected Avro Long/Timestamp for Datetime, got {:?}",
                             avro_value_kind(val)
                         )));
                     }
@@ -1543,11 +1543,11 @@ fn avro_values_to_logical_column(
         }
         LogicalType::Time { unit } => {
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 out.push(match (val, unit) {
                     (AV::TimeMillis(n), TimeUnit::Millis) => i64::from(*n),
                     (AV::TimeMicros(n), TimeUnit::Micros) => *n,
-                    _ => avro_to_i64(val, i)?,
+                    _ => avro_to_i64(val)?,
                 });
             }
             Ok(LogicalColumn::Time { values: out })
@@ -1555,29 +1555,28 @@ fn avro_values_to_logical_column(
         LogicalType::Duration { .. } => {
             let values = values
                 .iter()
-                .enumerate()
-                .map(|(i, val)| avro_to_i64(val, i))
+                .map(|val| avro_to_i64(val))
                 .collect::<Result<_>>()?;
             Ok(LogicalColumn::Duration { values })
         }
         LogicalType::Decimal256 { .. } => {
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 let bytes = match val {
                     AV::Decimal(d) => d.try_into().map_err(|e| {
-                        ProtiumError::Format(format!("row {i}: Avro Decimal→bytes failed: {e}"))
+                        ProtiumError::Format(format!("Avro Decimal→bytes failed: {e}"))
                     })?,
-                    _ => avro_to_bytes(val, i)?,
+                    _ => avro_to_bytes(val)?,
                 };
                 out.push(crate::I256::from_be_slice(&bytes).ok_or_else(|| {
-                    ProtiumError::Format(format!("row {i}: a decimal has more than 256 bits"))
+                    ProtiumError::Format("a decimal has more than 256 bits".into())
                 })?);
             }
             Ok(LogicalColumn::Decimal256 { values: out })
         }
         LogicalType::Uuid => {
             let mut out = Vec::with_capacity(values.len());
-            for (i, val) in values.iter().enumerate() {
+            for val in values {
                 let uuid = match val {
                     AV::Uuid(uuid) => Some(uuid.as_u128()),
                     AV::String(s) => crate::parse_uuid(s),
@@ -1587,7 +1586,7 @@ fn avro_values_to_logical_column(
                     _ => None,
                 };
                 out.push(uuid.ok_or_else(|| {
-                    ProtiumError::Format(format!("row {i}: expected a UUID, got {val:?}"))
+                    ProtiumError::Format(format!("expected a UUID, got {val:?}"))
                 })?);
             }
             Ok(LogicalColumn::Uuid(out))
@@ -1648,7 +1647,7 @@ fn avro_value_kind(v: &apache_avro::types::Value) -> &'static str {
     }
 }
 
-fn avro_to_u8(val: &apache_avro::types::Value, row: usize) -> Result<u8> {
+fn avro_to_u8(val: &apache_avro::types::Value) -> Result<u8> {
     use apache_avro::types::Value as AV;
     match val {
         AV::Boolean(b) => Ok(if *b { 1 } else { 0 }),
@@ -1656,12 +1655,12 @@ fn avro_to_u8(val: &apache_avro::types::Value, row: usize) -> Result<u8> {
         AV::Long(n) => Ok(*n as u8),
         AV::Enum(idx, _) => Ok(*idx as u8),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected boolean/int for U8, got {other:?}"
+            "expected boolean/int for U8, got {other:?}"
         ))),
     }
 }
 
-fn avro_to_i32(val: &apache_avro::types::Value, row: usize) -> Result<i32> {
+fn avro_to_i32(val: &apache_avro::types::Value) -> Result<i32> {
     use apache_avro::types::Value as AV;
     match val {
         AV::Int(n) => Ok(*n),
@@ -1669,12 +1668,12 @@ fn avro_to_i32(val: &apache_avro::types::Value, row: usize) -> Result<i32> {
         AV::Boolean(b) => Ok(if *b { 1 } else { 0 }),
         AV::Enum(idx, _) => Ok(*idx as i32),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected int for I32, got {other:?}"
+            "expected int for I32, got {other:?}"
         ))),
     }
 }
 
-fn avro_to_i64(val: &apache_avro::types::Value, row: usize) -> Result<i64> {
+fn avro_to_i64(val: &apache_avro::types::Value) -> Result<i64> {
     use apache_avro::types::Value as AV;
     match val {
         AV::Long(n) => Ok(*n),
@@ -1682,12 +1681,12 @@ fn avro_to_i64(val: &apache_avro::types::Value, row: usize) -> Result<i64> {
         AV::Boolean(b) => Ok(if *b { 1 } else { 0 }),
         AV::Enum(idx, _) => Ok(*idx as i64),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected long/int for I64, got {other:?}"
+            "expected long/int for I64, got {other:?}"
         ))),
     }
 }
 
-fn avro_to_f32(val: &apache_avro::types::Value, row: usize) -> Result<f32> {
+fn avro_to_f32(val: &apache_avro::types::Value) -> Result<f32> {
     use apache_avro::types::Value as AV;
     match val {
         AV::Float(f) => Ok(*f),
@@ -1695,12 +1694,12 @@ fn avro_to_f32(val: &apache_avro::types::Value, row: usize) -> Result<f32> {
         AV::Int(n) => Ok(*n as f32),
         AV::Long(n) => Ok(*n as f32),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected float for F32, got {other:?}"
+            "expected float for F32, got {other:?}"
         ))),
     }
 }
 
-fn avro_to_f64(val: &apache_avro::types::Value, row: usize) -> Result<f64> {
+fn avro_to_f64(val: &apache_avro::types::Value) -> Result<f64> {
     use apache_avro::types::Value as AV;
     match val {
         AV::Double(d) => Ok(*d),
@@ -1708,22 +1707,22 @@ fn avro_to_f64(val: &apache_avro::types::Value, row: usize) -> Result<f64> {
         AV::Int(n) => Ok(*n as f64),
         AV::Long(n) => Ok(*n as f64),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected double/float for F64, got {other:?}"
+            "expected double/float for F64, got {other:?}"
         ))),
     }
 }
 
-fn avro_to_str(val: &apache_avro::types::Value, row: usize) -> Result<&str> {
+fn avro_to_str(val: &apache_avro::types::Value) -> Result<&str> {
     use apache_avro::types::Value as AV;
     match val {
         AV::String(s) | AV::Enum(_, s) => Ok(s),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected string/enum for Utf8, got {other:?}"
+            "expected string/enum for Utf8, got {other:?}"
         ))),
     }
 }
 
-fn avro_to_bytes(val: &apache_avro::types::Value, row: usize) -> Result<Vec<u8>> {
+fn avro_to_bytes(val: &apache_avro::types::Value) -> Result<Vec<u8>> {
     use apache_avro::types::Value as AV;
     match val {
         AV::Bytes(b) => Ok(b.clone()),
@@ -1731,7 +1730,7 @@ fn avro_to_bytes(val: &apache_avro::types::Value, row: usize) -> Result<Vec<u8>>
         AV::String(s) => Ok(s.as_bytes().to_vec()),
         AV::Duration(d) => Ok(<[u8; 12]>::from(*d).to_vec()),
         other => Err(ProtiumError::Format(format!(
-            "row {row}: expected bytes/fixed for Binary, got {other:?}"
+            "expected bytes/fixed for Binary, got {other:?}"
         ))),
     }
 }

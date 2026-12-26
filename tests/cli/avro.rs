@@ -560,30 +560,44 @@ fn durations_become_their_twelve_bytes() {
 #[test]
 fn decimals_with_too_many_bits_for_their_type_are_an_error() {
     let schema = r#"{"type": "record", "name": "Row", "fields": [{"name": "v", "type":
-        {"type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2}}]}"#;
+        {"type": "array", "items":
+            {"type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2}}}]}"#;
     let schema = apache_avro::Schema::parse_str(schema).unwrap();
     let dir = TempDir::new().unwrap();
     let [avro, protium, json] =
         ["in.avro", "data.protium", "out.json"].map(|name| dir.path().join(name));
-    let write = |first_byte| {
-        let mut bytes = [first_byte; 17];
-        bytes[1..].copy_from_slice(&(-5i128).to_be_bytes());
-        let row = vec![("v".to_owned(), AV::Decimal(bytes.into()))];
+    // Two values per row.
+    let write = |first_bytes: &[u8]| {
+        let decimal = |&first_byte: &u8| {
+            let mut bytes = [first_byte; 17];
+            bytes[1..].copy_from_slice(&(-5i128).to_be_bytes());
+            AV::Decimal(bytes.into())
+        };
         let mut writer = apache_avro::Writer::new(&schema, fs::File::create(&avro).unwrap());
-        writer.append(AV::Record(row)).unwrap();
+        for bytes in first_bytes.chunks(2) {
+            let values = AV::Array(bytes.iter().map(decimal).collect());
+            let row = vec![("v".to_owned(), values)];
+            writer.append(AV::Record(row)).unwrap();
+        }
         writer.flush().unwrap();
     };
-    write(0xff);
+    write(&[0xff, 0xff]);
     convert(&avro, &protium);
     convert(&protium, &json);
-    assert_eq!(fs::read_to_string(&json).unwrap(), "{\"v\":\"-0.05\"}\n");
+    assert_eq!(
+        fs::read_to_string(&json).unwrap(),
+        "{\"v\":[\"-0.05\",\"-0.05\"]}\n"
+    );
 
-    write(0);
-    let mut command = protium_cmd();
-    command.arg("convert").arg(&avro).arg("-o").arg(&protium);
-    command.assert().failure().stderr(predicates::str::contains(
-        "column 'v': row 0: a decimal has more than 128 bits",
-    ));
+    write(&[0xff, 0xff, 0xff, 0xff, 0xff, 0]);
+    for stripe_rows in ["2", "100"] {
+        let mut command = protium_cmd();
+        command.args(["convert", "--stripe-rows", stripe_rows]);
+        command.arg(&avro).arg("-o").arg(&protium);
+        command.assert().failure().stderr(predicates::str::contains(
+            "column 'v': row 3: a decimal has more than 128 bits",
+        ));
+    }
 }
 
 #[test]

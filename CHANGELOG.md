@@ -273,6 +273,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   `Nullable` types, had the value of its first entry. Such columns come from Arrow. Nulls of a
   dictionary of unions are an error now, because Arrow has none for unions.
 - Arrow arrays with a dictionary of dictionaries could not be written if they have nulls.
+- Errors about a value in an Avro file name its row, counted from 1 and over the whole file, as for
+  CSV and JSON. They counted from 0, and in every stripe or list again.
 
 ## [0.1.0] - 2026-12-25
 
