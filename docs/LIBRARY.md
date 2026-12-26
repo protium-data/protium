@@ -656,9 +656,10 @@ Every module needs the [feature](#add-it-to-a-project) with its name, for exampl
 | `json` | `schema_from_json`, `JsonInferrer` for several files | – | `write_json` |
 | `asn1` | `Asn1Modules::schema(type)` | `Asn1Modules::ber_decoder(type)` | – |
 
-All schemas have the default encodings. The writers take the columns as a `HashMap`, as `read_all`
-returns them, so the whole table is in memory. Parquet files are written without compression, with
-one row group.
+All schemas have the default encodings. `add_reader` of `CsvInferrer` and `JsonInferrer` finds the
+types of a file without loading all of it. The writers take the columns as a `HashMap`, as
+`read_all` returns them, so the whole table is in memory. Parquet files are written without
+compression, with one row group.
 
 ```rust
 use protium::schema::parquet::{ParquetReader, write_parquet};
