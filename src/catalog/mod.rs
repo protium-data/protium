@@ -88,9 +88,10 @@ impl Catalog {
     /// canonicalized schema JSON. Idempotent: adding the same schema twice
     /// is a no-op (same content → same hash → same bytes).
     ///
-    /// Crash-safety: writes to `<hash>.json.tmp` first, then atomically
+    /// Crash-safety: writes to a temporary file first, then atomically
     /// renames to `<hash>.json`. POSIX guarantees this rename is atomic
-    /// within a single filesystem.
+    /// within a single filesystem. Several threads and processes can add
+    /// the same schema at the same time.
     pub fn add_schema(&self, schema: &Schema) -> Result<blake3::Hash> {
         let raw = schema.to_json()?;
         let canonical = canonicalize_json(&raw).map_err(|e| {
@@ -102,18 +103,24 @@ impl Catalog {
         let hash = schema_hash(schema)?;
         debug_assert_eq!(hash, blake3::hash(&canonical));
         let final_path = self.path_for(&hash);
-        if final_path.exists() {
-            // Already registered; content-addressed so we trust the existing file.
+        // Already registered, unless somebody changed the file. It can have another layout.
+        let same =
+            |json: Vec<u8>| json == canonical || check_hash(&hash, &json, &final_path).is_ok();
+        if fs::read(&final_path).is_ok_and(same) {
             return Ok(hash);
         }
-        let tmp_path = self.dir.join(format!("{}.json.tmp", hash.to_hex()));
-        // Best-effort cleanup if a previous tmp file exists from a crash.
-        let _ = fs::remove_file(&tmp_path);
-        let mut f = fs::File::create(&tmp_path).map_err(ProtiumError::from)?;
-        f.write_all(&canonical).map_err(ProtiumError::from)?;
-        f.sync_all().map_err(ProtiumError::from)?;
-        drop(f);
-        fs::rename(&tmp_path, &final_path).map_err(ProtiumError::from)?;
+        let (process, thread) = (std::process::id(), std::thread::current().id());
+        let tmp_path = final_path.with_extension(format!("{process}.{thread:?}.tmp"));
+        let written = fs::File::create(&tmp_path).and_then(|mut file| {
+            file.write_all(&canonical)?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, &final_path)
+        });
+        if written.is_err() {
+            // The error that led here is the one to report.
+            let _ = fs::remove_file(&tmp_path);
+        }
+        written?;
         Ok(hash)
     }
 

@@ -14,6 +14,7 @@
 
 use std::fs;
 use std::io::Cursor;
+use std::sync::Barrier;
 
 use protium::catalog::{Catalog, schema_hash};
 use protium::{
@@ -408,6 +409,37 @@ fn register_is_idempotent() {
     let h2 = catalog.add_schema(&schema).unwrap();
     assert_eq!(h1, h2);
     assert_eq!(catalog.list_schemas().unwrap().len(), 1);
+}
+
+#[test]
+fn add_schema_works_in_several_threads_at_once() {
+    let schema = simple_schema();
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path()).unwrap();
+        let start = Barrier::new(16);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    start.wait();
+                    let hash = catalog.add_schema(&schema).unwrap();
+                    // The schema is there as soon as one of them has added it.
+                    catalog.lookup_by_hash(&hash).unwrap();
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn add_schema_replaces_a_damaged_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let hash = catalog.add_schema(&simple_schema()).unwrap();
+    fs::write(catalog.path_for(&hash), "{}").unwrap();
+    catalog.add_schema(&simple_schema()).unwrap();
+    assert_eq!(catalog.lookup_by_hash(&hash).unwrap(), simple_schema());
 }
 
 // ---------------------------------------------------------------------------

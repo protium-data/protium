@@ -154,6 +154,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium catalog verify` said OK for schemas that no reader can use: files that cannot be
   read, files without a schema such as `{}`, and names in capital letters. It names all bad
   files now, not only the first one.
+- Conversions that ran at the same time with the same new `--catalog` could fail with "No such
+  file or directory".
+- If a schema in the catalog was damaged, `protium convert --catalog` wrote files that nobody
+  could read. It replaces the damaged schema now.
 
 ## [0.1.0] - 2026-12-25
 
