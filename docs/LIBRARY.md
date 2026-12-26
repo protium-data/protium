@@ -541,6 +541,8 @@ fn main() -> protium::Result<()> {
   never for NaN or infinity. For anything else it can say that no row has the value although some
   do.
 - Booleans and decimals have no filters, and nested data has no Bloom filters.
+- A writer with `with_stats_disabled()` stores no smallest and largest values.
+  `compute_stripe_column_stats` finds them in the data.
 
 [SQL](#sql) does all of this by itself.
 
@@ -784,6 +786,7 @@ fn main() -> protium::Result<()> {
 }
 ```
 
+`Catalog::open` creates the directory if it does not exist, and `Catalog::open_existing` does not.
 For SQL, `ProtiumTableProvider::try_new_with_catalog(path, catalog.resolver())?` opens such a file.
 If the schemas are somewhere else, such as in a database, `ProtiumWriter::with_catalog_ref` writes a
 file with a hash, and the resolver can be any function from a hash to a schema.
@@ -991,7 +994,8 @@ coder cannot store, `UnknownCoder`, and `InvalidParam` for a wrong parameter, or
 coder does not take.
 
 Every page, the schema and the metadata have a checksum, which is compared before the bytes are
-used. So damaged data is an error and never a wrong value:
+used. So damaged data is an error and never a wrong value. `reader.verify_column("time")?` checks
+everything that a file has about a column:
 
 ```text
 coder 'time': data appears corrupted (stripe 2 leaf 'values' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed)

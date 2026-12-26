@@ -428,11 +428,10 @@ $ protium sql "SELECT name, count(*) AS events
 ```
 
 Every file is a table with the name of the file, without folder and extension. `name=path` gives it
-another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`. Do this if the name of
-the file starts with a digit, or has other characters than small letters, digits and `_`.
+another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`.
 `SELECT * FROM jan UNION ALL SELECT * FROM feb` puts files with the same columns together.
 
-- Write names of columns exactly as in the file, with capital and small letters.
+- Write the names of files and columns exactly as they are, with capital and small letters.
 - Put a name in double quotes if it starts with a digit, has other characters than letters, digits
   and `_`, or is a word of SQL such as `user`. Without them, `5g_rsrp` is the number 5 in every row.
   The shell must not remove them: `protium sql 'SELECT "5g_rsrp" FROM cells' cells.protium`.
@@ -535,10 +534,10 @@ Per-column statistics:
 | Shared | Only if several columns or stripes have equal data. It is stored once, but counted for each of them |
 | Bloom filters, Group | Only if the file has [Bloom filters](#stripes-memory-and-bloom-filters) or [columns that repeat together](#smaller-files) |
 
-The values are stored in the file, so this is fast for large files too. The types `Date`,
-`Datetime`, `Time` and `Duration` are shown as numbers in the unit of the column, dates since 1970
-and times since midnight. `--no-values` leaves the values out, and `--json` prints everything as
-JSON, for other programs.
+The values are stored in the file, so this is fast for large files too. Lists, structs, maps and
+unions have none. The types `Date`, `Datetime`, `Time` and `Duration` are shown as numbers in the
+unit of the column, dates since 1970 and times since midnight. `--no-values` leaves the values out,
+and `--json` prints everything as JSON, for other programs.
 
 ## verify
 
@@ -547,9 +546,10 @@ $ protium verify events.protium
 OK: 4 column(s) × 6 rows (1 stripe(s)) — 'events.protium'
 ```
 
-Reads the data of every column, compares its checksums and decodes every value. A damaged column is
-a line with `FAIL` and its name, and the exit status is 1. The other columns of such a file can
-still be read, for example with [`slice`](#slice). One column at a time is in memory.
+Reads everything in the file, compares all checksums and decodes every value. This includes what
+queries use to skip rows, such as the smallest and largest values. A damaged column is a line with
+`FAIL` and its name, and the exit status is 1. The other columns of such a file can still be read,
+for example with [`slice`](#slice). One column at a time is in memory.
 
 ## slice
 
@@ -602,7 +602,8 @@ OK: 1 schema(s) registered — schemas
 
 Such a file cannot be read without the directory. `convert`, `stats`, `verify` and `slice` have
 `--catalog`; `sql` does not, so copy the columns that you need with `slice` first, which puts the
-schema into the new file. `catalog verify` checks that no schema was changed.
+schema into the new file. `catalog verify` checks that readers can use all schemas, and names the
+files of those that they cannot.
 
 ## Records in BER and DER
 
