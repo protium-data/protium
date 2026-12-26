@@ -7,6 +7,7 @@ mod correlated;
 mod functions;
 mod keys;
 mod order;
+mod partitions;
 mod refused;
 mod samples;
 mod set_operations;
@@ -38,6 +39,7 @@ use ::datafusion::prelude::{SessionConfig, SessionContext};
 use self::correlated::Decorrelate;
 use self::keys::{LeaveOutAddedGroups, RightKeys, WithRightKeys};
 use self::order::RightOrders;
+use self::partitions::FewerPartitions;
 use self::refused::{KeepOnError, SecondTry};
 use self::samples::Samples;
 use self::set_operations::{CountEqualRows, MarkOtherJoins, RefuseLostRows};
@@ -107,6 +109,10 @@ use super::exec::ProtiumExec;
 ///
 /// Only without the filters of joins, `ORDER BY` with `LIMIT`, `min` and `max` tell a
 /// [`ProtiumExec`](crate::sql::ProtiumExec) while it reads which rows they still need.
+///
+/// With more than 16 CPUs, queries that read few rows have fewer partitions than there are CPUs,
+/// because that is faster. They have as many as you want if the option
+/// `execution.target_partitions` is another number than that of the CPUs.
 pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let options = config.options_mut();
     options.optimizer.enable_join_dynamic_filter_pushdown = false;
@@ -129,7 +135,7 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
         .with_analyzer_rules(analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())
-        .with_query_planner(Arc::new(SecondTry))
+        .with_query_planner(Arc::new(FewerPartitions::new(SecondTry)))
         .build();
     SessionContext::new_with_state(state)
 }

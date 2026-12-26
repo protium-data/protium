@@ -530,7 +530,8 @@ stripes=1/3
 | `ts >= '2026-01-02' AND ts < '2026-01-03'`, and for times `ts::date = …` and `date_trunc('day', ts) = …` | `ts::date = …` and `date_trunc('day', ts) = …` if `ts` is a text |
 | `AND`, `OR` and `NOT` of these | fields of a struct, elements of a list |
 
-A query uses all CPUs. On Linux, `taskset -c 0-3 protium sql …` limits it to four.
+A query uses all CPUs, or at least 16 of them if it reads few rows and that is faster. On Linux,
+`taskset -c 0-3 protium sql …` limits it to four.
 
 ### Queries with wrong results
 
