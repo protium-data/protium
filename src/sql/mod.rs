@@ -192,7 +192,8 @@ impl ProtiumTableProvider {
         // Many DataFusion functions (`abs`, `median`, unary minus) do not accept
         // dictionaries of numbers. Dictionaries of strings speed up GROUP BY. Arrow
         // cannot mark a dictionary as one of UUIDs.
-        let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(protium_schema), |t| {
+        let arrow_schema = schema_to_arrow(protium_schema)?;
+        let arrow_schema = Arc::new(decode_dictionaries(&arrow_schema, |t| {
             t.is_primitive() || matches!(t, DataType::FixedSizeBinary(_))
         }));
 

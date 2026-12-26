@@ -17,6 +17,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
   that is needed, not to the end of the page.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
+- `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
+  than Arrow allows.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
 - The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not supported.
 - The README is short. [`docs/CLI.md`](docs/CLI.md) describes the program, and
@@ -55,6 +57,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   76 for `Decimal256`, and the scale at most the precision. Such a column could be written, but
   not be read as a table of Arrow. Files that have one can still be opened. Decimals like this
   in Avro files are imported as bytes, as the specification of Avro demands.
+- A union with more than 128 variants, which Arrow does not allow, ended the program with a
+  panic when the file was read in Python, with SQL or as record batches. It is an error that
+  names the column.
 
 ## [0.1.0] - 2026-12-25
 

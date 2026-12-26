@@ -707,7 +707,8 @@ fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bo
 
     let py = table.py();
     let schema = ArrowSchema::from_pyarrow_bound(&table.getattr("schema")?)?;
-    let target = decode_dictionaries(&schema_to_arrow(target), |_| true);
+    let target = schema_to_arrow(target).map_err(protium_err)?;
+    let target = decode_dictionaries(&target, |_| true);
     let mut table = table.clone();
     for (i, from) in schema.fields().iter().enumerate() {
         let to = target.field_with_name(from.name()).ok().cloned();
@@ -1138,9 +1139,8 @@ fn read_table(
     let proj_schema = Schema::new(specs.collect());
     // Whether a column is stored as a dictionary is the optimizer's choice, so
     // callers should not see it in the types they get back.
-    let arrow_schema = Arc::new(decode_dictionaries(&schema_to_arrow(&proj_schema), |_| {
-        true
-    }));
+    let arrow_schema = schema_to_arrow(&proj_schema).map_err(protium_err)?;
+    let arrow_schema = Arc::new(decode_dictionaries(&arrow_schema, |_| true));
 
     let batch_rows = chosen_rows(&protium_reader.stripe_row_counts(), stripe_range, row_range)
         .map_err(PyValueError::new_err)?;

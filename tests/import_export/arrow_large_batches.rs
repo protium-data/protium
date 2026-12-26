@@ -314,7 +314,7 @@ fn check(file: &[u8], registry: &CoderRegistry, rows: &[Range<u64>], schema: &Ar
 }
 
 fn plain(metadata: &protium::FileMetadata) -> ArrowSchema {
-    decode_dictionaries(&schema_to_arrow(metadata.schema()), |_| true)
+    decode_dictionaries(&schema_to_arrow(metadata.schema()).unwrap(), |_| true)
 }
 
 /// The rows of every stripe.

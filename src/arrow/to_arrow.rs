@@ -20,10 +20,10 @@ use arrow::array::{
     MapArray, PrimitiveArray, StructArray, UnionArray,
 };
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Fields, UnionFields, i256};
+use arrow::datatypes::{DataType, Field, Fields, i256};
 use arrow::error::ArrowError;
 
-use super::schema::logical_type_to_arrow_field;
+use super::schema::{logical_type_to_arrow_field, union_fields};
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
 use crate::core::rows::{can_group, take_rows};
@@ -196,7 +196,7 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
         (LC::List { offsets, values }, LT::List { inner }) => {
             validate_offsets(&offsets, values.row_count())?;
             let values = convert(*values, inner, None)?;
-            let item = Arc::new(logical_type_to_arrow_field("item", inner));
+            let item = Arc::new(logical_type_to_arrow_field("item", inner)?);
             let array =
                 ListArray::try_new(item, arrow_offsets(offsets, rows)?, values, nulls(rows));
             Arc::new(array.map_err(arrow_error)?)
@@ -211,8 +211,8 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
         ) => {
             validate_offsets(&offsets, keys.row_count())?;
             let fields = Fields::from(vec![
-                logical_type_to_arrow_field("key", key),
-                logical_type_to_arrow_field("value", value),
+                logical_type_to_arrow_field("key", key)?,
+                logical_type_to_arrow_field("value", value)?,
             ]);
             let columns = vec![convert(*keys, key, None)?, convert(*values, value, None)?];
             let entries = StructArray::try_new(fields.clone(), columns, None);
@@ -237,7 +237,7 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
                 ..rows
             });
             for ((name, column), spec) in fields.into_iter().zip(specs) {
-                arrow_fields.push(logical_type_to_arrow_field(&name, &spec.logical_type));
+                arrow_fields.push(logical_type_to_arrow_field(&name, &spec.logical_type)?);
                 arrays.push(convert(column, &spec.logical_type, inside)?);
             }
             let array = StructArray::try_new(arrow_fields.into(), arrays, nulls(rows));
@@ -470,12 +470,12 @@ fn union(
     let mut fields = Vec::with_capacity(variants.len());
     let mut children = Vec::with_capacity(variants.len());
     for (id, ((name, column), (_, lt))) in variants.into_iter().zip(specs).enumerate() {
-        fields.push((id as i8, Arc::new(logical_type_to_arrow_field(&name, lt))));
+        fields.push(logical_type_to_arrow_field(&name, lt)?);
         let with_unused = rows.is_some() && id == 0;
         children.push(convert(column, lt, with_unused.then_some(first))?);
     }
     let array = UnionArray::try_new(
-        fields.into_iter().collect::<UnionFields>(),
+        union_fields(fields)?,
         tags.into_iter().map(|tag| tag as i8).collect(),
         Some(offsets.into()),
         children,

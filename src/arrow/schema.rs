@@ -30,18 +30,41 @@ use crate::schema::encodings::default_encodings;
 /// Each top-level column becomes an Arrow `Field`. The `nullable` flag is
 /// `true` if the `LogicalType` allows nulls; otherwise `false`. The same rule
 /// applies to struct fields, list items, map values and union variants.
-pub fn schema_to_arrow(schema: &Schema) -> ArrowSchema {
-    let fields: Vec<ArrowField> = schema
-        .columns
-        .iter()
-        .map(|col| logical_type_to_arrow_field(&col.name, &col.logical_type))
-        .collect();
-    ArrowSchema::new(fields)
+///
+/// # Errors
+///
+/// Fails if a union has more than 128 variants, which Arrow does not allow.
+pub fn schema_to_arrow(schema: &Schema) -> Result<ArrowSchema> {
+    let fields = schema.columns.iter().map(|col| {
+        let field = logical_type_to_arrow_field(&col.name, &col.logical_type);
+        field.map_err(|e| match e {
+            ProtiumError::Format(reason) => ProtiumError::Schema {
+                column: col.name.clone(),
+                reason,
+            },
+            other => other,
+        })
+    });
+    Ok(ArrowSchema::new(fields.collect::<Result<Vec<_>>>()?))
 }
 
 /// The Arrow field for a column, struct field, list item or the like.
-pub(super) fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> ArrowField {
-    ArrowField::new(name, logical_type_to_arrow(lt), allows_nulls(lt)).with_metadata(metadata(lt))
+pub(super) fn logical_type_to_arrow_field(name: &str, lt: &LogicalType) -> Result<ArrowField> {
+    let field = ArrowField::new(name, logical_type_to_arrow(lt)?, allows_nulls(lt));
+    Ok(field.with_metadata(metadata(lt)))
+}
+
+/// The variants of a union with their numbers, which are 0 to 127 in Arrow.
+pub(super) fn union_fields(variants: Vec<ArrowField>) -> Result<UnionFields> {
+    let numbers = 0..=i8::MAX;
+    if variants.len() > numbers.len() {
+        return Err(ProtiumError::Format(format!(
+            "a union can have at most {} variants in Arrow, not {}",
+            numbers.len(),
+            variants.len()
+        )));
+    }
+    Ok(UnionFields::new(numbers, variants))
 }
 
 /// The number of bytes of a UUID in Arrow.
@@ -149,8 +172,12 @@ pub fn schema_from_arrow(arrow_schema: &ArrowSchema) -> Result<Schema> {
 // ---------------------------------------------------------------------------
 
 /// Convert a Protium `LogicalType` to an Arrow `DataType`.
-pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
-    match lt {
+///
+/// # Errors
+///
+/// Fails if a union has more than 128 variants, which Arrow does not allow.
+pub fn logical_type_to_arrow(lt: &LogicalType) -> Result<ArrowDataType> {
+    Ok(match lt {
         // Reading the column is an error. With this type nobody takes it for a column
         // without values before that, as with Arrow's `Null`.
         LogicalType::Unknown { .. } => ArrowDataType::Binary,
@@ -161,26 +188,25 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
         // recursive Dictionary{inner}
         LogicalType::Dictionary { inner } => ArrowDataType::Dictionary(
             Box::new(ArrowDataType::UInt32),
-            Box::new(logical_type_to_arrow(inner)),
+            Box::new(logical_type_to_arrow(inner)?),
         ),
 
         // recursive types
         LogicalType::Struct { fields } => {
-            let arrow_fields: Vec<ArrowField> = fields
+            let arrow_fields = fields
                 .iter()
-                .map(|f| logical_type_to_arrow_field(&f.name, &f.logical_type))
-                .collect();
-            ArrowDataType::Struct(Fields::from(arrow_fields))
+                .map(|f| logical_type_to_arrow_field(&f.name, &f.logical_type));
+            ArrowDataType::Struct(arrow_fields.collect::<Result<_>>()?)
         }
 
         LogicalType::List { inner } => {
-            ArrowDataType::List(Arc::new(logical_type_to_arrow_field("item", inner)))
+            ArrowDataType::List(Arc::new(logical_type_to_arrow_field("item", inner)?))
         }
 
         LogicalType::Map { key, value } => {
             let struct_fields = Fields::from(vec![
-                logical_type_to_arrow_field("key", key),
-                logical_type_to_arrow_field("value", value),
+                logical_type_to_arrow_field("key", key)?,
+                logical_type_to_arrow_field("value", value)?,
             ]);
             let entries_field = Arc::new(ArrowField::new(
                 "entries",
@@ -192,17 +218,15 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
 
         LogicalType::Nullable { inner } => {
             // The DataType itself doesn't change; nullability is a field property.
-            logical_type_to_arrow(inner)
+            logical_type_to_arrow(inner)?
         }
 
         LogicalType::Union { variants } => {
-            let union_fields: UnionFields = UnionFields::new(
-                variants.iter().enumerate().map(|(i, _)| i as i8),
-                variants
-                    .iter()
-                    .map(|(name, v_lt)| logical_type_to_arrow_field(name, v_lt)),
-            );
-            ArrowDataType::Union(union_fields, UnionMode::Dense)
+            let fields = variants
+                .iter()
+                .map(|(name, v_lt)| logical_type_to_arrow_field(name, v_lt));
+            let fields = union_fields(fields.collect::<Result<_>>()?)?;
+            ArrowDataType::Union(fields, UnionMode::Dense)
         }
 
         // Semantic type extensions.
@@ -238,7 +262,7 @@ pub fn logical_type_to_arrow(lt: &LogicalType) -> ArrowDataType {
             ArrowDataType::Decimal256(*precision, *scale as i8)
         }
         LogicalType::Uuid => ArrowDataType::FixedSizeBinary(UUID_BYTES),
-    }
+    })
 }
 
 fn protium_time_unit_to_arrow(unit: TimeUnit) -> ArrowTimeUnit {
@@ -486,7 +510,7 @@ mod tests {
             ColumnSpec::primitive("id", ProtiumDataType::I64, vec![]),
             ColumnSpec::utf8("name", vec![], vec![]),
         ]);
-        let arrow_schema = schema_to_arrow(&schema);
+        let arrow_schema = schema_to_arrow(&schema).unwrap();
         assert_eq!(arrow_schema.fields().len(), 2);
         assert_eq!(arrow_schema.field(0).name(), "id");
         assert_eq!(arrow_schema.field(0).data_type(), &ArrowDataType::Int64);
@@ -540,7 +564,7 @@ mod tests {
                 vec![vec![], vec![]],
             ),
         ]);
-        let arrow_schema = schema_to_arrow(&schema);
+        let arrow_schema = schema_to_arrow(&schema).unwrap();
         let back = schema_from_arrow(&arrow_schema).unwrap();
         // Compare logical types only (encodings differ by design)
         for (orig, rebuilt) in schema.columns.iter().zip(back.columns.iter()) {

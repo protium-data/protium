@@ -956,7 +956,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
             )));
         }
 
-        let arrow_schema = Arc::new(schema_to_arrow(&self.meta.schema));
+        let arrow_schema = Arc::new(schema_to_arrow(&self.meta.schema)?);
         let col_count = self.meta.schema.columns.len();
         let mut arrays = Vec::with_capacity(col_count);
 

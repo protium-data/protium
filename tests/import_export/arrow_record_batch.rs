@@ -17,11 +17,12 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, UnionFields};
 use arrow::record_batch::RecordBatch;
 
-use protium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow};
+use protium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array};
 use protium::core::coder::DataType as HDataType;
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, LogicalType, ProtiumReader,
-    ProtiumWriter, Schema,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, FieldSpec, LogicalColumn, LogicalType,
+    ProtiumReader, ProtiumWriter, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -343,7 +344,7 @@ fn schema_roundtrip_via_arrow() {
         ),
     ]);
 
-    let arrow_schema = schema_to_arrow(&schema);
+    let arrow_schema = schema_to_arrow(&schema).unwrap();
     let back = schema_from_arrow(&arrow_schema).unwrap();
 
     // Compare column count and logical types (not encodings — those are rebuilt from defaults)
@@ -756,6 +757,71 @@ fn nulls_are_an_error_where_the_type_has_none() {
     }
 }
 
+/// Arrow numbers the variants of a union from 0 to 127. Protium allows more of them.
+#[test]
+fn unions_with_too_many_variants_are_errors() {
+    let union = |count: u8| {
+        let names = || (0..count).map(|i| format!("v{i}"));
+        let lt = LogicalType::Union {
+            variants: names().map(|name| (name, LogicalType::Bool)).collect(),
+        };
+        let variants = names().map(|name| (name, LogicalColumn::Bool(vec![true])));
+        let column = LogicalColumn::Union {
+            tags: (0..count).collect(),
+            variants: variants.collect(),
+        };
+        (lt, column)
+    };
+    let alone_and_nested = |(lt, column): (LogicalType, LogicalColumn), rows: u32| {
+        let list = LogicalType::List {
+            inner: Box::new(lt.clone()),
+        };
+        let lists = LogicalColumn::List {
+            offsets: (0..=rows).collect(),
+            values: Box::new(column.clone()),
+        };
+        let fields = vec![FieldSpec::new("f", lt.clone(), default_encodings(&lt))];
+        let structs = LogicalColumn::Struct {
+            fields: vec![("f".into(), column.clone())],
+        };
+        [
+            (lt, column),
+            (list, lists),
+            (LogicalType::Struct { fields }, structs),
+        ]
+    };
+    for count in [2, 128, 129, 200, 255] {
+        for (lt, column) in alone_and_nested(union(count), count.into()) {
+            let schema = Schema::new(vec![ColumnSpec::new(
+                "u",
+                lt.clone(),
+                default_encodings(&lt),
+            )]);
+            let file = write_read_back(schema.clone(), vec![("u", column.clone())]);
+            let mut reader = ProtiumReader::new(Cursor::new(file), &make_registry()).unwrap();
+            assert_eq!(reader.read_column("u").unwrap(), column);
+            let array = to_arrow_array(column.clone(), &lt);
+            let batch = reader.read_record_batch(0);
+            if count <= 128 {
+                assert_eq!(from_arrow_array(&array.unwrap(), &lt).unwrap(), column);
+                let batch = batch.unwrap();
+                assert_eq!(from_arrow_array(batch.column(0), &lt).unwrap(), column);
+                continue;
+            }
+            let reason = format!("at most 128 variants in Arrow, not {count}");
+            let error = array.unwrap_err().to_string();
+            assert!(error.contains(&reason), "{error}");
+            for error in [batch.unwrap_err(), schema_to_arrow(&schema).unwrap_err()] {
+                let error = error.to_string();
+                assert!(
+                    error.contains("column 'u'") && error.contains(&reason),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
 /// Every way to split the work gives the same batches.
 #[test]
 fn batches_read_on_several_threads() {
@@ -794,7 +860,7 @@ fn batches_read_on_several_threads() {
     let metadata = reader.metadata();
     assert_eq!(metadata.row_count(), 3000);
 
-    let all = schema_to_arrow(metadata.schema());
+    let all = schema_to_arrow(metadata.schema()).unwrap();
     let all = Arc::new(decode_dictionaries(&all, |_| true));
     let s_and_x = Arc::new(all.project(&[1, 0]).unwrap());
     let rows = [0..1, 950..2100, 3000..3000, 2990..3000];

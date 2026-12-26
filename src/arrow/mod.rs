@@ -29,7 +29,7 @@
 //! | `List<T>` | `List<T-mapping>` (i32 offsets; errors if offsets exceed `i32::MAX`) |
 //! | `Map<Utf8, V>` | `Map(Struct{ keys: Utf8, values: V })` |
 //! | `Struct { fields }` | `Struct(fields)` |
-//! | `Union { variants }` | `Union(variants, dense)` — dense union |
+//! | `Union { variants }` | `Union(variants, dense)` — dense union (errors if there are more than 128 variants) |
 //! | `Dictionary { inner }` | `Dictionary(UInt32, inner)` |
 //! | `Bool` | `Boolean` |
 //! | `Decimal128`, `Decimal256` | the same |
