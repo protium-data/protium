@@ -983,8 +983,8 @@ All functions return `ProtiumError`. Its text gives the reason, and usually the 
 
 | What happened | Variant |
 |---|---|
-| The schema is wrong, or the data does not fit it. The column does not exist, needs a coder that is not registered, or its bytes cannot be read | `Schema { column, reason }` |
-| Not a Protium file, not a whole one, a newer version of the format, or a file that needs a catalog. Rows or stripes that do not exist. Data that cannot be converted from or to Arrow, Avro or Parquet, and files of these formats that cannot be opened or written | `Format(reason)` |
+| The schema is wrong, or the data does not fit it. The column does not exist, needs a coder that is not registered, or its bytes cannot be read. Another format does not have the type or the name of a column | `Schema { column, reason }` |
+| Not a Protium file, not a whole one, a newer version of the format, or a file that needs a catalog. Rows or stripes that do not exist. Data of Arrow, Avro, CSV, JSON or Parquet that is not valid or that Protium does not have, and files of Avro and Parquet that cannot be opened or written | `Format(reason)` |
 | Damaged data: a checksum is wrong | `Corrupted { coder, reason }`. `coder` is the name of the column, or of a part of the file, such as `<schema>` or `<footer>` |
 | A `.protium` file cannot be written, for example because the disk is full, or its metadata cannot be read | `Io(error)` |
 | The text for `Schema::from_json` is not JSON, or not a schema | `Json(error)` |

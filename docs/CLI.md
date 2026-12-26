@@ -107,8 +107,8 @@ blank lines are not rows. All rows are read to find the types:
 - Numbers that would change stay text, for example `007`, `+49`, whole numbers from 2^63 on, and
   `1e400`.
 - Fractions with up to 15 digits are exact, and come back in the shortest form: `1.10` as `1.1`.
-  More digits are rounded, without a warning. A decimal [in a schema](#dates-and-decimals-from-csv)
-  keeps all of them.
+  More digits are rounded, without a warning. A decimal
+  [in a schema](#dates-and-decimals-from-csv-and-json) keeps all of them.
 - Dates and times stay text, exactly as they were. Most of them still need little space: if all
   texts of a column have a date and a time in the same form, with the year first and with seconds,
   such as `2026-01-31 17:50:52`, they are stored as numbers. Others, such as `31.01.2026 17:50:52`,
@@ -144,11 +144,32 @@ The field must have exactly this text: `-999` does not stand for `-999.0`. The e
 means null. `infer-schema` and `optimize-schema` have the option too, and write the texts into the
 schema, so `convert --schema` does not need it.
 
+### JSON
+
+A JSON file has one object per line, or one array with all objects. All of them are read to find the
+columns and their types. A field that some objects do not have is null there.
+
+| Values of the field | Type |
+|---|---|
+| whole numbers | `I64`. With some above 9223372036854775807 `U64`, or text if others are negative |
+| fractions, or both | `F64` |
+| `true` and `false` | `Bool` |
+| UUIDs in lower case, with hyphens | `Uuid` |
+| other texts, also dates and times | `Utf8`, which is text |
+| objects | `Struct`, with a type for every field. A `Map` if all of them are `{}` |
+| arrays | `List` |
+| several of these | `Union` |
+| one of these, and `null` or nothing | `Nullable<…>` |
+
+- Fractions with up to 15 digits are exact. More digits are rounded, without a warning. A decimal
+  [in a schema](#dates-and-decimals-from-csv-and-json) keeps all of them. Whole numbers that are too
+  large for 64 bits are text.
+- An object that has the same name twice is an error.
+
 ### Nested data
 
-JSON, Parquet and Avro can have columns with several values in a row. In JSON, an object becomes a
-`Struct`, an array a `List`, and a field with values of several kinds a `Union`. CSV has no such
-types. There, a struct becomes a column per field, and everything else JSON text:
+JSON, Parquet and Avro can have columns with several values in a row, up to 64 levels deep. CSV has
+no such types. There, a struct becomes a column per field, and everything else JSON text:
 
 ```console
 $ cat cells.json
@@ -173,8 +194,8 @@ Whole numbers, fractions, texts, `true` and `false` are the same everywhere. The
 | Type | CSV | JSON | Parquet | Avro |
 |---|---|---|---|---|
 | null | empty | `null` | null | null |
-| `Date` | `2026-01-31` | the same, as text | date | `date`; for milliseconds `long` |
-| `Datetime` | `2026-01-31T12:00:00.250`, with a `Z` at the end if it has a time zone | the same, as text | timestamp; seconds become milliseconds | `timestamp-millis`, `timestamp-micros`; for other units `long` |
+| `Date` | `2026-01-31` | the same, as text | date | `date` |
+| `Datetime` | `2026-01-31T12:00:00.250`, with a `Z` at the end if it has a time zone | the same, as text | timestamp; seconds become milliseconds | `timestamp-*` with a time zone, `local-timestamp-*` without one; seconds become milliseconds |
 | `Time` | `12:30:00` | the same, as text | time | `time-millis`, `time-micros`; for nanoseconds `long` |
 | `Duration` | `36:00:00` | the same, as text | int64 without a unit | `long` without a unit |
 | `Decimal` | `1.10` | the same, as text | decimal | `decimal` |
@@ -188,8 +209,10 @@ Whole numbers, fractions, texts, `true` and `false` are the same everywhere. The
 - In CSV, null and the empty text look the same.
 - `Binary` comes back from CSV and JSON with a [schema](#schemas). Without one, the digits are text.
 - Read back from JSON or Parquet, a `Union` is a struct with a field per kind. From JSON, a `Map` is
-  a struct too, unless a [schema](#schemas) says that it is a map.
-- Avro allows only letters, digits and `_` in names. Export other names to Parquet or JSON.
+  a struct too, unless a [schema](#schemas) says that it is a map, or all of its rows are empty.
+- Avro has no names with other characters than letters, digits and `_`, or with a digit at the
+  start. It also has no whole numbers above 9223372036854775807, no `Map` with the same key twice,
+  and no `Union` with the same type twice. These are an error; use Parquet for such data.
 - An export holds the whole table in memory. Parquet files are written without compression.
 
 ### Smaller files
@@ -227,8 +250,7 @@ memory on the same server, and the file has 101.6 instead of 97.2 MB. With fewer
 faster: two 5G tables got 14 and 22 % larger with 1,000 rows per stripe, and about three times as
 large with 100.
 
-A JSON file with one large array is read as a whole, and needs about nine times its size: one object
-per line is better.
+A JSON file with one large array is read as a whole, so one object per line needs less memory.
 
 **Bloom filters** help to find single values in columns with many different ones, such as
 subscriber IDs. SQL can then skip the stripes without the value:
@@ -355,9 +377,9 @@ conversion takes longer. From a pipe, which can be read only once, and in
 [BER records](#records-in-ber-and-der), whose modules say the types, it is always an error. The
 schema file itself is never changed.
 
-### Dates and decimals from CSV
+### Dates and decimals from CSV and JSON
 
-CSV has no types for dates and exact decimals, so name them in a schema. Change one from
+CSV and JSON have no types for dates and exact decimals, so name them in a schema. Change one from
 `infer-schema`, or write it by hand:
 
 ```console
@@ -536,8 +558,9 @@ Per-column statistics:
 
 The values are stored in the file, so this is fast for large files too. Lists, structs, maps and
 unions have none. The types `Date`, `Datetime`, `Time` and `Duration` are shown as numbers in the
-unit of the column, dates since 1970 and times since midnight. `--no-values` leaves the values out,
-and `--json` prints everything as JSON, for other programs.
+unit of the column, dates since 1970 and times since midnight. Of long texts, only the start is
+shown. `--no-values` leaves the values out, and `--json` prints everything as JSON, for other
+programs.
 
 ## verify
 
@@ -674,7 +697,7 @@ warning. `cat *.ber | protium convert /dev/stdin --from ber …` puts several fi
 | `SEQUENCE`, `SET` | `Struct` |
 | `SEQUENCE OF`, `SET OF` | `List` |
 | `CHOICE` | `Union` |
-| `OPTIONAL`, `DEFAULT`, components after `...` | nullable. Default values are not filled in |
+| `OPTIONAL`, `DEFAULT`, components of a `SEQUENCE` or `SET` after `...` | nullable. Default values are not filled in |
 
 Some types of 3GPP are recognized by their names, if they are an `OCTET STRING`:
 
@@ -706,8 +729,6 @@ selection types (`a < T`), and names as tags.
 | `row 1 has 3 fields, but the first line has 2` | Say what is between the fields: `--delimiter ';'`. Texts that contain it must be in quotes. In R, write the file with `row.names = FALSE` |
 | `Disabled feature at compile time: flate2`, or `brotli` | The Parquet file uses gzip or Brotli. Write it again with zstd or snappy |
 | `Codec 'snappy' is not supported/enabled` | Write the Avro file again with deflate |
-| `Invalid field name` | Avro does not allow this name. Export to Parquet or JSON |
-| `catalog-mode file requires a schema resolver` | The schema of this file is [in a directory](#catalog): `--catalog DIR` |
 | `There is no registered file format with ext parquet` | `COPY` in SQL writes only `.csv`, `.json` and `.arrow` |
 | `these imported modules are missing` | Add the files of these modules with `--asn1` |
 | `choose the type to convert with --type` | Name the type of the records, or start with the module that defines them |
