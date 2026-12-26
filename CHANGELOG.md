@@ -172,6 +172,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - If `protium convert --catalog` failed, its schema stayed in the catalog without a file. If the
   data did not fit `--schema`, the catalog got two schemas for one file. The schema is added
   when the file is complete now.
+- Python: when `write_table` or `write_protium` failed, for example because the disk was full,
+  the file that was there before was lost. Now it is replaced only when the new one is
+  complete, so other programs never read half a file either. The directory must allow new
+  files for that.
 
 ## [0.1.0] - 2026-12-25
 

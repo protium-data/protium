@@ -1,5 +1,11 @@
-"""Tests for pyprotium.write_protium / pyprotium.read_protium round-trips."""
+"""Tests for pyprotium.write_protium / pyprotium.read_protium round-trips, and for how files
+are created and replaced."""
 import os
+import stat
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -133,3 +139,144 @@ def test_overwrite(tmp_path):
     out = pyprotium.read_protium(path)
     assert "b" in out
     assert "a" not in out
+
+
+# ---------------------------------------------------------------------------
+# Creating and replacing files
+# ---------------------------------------------------------------------------
+
+DATA = {"x": np.arange(1000)}
+
+
+def fail_in_write_protium(path):
+    # The first column is written before the second is found to be longer.
+    pyprotium.write_protium(path, {"x": np.arange(3), "y": np.arange(4)})
+
+
+def fail_in_write_table(path):
+    pa = pytest.importorskip("pyarrow")
+    pyprotium.write_table(path, pa.table({"x": [1, 2, 3]}), bloom_filters=["y"])
+
+
+@pytest.mark.parametrize("fail", [fail_in_write_protium, fail_in_write_table])
+def test_a_failed_write_changes_nothing(tmp_path, fail):
+    path = tmp_path / "x.protium"
+    with pytest.raises(ValueError):
+        fail(str(path))
+    assert os.listdir(tmp_path) == []
+
+    pyprotium.write_protium(str(path), DATA)
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        fail(str(path))
+    assert path.read_bytes() == before
+    assert os.listdir(tmp_path) == ["x.protium"]
+
+
+WRITE_OFTEN = """
+import sys
+import numpy as np
+import pyprotium
+
+for _ in range(50):
+    pyprotium.write_protium(sys.argv[1], {"x": np.full(20_000, int(sys.argv[2]))})
+"""
+
+
+def test_readers_see_whole_files_while_threads_and_processes_replace_them(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    path = str(tmp_path / "x.protium")
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+
+    def write_often(value):
+        for _ in range(50):
+            pyprotium.write_table(path, pa.table({"x": np.full(20_000, value)}, schema=schema))
+
+    write_often(0)
+    with ThreadPoolExecutor() as pool:
+        threads = [pool.submit(write_often, value) for value in [1, 2]]
+        command = [sys.executable, "-c", WRITE_OFTEN, path]
+        processes = [subprocess.Popen(command + [value]) for value in "34"]
+        while not all(t.done() for t in threads) or any(p.poll() is None for p in processes):
+            values = pyprotium.read_protium(path)["x"]
+            assert len(values) == 20_000 and (values == values[0]).all()
+    assert [t.result() for t in threads] == [None, None]
+    assert [p.returncode for p in processes] == [0, 0]
+    assert os.listdir(tmp_path) == ["x.protium"]
+
+
+def test_files_of_other_writers_stay(tmp_path):
+    """A writer in another container can have the same process ID."""
+    other = tmp_path / f".pyprotium-{os.getpid()}-0.tmp"
+    other.write_bytes(b"other")
+    pyprotium.write_protium(str(tmp_path / "x.protium"), DATA)
+    assert other.read_bytes() == b"other"
+    assert sorted(os.listdir(tmp_path)) == [other.name, "x.protium"]
+
+
+def test_links_stay(tmp_path):
+    (tmp_path / "data").mkdir()
+    pyprotium.write_protium(str(tmp_path / "data" / "old.protium"), {"y": np.arange(3)})
+    (tmp_path / "old").symlink_to("data/old.protium")
+    # Two links to a file that does not exist yet.
+    (tmp_path / "data" / "link").symlink_to("new.protium")
+    (tmp_path / "new").symlink_to(tmp_path / "data" / "link")
+    for name in ["old", "new"]:
+        pyprotium.write_protium(str(tmp_path / name), DATA)
+        assert (tmp_path / name).is_symlink()
+        assert not (tmp_path / "data" / f"{name}.protium").is_symlink()
+        assert list(pyprotium.read_protium(str(tmp_path / "data" / f"{name}.protium"))) == ["x"]
+    assert (tmp_path / "data" / "link").is_symlink()
+    assert sorted(os.listdir(tmp_path)) == ["data", "new", "old"]
+    assert sorted(os.listdir(tmp_path / "data")) == ["link", "new.protium", "old.protium"]
+
+
+def test_pipes_devices_and_files_without_a_name_are_written_to(tmp_path):
+    pyprotium.write_protium(str(tmp_path / "file"), DATA)
+    expected = (tmp_path / "file").read_bytes()
+    os.mkfifo(tmp_path / "pipe")
+    with subprocess.Popen(["cat", tmp_path / "pipe"], stdout=subprocess.PIPE) as reader:
+        pyprotium.write_protium(str(tmp_path / "pipe"), DATA)
+        assert reader.stdout.read() == expected
+    pyprotium.write_protium("/dev/null", DATA)
+    assert stat.S_ISCHR(os.stat("/dev/null").st_mode)
+    with tempfile.TemporaryFile() as file:
+        pyprotium.write_protium(f"/dev/fd/{file.fileno()}", DATA)
+        file.seek(0)
+        assert file.read() == expected
+    assert sorted(os.listdir(tmp_path)) == ["file", "pipe"]
+
+
+def test_permissions_of_new_and_replaced_files(tmp_path):
+    new, old = tmp_path / "new.protium", tmp_path / "old.protium"
+    old.write_bytes(b"")
+    old.chmod(0o604)
+    group = max(os.getgroups() + [os.getegid()])
+    os.chown(old, -1, group)
+    umask = os.umask(0o027)
+    try:
+        for path in [new, old]:
+            pyprotium.write_protium(str(path), DATA)
+    finally:
+        os.umask(umask)
+    assert stat.S_IMODE(new.stat().st_mode) == 0o640
+    assert stat.S_IMODE(old.stat().st_mode) == 0o604
+    assert old.stat().st_gid == group
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write to all files")
+def test_write_protected_files_stay(tmp_path):
+    path = tmp_path / "x.protium"
+    path.write_bytes(b"old")
+    path.chmod(0o444)
+    with pytest.raises(RuntimeError, match="x.protium.*Permission denied"):
+        pyprotium.write_protium(str(path), DATA)
+    assert path.read_bytes() == b"old"
+    assert os.listdir(tmp_path) == ["x.protium"]
+
+
+def test_the_longest_file_name(tmp_path):
+    path = tmp_path / ("x" * 255)
+    for _ in range(2):
+        pyprotium.write_protium(str(path), DATA)
+    assert os.listdir(tmp_path) == [path.name]

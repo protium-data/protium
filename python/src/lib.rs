@@ -21,6 +21,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayData, RecordBatch, RecordBatchOptions, make_array};
@@ -30,9 +31,7 @@ use arrow::datatypes::{
 };
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
-use pyo3::exceptions::{
-    PyImportError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
-};
+use pyo3::exceptions::{PyImportError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
@@ -45,6 +44,10 @@ use protium::{
     BytesColumn, CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DEFAULT_STRIPE_ROWS, DataType,
     LogicalColumn, ProtiumReader, ProtiumWriter, Schema, StringColumn, f16,
 };
+
+mod output;
+
+use output::Output;
 
 // ---------------------------------------------------------------------------
 // Error helpers
@@ -435,7 +438,7 @@ fn decompress(py: Python<'_>, buf: &[u8]) -> PyResult<PyObject> {
 /// Parameters
 /// ----------
 /// path : str
-///     Destination file path (created or overwritten).
+///     Destination file. If it exists, it is replaced when the new one is complete.
 /// data : dict[str, numpy.ndarray | list]
 ///     Column name → column values.  Values may be:
 ///
@@ -467,15 +470,14 @@ fn write_protium(py: Python<'_>, path: &str, data: &Bound<'_, PyDict>) -> PyResu
     let schema = Schema::new(specs);
     let registry = CoderRegistry::with_builtins();
 
-    let file = File::create(path).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
+    let (file, output) = Output::create(Path::new(path))?;
     let mut writer = ProtiumWriter::new(file, schema, &registry).map_err(protium_err)?;
 
     for (name, col) in columns {
         writer.write_column(&name, col).map_err(protium_err)?;
     }
     writer.finish().map_err(protium_err)?;
-
-    Ok(())
+    output.commit()
 }
 
 /// Read a flat-column ``.protium`` file as a dict of numpy arrays / Python lists.
@@ -940,7 +942,7 @@ const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 /// Parameters
 /// ----------
 /// path : str
-///     Destination file path (created or overwritten).
+///     Destination file. If it exists, it is replaced when the new one is complete.
 /// table : pyarrow.Table | pyarrow.RecordBatch | pandas.DataFrame
 ///     Tabular data. Nullable, nested (Struct/List/Map) and semantic
 ///     (Date/Datetime/Decimal) columns are all supported.
@@ -1007,7 +1009,7 @@ fn write_table(
             None => source.clone(),
         };
         let registry = CoderRegistry::with_builtins();
-        let file = File::create(path).map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
+        let (file, output) = Output::create(Path::new(path))?;
         let mut writer = ProtiumWriter::new(file, schema, &registry)
             .and_then(|w| w.with_bloom_filters(&bloom_filters))
             .map_err(protium_err)?;
@@ -1030,7 +1032,7 @@ fn write_table(
                 .map_err(protium_err)?;
         }
         writer.finish().map_err(protium_err)?;
-        Ok(())
+        output.commit()
     })
 }
 
