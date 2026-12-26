@@ -165,6 +165,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - For files that were written with `--catalog`, commands without this option spoke of a "schema
   resolver". They say that the schema is in a catalog, and `protium sql` says how to query
   such a file.
+- If `protium convert --catalog` failed, its schema stayed in the catalog without a file. If the
+  data did not fit `--schema`, the catalog got two schemas for one file. The schema is added
+  when the file is complete now.
 
 ## [0.1.0] - 2026-12-25
 

@@ -617,9 +617,12 @@ mod cli {
         };
 
         // Nothing is left behind after an error.
-        split("cut.ber", &[])
-            .failure()
-            .stderr(contains("record 10"));
+        for more in [&[][..], &["--stripe-rows", "2", "--catalog", "catalog"]] {
+            split("cut.ber", more)
+                .failure()
+                .stderr(contains("record 10"));
+            assert!(!dir.path().join("catalog").exists());
+        }
         split("in.ber", &["--bloom", "nope"])
             .failure()
             .stderr(contains("nope"));

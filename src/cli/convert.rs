@@ -29,7 +29,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use protium::catalog::Catalog;
+use protium::catalog::{Catalog, schema_hash};
 use protium::schema::asn1::BerDecoder;
 use protium::{
     CoderRegistry, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumWriter, Schema,
@@ -159,8 +159,8 @@ impl ConvertOptions<'_> {
 /// dispatches to the appropriate import or export path.
 ///
 /// When `opts.catalog_dir` is `Some`:
-/// - If converting external → `.protium`, uses [`Catalog::open_writer`] to emit a
-///   catalog-mode file and register the schema as a side-effect.
+/// - If converting external → `.protium`, writes a catalog-mode file and adds its schema to
+///   the catalog, which is created if it does not exist.
 /// - If converting `.protium` → external, looks for the schemas of catalog-mode inputs there.
 /// - If neither side is `.protium`, prints a warning and continues without using the
 ///   catalog.
@@ -287,6 +287,10 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
     if from_fmt == Fmt::Protium {
         bail!("convert: --from protium with --to protium is not meaningful");
     }
+    // The catalog is only needed at the end, which is late for finding a wrong path.
+    if let Some(dir) = catalog_dir.filter(|dir| dir.exists()) {
+        super::reader::open_catalog(dir)?;
+    }
 
     // Map Fmt → the loader's Format.
     let loader_fmt = match from_fmt {
@@ -378,7 +382,7 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
                 );
             }
             writer.finish().context("finalising .protium file")?;
-            Ok(())
+            add_to_catalog(schema, catalog_dir)
         })?;
         Ok(left_out)
     };
@@ -569,7 +573,8 @@ pub fn print_written(path: &Path, rows: Option<usize>) {
     }
 }
 
-/// A writer for `output`; with a catalog, the schema is registered there.
+/// A writer for `output`. With a catalog, the file has only the hash of its schema, and
+/// [`add_to_catalog`] must follow.
 pub fn open_writer(
     output: &Output,
     schema: &Schema,
@@ -578,15 +583,26 @@ pub fn open_writer(
 ) -> anyhow::Result<ProtiumWriter<File>> {
     let registry = CoderRegistry::default();
     let file = output.create()?;
-    let writer = if let Some(dir) = catalog_dir {
-        Catalog::open(dir)
-            .with_context(|| format!("opening catalog at '{}'", dir.display()))?
-            .open_writer(file, schema.clone(), &registry)
-            .context("initialising catalog-mode ProtiumWriter")?
-    } else {
-        ProtiumWriter::new(file, schema.clone(), &registry).context("initialising ProtiumWriter")?
+    let writer = match catalog_dir {
+        Some(_) => schema_hash(schema).and_then(|hash| {
+            ProtiumWriter::with_catalog_ref(file, schema.clone(), hash, &registry)
+        }),
+        None => ProtiumWriter::new(file, schema.clone(), &registry),
     };
+    let writer = writer.with_context(|| format!("writing '{}'", output.path.display()))?;
     writer.with_bloom_filters(bloom).context("--bloom")
+}
+
+/// Add the schema of a file to the catalog, if there is one: after the file is complete, so
+/// that a failure leaves the catalog as it was, and before [`Output::commit`], so that
+/// nobody sees a file without its schema.
+pub fn add_to_catalog(schema: &Schema, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(dir) = catalog_dir {
+        Catalog::open(dir)
+            .and_then(|catalog| catalog.add_schema(schema))
+            .with_context(|| format!("adding the schema to the catalog '{}'", dir.display()))?;
+    }
+    Ok(())
 }
 
 pub fn write_columns(

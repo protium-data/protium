@@ -10,6 +10,7 @@
 //! 5. `protium catalog verify <DIR>` clean → "OK: N schema(s)"
 //! 6. `protium catalog verify <DIR>` corrupted → non-zero exit, and the names of the files
 //! 7. `convert --catalog` with neither side `.protium` → stderr "no effect" warning (command errors as expected)
+//! 8. `convert --catalog` that fails leaves the catalog as it was
 
 use std::fs;
 use std::io::Write;
@@ -468,4 +469,60 @@ fn convert_catalog_neither_side_protium_warns() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("no effect"));
+}
+
+// ---------------------------------------------------------------------------
+// 8. convert --catalog that fails
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_failed_conversion_leaves_the_catalog_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    write_csv_fixture(&dir);
+    fs::write(dir.path().join("numbers.csv"), "a\n1\n2\n").unwrap();
+    fs::write(dir.path().join("texts.csv"), "a\nx\ny\n").unwrap();
+    run(&dir, "infer-schema numbers.csv --out s.json").success();
+    let failing =
+        "convert texts.csv -o x.protium --schema s.json --strict-schema --catalog catalog";
+
+    run(&dir, failing).code(1);
+    assert!(!dir.path().join("catalog").exists());
+
+    run(&dir, "convert data.csv -o data.protium --catalog catalog").success();
+    let before = files_in(&dir, "catalog");
+    run(&dir, failing).code(1);
+    assert_eq!(files_in(&dir, "catalog"), before);
+}
+
+/// If the schema that was given does not fit, the file gets another one.
+#[test]
+fn a_catalog_gets_only_the_schema_that_the_file_has() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("numbers.csv"), "a\n1\n2\n").unwrap();
+    fs::write(dir.path().join("texts.csv"), "a\nx\ny\n").unwrap();
+    run(&dir, "infer-schema numbers.csv --out s.json").success();
+    run(
+        &dir,
+        "convert texts.csv -o x.protium --schema s.json --catalog catalog",
+    )
+    .success()
+    .stderr(contains("warning"));
+    assert_eq!(files_in(&dir, "catalog").len(), 1);
+    run(&dir, "verify x.protium --catalog catalog").success();
+}
+
+/// Otherwise somebody could see a file that nobody can read.
+#[test]
+fn a_file_appears_only_if_its_schema_is_in_the_catalog() {
+    let dir = TempDir::new().unwrap();
+    write_csv_fixture(&dir);
+    for catalog in ["data.csv", "data.csv/catalog"] {
+        run(
+            &dir,
+            &format!("convert data.csv -o x.protium --catalog {catalog}"),
+        )
+        .code(1)
+        .stderr(contains(format!("'{catalog}'")));
+        assert_eq!(files_in(&dir, "."), ["data.csv"], "{catalog}");
+    }
 }
