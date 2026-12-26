@@ -3,7 +3,6 @@
 use crate::core::coder::{ColumnData, DataType};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::pipeline::Pipeline;
-use crate::core::registry::{CoderRegistry, CoderSpec};
 
 use super::default::{build_pipeline, default_pipeline_for};
 use super::header::{Ptc0Header, read_header, write_header};
@@ -40,8 +39,7 @@ pub fn decompress(bytes: &[u8]) -> Result<ColumnData> {
     let (header, value_count, body_offset) = read_header(bytes)?;
     let body = &bytes[body_offset..];
 
-    // Reconstruct the pipeline from the header spec list.
-    let pipeline = build_pipeline_from_specs(header.data_type, &header.stages)?;
+    let pipeline = build_pipeline(header.data_type, &header.stages)?;
 
     // Feed the body through the pipeline in reverse.
     let body_data = ColumnData::Bytes(body.to_vec());
@@ -67,12 +65,13 @@ pub fn decompress(bytes: &[u8]) -> Result<ColumnData> {
 ///
 /// The output is still self-describing: the pipeline's stages are embedded in
 /// the PTC0 header so [`decompress`] can reconstruct everything from the bytes
-/// alone.
+/// alone. The header has the names and parameters of the coders.
 ///
 /// # Errors
 ///
 /// Returns an error if the pipeline's input type does not match `data`'s type,
-/// or if the pipeline output is not `DataType::Bytes`.
+/// or if the pipeline output is not `DataType::Bytes`. Your own coders are an error
+/// too, because [`decompress`] does not know them: use [`compress_with_pipeline`].
 pub fn compress_with(data: ColumnData, pipeline: &Pipeline) -> Result<Vec<u8>> {
     if pipeline.output_type() != DataType::Bytes {
         return Err(ProtiumError::Format(format!(
@@ -84,6 +83,15 @@ pub fn compress_with(data: ColumnData, pipeline: &Pipeline) -> Result<Vec<u8>> {
     let data_type = data.data_type();
     let value_count = data.len() as u64;
 
+    let stages = pipeline.specs();
+    // Better an error here than in `decompress`, which builds the pipeline like this.
+    build_pipeline(pipeline.input_type(), &stages).map_err(|e| match e {
+        ProtiumError::UnknownCoder(id) => ProtiumError::Format(format!(
+            "compress_with: decompress does not know the coder '{id}'; use compress_with_pipeline"
+        )),
+        other => other,
+    })?;
+
     // Encode through the pipeline.
     let encoded = pipeline.encode(data)?;
     let ColumnData::Bytes(body) = encoded else {
@@ -93,8 +101,6 @@ pub fn compress_with(data: ColumnData, pipeline: &Pipeline) -> Result<Vec<u8>> {
         ));
     };
 
-    // Build stage specs from the pipeline's stages.
-    let stages = pipeline_to_specs(pipeline)?;
     let header = Ptc0Header { data_type, stages };
 
     let mut out = write_header(&header, value_count)?;
@@ -134,98 +140,13 @@ pub fn decompress_with_pipeline(bytes: &[u8], pipeline: &Pipeline) -> Result<Col
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Reconstruct a `Pipeline` from a list of `CoderSpec` values (header stages).
-fn build_pipeline_from_specs(input_type: DataType, specs: &[CoderSpec]) -> Result<Pipeline> {
-    build_pipeline(input_type, specs)
-}
-
-/// Extract the stage specs from a `Pipeline` in forward order.
-///
-/// `Pipeline` does not expose its stages directly as `CoderSpec` — we recover
-/// them by comparing the coder IDs against the registered set. For parameters
-/// we re-derive the defaults from the registry's known shapes: `zstd` has a
-/// `level` param, `bitpack_fixed` has `width`.
-///
-/// This works for all built-in coders. Custom coders built outside the
-/// registry would need a separate route.
-fn pipeline_to_specs(pipeline: &Pipeline) -> Result<Vec<CoderSpec>> {
-    // We need to know the stages. Pipeline doesn't expose them directly by
-    // design (they're opaque StageCoder). We reconstruct by running encode
-    // with a sentinel and comparing, or — simpler — by re-deriving from the
-    // input type using the registry.
-    //
-    // The canonical solution is to call `default_specs_for` if the input type
-    // matches a known default, and to rely on the fact that `compress_with`
-    // was called with a pipeline built by the caller. Because `Pipeline` only
-    // exposes `input_type`, `output_type`, and stage `id()`/`kind()`, we pull
-    // the stage IDs via the private helper below.
-    let stage_ids = pipeline_stage_ids(pipeline);
-    derive_specs_from_ids(pipeline.input_type(), &stage_ids)
-}
-
-/// Extract stage IDs from a pipeline by encoding a one-element sentinel and
-/// tracing the pipeline structure.  Since `Pipeline` doesn't expose its stages
-/// as a slice, we introspect by comparing stage count against known shapes.
-///
-/// In practice every built-in pipeline matches one of the known spec vectors,
-/// so we can use the IDs to reconstruct CoderSpecs. We intentionally keep
-/// defaults parameter-free (zstd with default level=3, etc.) — callers that
-/// want custom params use `compress_with` with a fully-parameterized pipeline
-/// and should also embed their params.  We handle the common param cases below.
-fn pipeline_stage_ids(pipeline: &Pipeline) -> Vec<String> {
-    // The Pipeline struct exposes `stages` as private. We use the Debug impl
-    // which formats stage IDs, and extract them; this avoids adding public API
-    // to Pipeline just for this purpose.
-    //
-    // Alternative: we could change Pipeline to expose stages() -> &[StageCoder].
-    // For now, parse the Debug output.
-    let debug_str = format!("{pipeline:?}");
-    // Format: Pipeline { input_type: I64, output_type: Bytes, stages: ["delta", "leb128", "zstd"] }
-    if let Some(start) = debug_str.find("stages: [") {
-        let rest = &debug_str[start + 9..]; // after 'stages: ['
-        if let Some(end) = rest.find(']') {
-            let inner = &rest[..end];
-            return inner
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
-/// Map stage IDs back to `CoderSpec` values, using the registry to validate.
-fn derive_specs_from_ids(input_type: DataType, ids: &[String]) -> Result<Vec<CoderSpec>> {
-    let reg = CoderRegistry::with_builtins();
-    let mut specs: Vec<CoderSpec> = Vec::with_capacity(ids.len());
-    let mut current = input_type;
-
-    for id in ids {
-        // Build a bare spec (no extra params) and try it.
-        let spec = CoderSpec::new(id.as_str());
-        let stage = reg.build(&spec, current).map_err(|e| {
-            ProtiumError::Format(format!(
-                "compress_with: cannot reconstruct pipeline spec for stage '{id}': {e}"
-            ))
-        })?;
-        current = stage.produced_output_type();
-        specs.push(spec);
-    }
-
-    Ok(specs)
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::registry::CoderSpec;
 
     // Helper: build a pipeline directly from spec list (same as default::build_pipeline).
     fn make_pipeline(input_type: DataType, ids: &[&str]) -> Pipeline {

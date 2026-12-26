@@ -30,6 +30,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - The guides say how to compile the CLI and your own programs for CPUs with AVX2.
 - `BlockCoder::decode_joined`, `decode_into` and `decode_start`, which a coder can implement to
   save copies, or to stop early.
+- `Pipeline::specs` returns the names and parameters of the coders. Coders of your own that have
+  parameters should implement `Coder::spec` for it.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
@@ -63,6 +65,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Unions of Arrow can have variants with other numbers than 0, 1, 2 and so on. With the numbers
   1 and 0, each variant got the name of the other one. With numbers such as 5 and 7,
   `write_table` ended with a panic.
+- `compress_with` failed for pipelines with `bitpack_fixed`, because it lost the parameters of
+  coders. The header of its output has them now, also a level of `zstd` or `pcodec` that is
+  not the default one.
 
 ## [0.1.0] - 2026-12-25
 

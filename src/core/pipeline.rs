@@ -4,6 +4,7 @@ use std::fmt;
 use super::coder::NumbersMut;
 use super::coder::{AccessPattern, CoderKind, ColumnData, DataType, StageCoder};
 use super::error::{ProtiumError, Result};
+use super::registry::CoderSpec;
 use super::sections::{push_section, take_section};
 
 /// An ordered chain of [`StageCoder`]s that encodes or decodes a single
@@ -91,6 +92,11 @@ impl Pipeline {
             .fold(AccessPattern::RandomAccess, |acc, s| {
                 acc.combine(s.access_pattern())
             })
+    }
+
+    /// The coders with their parameters in the order of encoding, as a schema names them.
+    pub fn specs(&self) -> Vec<CoderSpec> {
+        self.stages.iter().map(StageCoder::spec).collect()
     }
 
     /// Encode `input` by passing it through every stage in forward order.

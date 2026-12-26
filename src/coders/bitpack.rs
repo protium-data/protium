@@ -15,6 +15,7 @@ use crate::core::coder::{
     AccessPattern, BlockCoder, Coder, CoderKind, ColumnData, DataType, MAX_RUN, NonBlockCoder,
 };
 use crate::core::error::{ProtiumError, Result};
+use crate::core::registry::CoderSpec;
 use crate::core::sections::take_count;
 use crate::core::varint::write_varint;
 
@@ -85,6 +86,9 @@ impl Coder for BitpackFixed {
         // i-th value lives at bit offset i * width in the packed region;
         // reading it is O(1) behind the count.
         AccessPattern::RandomAccess
+    }
+    fn spec(&self) -> CoderSpec {
+        CoderSpec::new(self.id()).with_param("width", self.width)
     }
 }
 

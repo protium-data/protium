@@ -8,6 +8,7 @@ use crate::core::coder::{
     BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages, NumbersMut, for_numbers,
 };
 use crate::core::error::{ProtiumError, Result};
+use crate::core::registry::CoderSpec;
 
 const ID: &str = "pcodec";
 
@@ -15,6 +16,7 @@ const ID: &str = "pcodec";
 /// (`i8`…`i64`, `u8`…`u64`) plus `f16`, `f32` and `f64`.
 pub struct Pcodec {
     data_type: DataType,
+    level: Option<usize>,
     config: ChunkConfig,
 }
 
@@ -46,8 +48,11 @@ impl Pcodec {
                 ),
             });
         }
-        let config = pco_chunks::config(level);
-        Ok(Self { data_type, config })
+        Ok(Self {
+            data_type,
+            level,
+            config: pco_chunks::config(level),
+        })
     }
 }
 
@@ -63,6 +68,13 @@ impl Coder for Pcodec {
     }
     fn produced_output_type(&self) -> DataType {
         DataType::Bytes
+    }
+    fn spec(&self) -> CoderSpec {
+        let spec = CoderSpec::new(ID);
+        match self.level {
+            Some(level) => spec.with_param("level", level),
+            None => spec,
+        }
     }
 }
 

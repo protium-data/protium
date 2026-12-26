@@ -4,6 +4,7 @@ use ::zstd::zstd_safe::{CCtx, CParameter, DCtx};
 
 use crate::core::coder::{BlockCoder, Coder, CoderKind, ColumnData, DataType, EncodedPages};
 use crate::core::error::{ProtiumError, Result};
+use crate::core::registry::CoderSpec;
 
 /// Zstandard. Block coder: compresses the whole input buffer at once.
 pub struct Zstd {
@@ -36,6 +37,13 @@ impl Coder for Zstd {
     }
     fn produced_output_type(&self) -> DataType {
         DataType::Bytes
+    }
+    fn spec(&self) -> CoderSpec {
+        let spec = CoderSpec::new(self.id());
+        if self.level == Self::default().level {
+            return spec;
+        }
+        spec.with_param("level", self.level)
     }
 }
 

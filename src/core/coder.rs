@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::error::{ProtiumError, Result};
+use super::registry::CoderSpec;
 
 /// Physical data types the framework operates on. Names are lowercase in JSON
 /// (`"i64"`, `"f32"`, …) for schema interop.
@@ -373,6 +374,12 @@ pub trait Coder: Send + Sync {
     fn access_pattern(&self) -> AccessPattern {
         AccessPattern::SequentialOnly
     }
+
+    /// The ID and the parameters from which a [`CoderRegistry`](crate::CoderRegistry) builds
+    /// this coder again. The default has no parameters: a coder that has some must override it.
+    fn spec(&self) -> CoderSpec {
+        CoderSpec::new(self.id())
+    }
 }
 
 /// Per-element (streaming) coder.
@@ -528,6 +535,14 @@ impl StageCoder {
         match self {
             Self::NonBlock(c) => c.access_pattern(),
             Self::Block(c) => c.access_pattern(),
+        }
+    }
+
+    /// ID and parameters of the underlying coder.
+    pub fn spec(&self) -> CoderSpec {
+        match self {
+            Self::NonBlock(c) => c.spec(),
+            Self::Block(c) => c.spec(),
         }
     }
 }
