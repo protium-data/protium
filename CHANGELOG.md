@@ -180,6 +180,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Python: a path had to be a `str`. `pathlib.Path` and other `os.PathLike` objects work too.
 - Python: for a file that has its schema in a catalog, the error asked for a "schema resolver".
   It says that Python cannot read such a file, and what to do.
+- Python, and `schema_from_arrow` in Rust: the error for a type that cannot be stored did not name
+  the column. The usual case is a column without any value, such as a pandas column with only
+  `None`.
 
 ## [0.1.0] - 2026-12-25
 

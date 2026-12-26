@@ -572,6 +572,28 @@ def test_write_table_bad_input_raises(tmp_path):
         pyprotium.write_table(str(tmp_path / "x.protium"), 42)
 
 
+@pytest.mark.parametrize("values, type, column", [
+    ([None], pa.null(), "a"),
+    ([{"b": None}], None, "a.b"),
+    ([[None]], None, "a.item"),
+    ([[1, 2]], pa.list_(pa.int64(), 2), "a"),
+    ([[1, 2]], pa.list_view(pa.int64()), "a"),
+])
+def test_types_that_are_not_supported_name_the_column(tmp_path, values, type, column):
+    table = pa.table({"first": [1], "a": pa.array(values, type)})
+    with pytest.raises(ValueError, match=f"column '{column}': "):
+        pyprotium.write_table(str(tmp_path / "x.protium"), table)
+    with pytest.raises(ValueError, match=f"column '{column}': "):
+        pyprotium.optimize_schema(table)
+
+
+def test_pandas_columns_without_values_name_the_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame({"first": [1, 2], "a": [None, None]})
+    with pytest.raises(ValueError, match="column 'a': it has no values.*Give it a type"):
+        pyprotium.write_table(str(tmp_path / "x.protium"), frame)
+
+
 def test_read_table_missing_column_raises(tmp_path):
     tab = pa.table({"x": pa.array([1, 2, 3], type=pa.int64())})
     path = str(tmp_path / "mc.protium")

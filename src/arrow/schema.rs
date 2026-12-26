@@ -156,8 +156,8 @@ pub fn decode_dictionaries(
 /// Encodings are filled with defaults via [`default_encodings`]. No
 /// optimization is performed.
 ///
-/// Returns `ProtiumError::Schema` if an Arrow DataType has no Protium
-/// equivalent (e.g., `Interval`).
+/// Returns `ProtiumError::Schema` with the name of the column if an Arrow
+/// DataType has no Protium equivalent (e.g., `Interval`).
 pub fn schema_from_arrow(arrow_schema: &ArrowSchema) -> Result<Schema> {
     let columns: Result<Vec<ColumnSpec>> = arrow_schema
         .fields()
@@ -304,6 +304,14 @@ fn protium_data_type_to_arrow(dt: ProtiumDataType) -> ArrowDataType {
 // Arrow → Protium LogicalType
 // ---------------------------------------------------------------------------
 
+/// [`arrow_values_to_protium`] adds the names to the error.
+fn unsupported(reason: impl Into<String>) -> ProtiumError {
+    ProtiumError::Schema {
+        column: String::new(),
+        reason: reason.into(),
+    }
+}
+
 fn arrow_data_type_to_protium(dt: &ArrowDataType) -> Result<LogicalType> {
     match dt {
         ArrowDataType::Int8 => Ok(LogicalType::Primitive {
@@ -349,16 +357,12 @@ fn arrow_data_type_to_protium(dt: &ArrowDataType) -> Result<LogicalType> {
         ArrowDataType::Map(entries_field, _) => {
             // entries_field should be a Struct with 2 fields: key, value
             let ArrowDataType::Struct(struct_fields) = entries_field.data_type() else {
-                return Err(ProtiumError::Schema {
-                    column: "<arrow_schema>".into(),
-                    reason: "Arrow Map entries field must be a Struct".into(),
-                });
+                return Err(unsupported("Arrow Map entries field must be a Struct"));
             };
             if struct_fields.len() != 2 {
-                return Err(ProtiumError::Schema {
-                    column: "<arrow_schema>".into(),
-                    reason: "Arrow Map struct must have exactly 2 fields (key, value)".into(),
-                });
+                return Err(unsupported(
+                    "Arrow Map struct must have exactly 2 fields (key, value)",
+                ));
             }
             let key_lt = arrow_values_to_protium(&struct_fields[0])?;
             let val_lt = arrow_field_to_protium(&struct_fields[1])?;
@@ -391,12 +395,9 @@ fn arrow_data_type_to_protium(dt: &ArrowDataType) -> Result<LogicalType> {
         ArrowDataType::Dictionary(key_type, val_type) => {
             // We only support UInt32 index type
             if key_type.as_ref() != &ArrowDataType::UInt32 {
-                return Err(ProtiumError::Schema {
-                    column: "<arrow_schema>".into(),
-                    reason: format!(
-                        "Arrow Dictionary key type {key_type} not supported; only UInt32 is"
-                    ),
-                });
+                return Err(unsupported(format!(
+                    "Arrow Dictionary key type {key_type} not supported; only UInt32 is"
+                )));
             }
             // Produce recursive Dictionary{inner} for all value types.
             let inner_lt = match val_type.as_ref() {
@@ -416,11 +417,10 @@ fn arrow_data_type_to_protium(dt: &ArrowDataType) -> Result<LogicalType> {
             // Arrow scale is i8 (can be negative for "super-integer" scaling);
             // Protium restricts to 0..=precision. Reject negative scale.
             let precision = *precision;
-            let scale = u8::try_from(*scale).map_err(|_| ProtiumError::Schema {
-                column: "<arrow_schema>".into(),
-                reason: format!(
+            let scale = u8::try_from(*scale).map_err(|_| {
+                unsupported(format!(
                     "Arrow decimal scale {scale} is negative; Protium requires 0 ≤ scale ≤ precision"
-                ),
+                ))
             })?;
             Ok(match dt {
                 ArrowDataType::Decimal128(..) => LogicalType::Decimal128 { precision, scale },
@@ -451,15 +451,16 @@ fn arrow_data_type_to_protium(dt: &ArrowDataType) -> Result<LogicalType> {
             })
         }
 
-        other => Err(ProtiumError::Schema {
-            column: "<arrow_schema>".into(),
-            reason: format!(
-                "Arrow DataType {other} has no Protium equivalent; \
-                 supported types include all integers, floats, Boolean, Utf8, Binary, \
-                 Decimal128/256, Date32/64, Timestamp, Time32/64, Duration, UUID, List, Map, \
-                 Struct, Union"
-            ),
-        }),
+        ArrowDataType::Null => Err(unsupported(
+            "it has no values, so its type is unknown. Give it a type or leave it out",
+        )),
+
+        other => Err(unsupported(format!(
+            "Arrow DataType {other} has no Protium equivalent; \
+             supported types include all integers, floats, Boolean, Utf8, Binary, \
+             Decimal128/256, Date32/64, Timestamp, Time32/64, Duration, UUID, List, Map, \
+             Struct, Union"
+        ))),
     }
 }
 
@@ -468,7 +469,17 @@ fn arrow_values_to_protium(field: &ArrowField) -> Result<LogicalType> {
     if is_uuid(field) {
         return Ok(LogicalType::Uuid);
     }
-    arrow_data_type_to_protium(field.data_type())
+    arrow_data_type_to_protium(field.data_type()).map_err(|error| match error {
+        ProtiumError::Schema { column, reason } => ProtiumError::Schema {
+            // Such as `cell.band` for a field in a struct.
+            column: match column.as_str() {
+                "" => field.name().clone(),
+                inner => format!("{}.{inner}", field.name()),
+            },
+            reason,
+        },
+        error => error,
+    })
 }
 
 /// The type of a field's values, `Nullable` if the field may contain nulls.
@@ -540,6 +551,29 @@ mod tests {
             schema.columns[1].logical_type,
             LogicalType::Nullable { .. }
         ));
+    }
+
+    #[test]
+    fn errors_name_the_column_and_the_field_in_it() {
+        use ArrowDataType as A;
+        let field = |name: &str, data_type| Arc::new(ArrowField::new(name, data_type, true));
+        let dictionary = |index, values| A::Dictionary(Box::new(index), Box::new(values));
+        let entries = A::Struct([field("key", A::Utf8), field("value", A::Null)].into());
+        for (data_type, expected) in [
+            (A::Null, "a"),
+            (dictionary(A::UInt32, A::Null), "a"),
+            (dictionary(A::Int8, A::Utf8), "a"),
+            (A::Struct([field("b", A::Decimal128(5, -2))].into()), "a.b"),
+            (A::List(field("item", A::Null)), "a.item"),
+            (A::Map(field("entries", entries), false), "a.value"),
+        ] {
+            let schema = ArrowSchema::new(vec![field("first", A::Int64), field("a", data_type)]);
+            let error = schema_from_arrow(&schema).unwrap_err();
+            let ProtiumError::Schema { column, .. } = &error else {
+                panic!("{error}");
+            };
+            assert_eq!(column, expected, "{error}");
+        }
     }
 
     #[test]

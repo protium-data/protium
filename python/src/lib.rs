@@ -757,6 +757,13 @@ fn normalize_table<'py>(py: Python<'py>, table: &Bound<'py, PyAny>) -> PyResult<
         let field = schema.call_method1("field", (i,))?;
         let dtype = field.getattr("type")?;
         let (norm_type, field_changed) = normalize_pa_type(py, &pa, &dtype)?;
+        // The Rust library of Arrow does not have all types of pyarrow.
+        if ArrowDataType::from_pyarrow_bound(&norm_type).is_err() {
+            let name = field.getattr("name")?;
+            return Err(PyValueError::new_err(format!(
+                "column '{name}': the type {dtype} is not supported"
+            )));
+        }
         if field_changed {
             changed = true;
             let new_field = field.call_method1("with_type", (norm_type,))?;
