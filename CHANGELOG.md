@@ -103,6 +103,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Numbers in CSV files that are too large or too small for a 64-bit float, such as `1e400` and
   `1e-400`, became infinite or 0. Their columns are text now, and a schema with floats gives a
   warning, or an error with `--strict-schema`.
+- `convert --schema` took the last of several CSV columns with the same name, and dropped the
+  others without a warning. This is an error now, as it is without a schema.
 - Input from a pipe, such as `/dev/stdin` or `<(command)`, could give a file without rows, or
   without the first ones, and no error. CSV and JSON can be read from a pipe with `--schema`,
   and BER without `--optimize`. Whatever has to read its input twice stops with an error that

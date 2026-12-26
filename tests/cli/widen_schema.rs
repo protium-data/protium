@@ -365,6 +365,26 @@ fn a_strict_schema_is_a_contract() {
     assert!(message.contains("--schema"), "{message}");
 }
 
+/// Only one of them could be the column of the schema.
+#[test]
+fn csv_columns_with_the_same_name_are_an_error() {
+    let dir = TempDir::new().unwrap();
+    write(&dir, "d.csv", "a,b,a\n1,2,3\n");
+    let convert = ["convert", "d.csv", "-o", "x.protium", "--schema", "s.json"];
+    write(&dir, "ab.csv", "a,b\n1,2\n");
+    ok(&dir, &["infer-schema", "ab.csv", "--out", "s.json"]);
+    for strict in [&[][..], &["--strict-schema"]] {
+        let message = fails(&dir, &[&convert[..], strict].concat());
+        assert!(message.contains("'d.csv'"), "{message}");
+        assert!(message.contains("column 'a' more than once"), "{message}");
+    }
+
+    write(&dir, "b.csv", "b\n2\n");
+    ok(&dir, &["infer-schema", "b.csv", "--out", "s.json"]);
+    let message = ok(&dir, &convert);
+    assert!(message.contains("does not have them: a, a"), "{message}");
+}
+
 /// Numbers of different kinds in one JSON field, without a schema.
 #[test]
 fn json_numbers_do_not_change() {

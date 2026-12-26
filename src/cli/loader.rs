@@ -494,11 +494,15 @@ fn read_csv_chunks(
         .with_context(|| format!("opening CSV file '{}'", path.display()))?;
 
     let headers = protium::schema::csv::column_names(rdr.headers().context("reading CSV headers")?);
-    let hdr_map: HashMap<&str, usize> = headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| (h.as_str(), i))
-        .collect();
+    let mut hdr_map: HashMap<&str, usize> = HashMap::new();
+    for (i, name) in headers.iter().enumerate() {
+        if hdr_map.insert(name, i).is_some() && schema.column(name).is_some() {
+            bail!(
+                "the first line has the column '{name}' more than once. Give every column \
+                 a name of its own"
+            );
+        }
+    }
 
     // Use a saturating initial capacity so that chunk_rows = usize::MAX (the
     // "load everything" sentinel used by load_data_for_fmt) doesn't overflow.
