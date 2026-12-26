@@ -141,7 +141,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Types can be inside each other in any way: a list of structs, a nullable list, a map from texts to
 lists. The limits are 64 levels, 255 variants of a union, and 4 GiB of text in one `LogicalColumn`.
-Keys of a map cannot be nested, nullable or a dictionary.
+Keys of a map cannot be nested, nullable or a dictionary. A decimal can have as many digits as its
+precision. With the highest one, 38 or 76, it can be any integer of 128 or 256 bits.
 
 A column is stored as one or more **leaves**, which are plain lists of numbers or bytes. A text
 column has two, the lengths and the texts. The schema has a list of coders for each leaf, in the

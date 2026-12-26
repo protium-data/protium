@@ -507,16 +507,16 @@ fn times_that_avro_cannot_hold_are_an_error_with_the_column_and_the_row() {
     }
 }
 
-/// Nothing checks the digits of the values. Decimals with more digits than the precision are
-/// kept by every format that has the type, and have statistics and a text.
+/// Decimals of the highest precision can have every integer. All formats that have the type
+/// keep it.
 #[test]
-fn decimals_with_more_digits_than_the_precision_are_kept() {
+fn decimals_of_the_highest_precision_keep_all_integers() {
     let small = LogicalType::Decimal128 {
-        precision: 2,
+        precision: 38,
         scale: 1,
     };
     let large = LogicalType::Decimal256 {
-        precision: 40,
+        precision: 76,
         scale: 40,
     };
     let (lowest, highest) = (i128::MIN, i128::MAX);
@@ -572,4 +572,58 @@ fn decimals_with_more_digits_than_the_precision_are_kept() {
         let back = protium::arrow::from_arrow_array(&array, lt).unwrap();
         assert_eq!(&back, column);
     }
+}
+
+#[test]
+fn decimals_with_more_digits_than_their_precision_are_errors() {
+    let write = |lt: LogicalType, column: LogicalColumn| {
+        let list = |lt| LogicalType::List {
+            inner: Box::new(lt),
+        };
+        let lists = LogicalColumn::List {
+            offsets: vec![0, column.row_count() as u32],
+            values: Box::new(column.clone()),
+        };
+        let results = [(list(lt.clone()), lists), (lt, column)].map(|(lt, column)| {
+            let encodings = default_encodings(&lt);
+            let schema = Schema::new(vec![ColumnSpec::new("price", lt, encodings)]);
+            let writer = ProtiumWriter::new(Vec::new(), schema, &CoderRegistry::default());
+            writer.unwrap().write_column("price", column)
+        });
+        let [nested, alone] = results.map(|result| result.map_err(|e| e.to_string()));
+        assert_eq!(nested.is_ok(), alone.is_ok());
+        alone
+    };
+    let small = |values: &[i128]| {
+        let lt = LogicalType::Decimal128 {
+            precision: 5,
+            scale: 2,
+        };
+        let values = values.to_vec();
+        write(lt, LogicalColumn::Decimal128 { values })
+    };
+    small(&[]).unwrap();
+    small(&[99_999, 0, -99_999]).unwrap();
+    for (value, text) in [
+        (100_000, "'price': 1000.00"),
+        (-123_456, "'price': -1234.56"),
+    ] {
+        let error = small(&[1, value, 2]).unwrap_err();
+        assert!(
+            error.contains(&format!("{text} has more than 5 digits")),
+            "{error}"
+        );
+    }
+    let large = |values: &[&str]| {
+        let lt = LogicalType::Decimal256 {
+            precision: 50,
+            scale: 0,
+        };
+        let values = values.iter().map(|text| text.parse().unwrap()).collect();
+        write(lt, LogicalColumn::Decimal256 { values })
+    };
+    let nines = "9".repeat(50);
+    large(&[&nines, &format!("-{nines}")]).unwrap();
+    let error = large(&[&format!("-1{nines}")]).unwrap_err();
+    assert!(error.contains("has more than 50 digits"), "{error}");
 }

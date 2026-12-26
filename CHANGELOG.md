@@ -254,6 +254,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   rows as that one. A refused column changes nothing now, so it can be written again.
 - `ProtiumWriter::finish` failed if no column was ever written, for example because there was no
   data. It writes a file without rows now.
+- `ProtiumWriter::write_column` refuses decimals with more digits than the precision of their
+  column. SQL and other programs show such values without some of their digits, or not at all.
 - The smallest and largest value of a dictionary column, and its set of distinct values, also had
   entries of the dictionary that no row uses, for example after slicing an Arrow array. So
   `PhysicalColumnStats::exact_min` could be wrong, and queries skipped less than they can.

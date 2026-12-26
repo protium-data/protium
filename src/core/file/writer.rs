@@ -183,7 +183,7 @@ enum Prepared {
 impl ColumnEncoder<'_> {
     /// Fail if the data does not fit the type of the column.
     fn check(&self, data: &LogicalColumn) -> Result<()> {
-        data.check(&self.spec.logical_type)
+        data.check_all(&self.spec.logical_type)
             .map_err(|e| in_column(&self.spec.name, e))
     }
 

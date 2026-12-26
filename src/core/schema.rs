@@ -20,6 +20,7 @@
 
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1895,6 +1896,16 @@ impl LogicalColumn {
 
     /// Fail if this is not a column of type `lt`, or if its parts do not fit together.
     pub(crate) fn check(&self, lt: &LogicalType) -> Result<()> {
+        self.check_with(lt, false)
+    }
+
+    /// Like [`check`](Self::check), but also fail if a decimal has more digits than `lt`
+    /// allows.
+    pub(crate) fn check_all(&self, lt: &LogicalType) -> Result<()> {
+        self.check_with(lt, true)
+    }
+
+    fn check_with(&self, lt: &LogicalType, digits: bool) -> Result<()> {
         let inside = |place: &str, result: Result<()>| {
             result.map_err(|e| match e {
                 ProtiumError::Schema { reason, .. } => {
@@ -1935,13 +1946,13 @@ impl LogicalColumn {
                         )));
                     }
                     let place = format!("struct field '{name}'");
-                    inside(&place, column.check(&spec.logical_type))?;
+                    inside(&place, column.check_with(&spec.logical_type, digits))?;
                 }
                 Ok(())
             }
             (Self::List { offsets, values }, LogicalType::List { inner }) => {
                 validate_offsets(offsets, values.row_count())?;
-                inside("List inner", values.check(inner))
+                inside("List inner", values.check_with(inner, digits))
             }
             (
                 Self::Map {
@@ -1962,12 +1973,12 @@ impl LogicalColumn {
                     )));
                 }
                 validate_offsets(offsets, entries)?;
-                inside("Map key", keys.check(key_type))?;
-                inside("Map value", values.check(value_type))
+                inside("Map key", keys.check_with(key_type, digits))?;
+                inside("Map value", values.check_with(value_type, digits))
             }
             (Self::Nullable { present, value }, LogicalType::Nullable { inner }) => {
                 check_present(present, value)?;
-                inside("Nullable inner", value.check(inner))
+                inside("Nullable inner", value.check_with(inner, digits))
             }
             (Self::Union { tags, variants }, LogicalType::Union { variants: specs }) => {
                 let count = specs.len();
@@ -2005,7 +2016,7 @@ impl LogicalColumn {
                     .iter()
                     .zip(specs)
                     .try_for_each(|((_, values), (_, lt))| {
-                        inside("Union variant", values.check(lt))
+                        inside("Union variant", values.check_with(lt, digits))
                     })
             }
             (
@@ -2016,7 +2027,19 @@ impl LogicalColumn {
                 LogicalType::Dictionary { inner },
             ) => {
                 validate_dict_indices(indices, dictionary.row_count())?;
-                inside("Dictionary inner", dictionary.check(inner))
+                inside("Dictionary inner", dictionary.check_with(inner, digits))
+            }
+            // The highest precision is for all integers: DuckDB gives its 128-bit ones to Arrow
+            // as decimals with 38 digits, although some have 39.
+            (Self::Decimal128 { values }, LogicalType::Decimal128 { precision, scale })
+                if digits && *precision < 38 =>
+            {
+                check_digits(values, *precision, *scale)
+            }
+            (Self::Decimal256 { values }, LogicalType::Decimal256 { precision, scale })
+                if digits && *precision < 76 =>
+            {
+                check_digits(values, *precision, *scale)
             }
             (Self::Utf8(_), LogicalType::Utf8)
             | (Self::Binary(_), LogicalType::Binary)
@@ -2598,6 +2621,28 @@ fn check_present(present: &[bool], value: &LogicalColumn) -> Result<()> {
         ))),
         None if rows > 0 => Err(schema_error("a struct without fields can only be null")),
         _ => Ok(()),
+    }
+}
+
+/// Fail if a value of a decimal column has more than `precision` digits.
+fn check_digits<T>(values: &[T], precision: u8, scale: u8) -> Result<()>
+where
+    T: Copy + Ord + FromStr + Into<I256>,
+{
+    let highest = "9".repeat(precision.into());
+    let lowest = format!("-{highest}");
+    let (Ok(lowest), Ok(highest)) = (lowest.parse::<T>(), highest.parse::<T>()) else {
+        // The integers of this type have fewer digits.
+        return Ok(());
+    };
+    match values.iter().find(|&v| *v < lowest || *v > highest) {
+        Some(&value) => {
+            let value = value.into().to_decimal_string(scale);
+            Err(schema_error(&format!(
+                "{value} has more than {precision} digits"
+            )))
+        }
+        None => Ok(()),
     }
 }
 
