@@ -1,5 +1,8 @@
 //! Pages in files: any range of rows comes back, and only its pages are read.
 
+#[path = "../common/damaged.rs"]
+mod damaged;
+
 use std::cell::Cell;
 use std::io::{Cursor, Read, Result as IoResult, Seek, SeekFrom};
 use std::ops::Range;
@@ -10,6 +13,8 @@ use protium::{
     CoderRegistry, ColumnData, ColumnSpec, DataType, FieldSpec, I256, LogicalColumn, LogicalType,
     ProtiumReader, ProtiumWriter, Schema, TimeUnit,
 };
+
+use damaged::damaged_columns;
 
 type Columns = Vec<(&'static str, LogicalType, LogicalColumn)>;
 
@@ -612,59 +617,14 @@ fn parts_with_different_numbers_of_rows_are_errors() {
     }
 }
 
-/// Offsets, tags and indices that point to the wrong place are errors, also if all rows look
-/// equal.
 #[test]
-fn positions_that_do_not_exist_are_errors() {
-    use LogicalColumn as C;
-    let values = || Box::new(integers(3));
-    let mut columns = Vec::new();
-    for offsets in [vec![], vec![0], vec![1, 3], vec![0, 4], vec![0, 4, 3]] {
-        let lists = C::List {
-            offsets: offsets.clone(),
-            values: values(),
-        };
-        columns.push((list(primitive(DataType::I64)), lists));
-        let map = LogicalType::Map {
-            key: Box::new(primitive(DataType::I64)),
-            value: Box::new(primitive(DataType::I64)),
-        };
-        let maps = C::Map {
-            offsets,
-            keys: values(),
-            values: values(),
-        };
-        columns.push((map, maps));
-    }
-    let union = LogicalType::Union {
-        variants: vec![("a".into(), primitive(DataType::I64))],
-    };
-    let unions = C::Union {
-        tags: vec![1; 3],
-        variants: vec![("a".into(), *values())],
-    };
-    columns.push((union, unions));
-    for indices in [vec![3; 5], vec![0, 0, 3]] {
-        let texts = C::Dictionary {
-            dictionary: values(),
-            indices,
-        };
-        columns.push((dictionary(primitive(DataType::I64)), texts));
-    }
-    for (lt, column) in columns {
-        let rows = column.row_count();
-        let nullable_column = C::Nullable {
-            present: vec![true; rows],
-            value: Box::new(column.clone()),
-        };
-        for (lt, column) in [(nullable(lt.clone()), nullable_column), (lt, column)] {
-            let schema = schema(&vec![("c", lt, column.clone())]);
-            let mut writer =
-                ProtiumWriter::new(Cursor::new(Vec::new()), schema, &CoderRegistry::default())
-                    .unwrap();
-            let error = writer.write_column("c", column.clone()).unwrap_err();
-            assert!(error.to_string().contains("'c'"), "{column:?}: {error}");
-        }
+fn columns_that_do_not_fit_their_type_are_errors() {
+    for (lt, column) in damaged_columns() {
+        let schema = schema(&vec![("c", lt, column.clone())]);
+        let file = Cursor::new(Vec::new());
+        let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+        let error = writer.write_column("c", column.clone()).unwrap_err();
+        assert!(error.to_string().contains("'c'"), "{column:?}: {error}");
     }
 }
 

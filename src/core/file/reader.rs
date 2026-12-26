@@ -998,7 +998,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         &mut self,
         stripe_idx: usize,
     ) -> Result<arrow::record_batch::RecordBatch> {
-        use crate::arrow::{schema_to_arrow, to_arrow_array};
+        use crate::arrow::{file_column_to_arrow, schema_to_arrow};
 
         if stripe_idx >= self.stripe_count() {
             return Err(ProtiumError::Format(format!(
@@ -1016,7 +1016,8 @@ impl<R: Read + Seek> ProtiumReader<R> {
             let name = spec.name.clone();
             let lt = spec.logical_type.clone();
             let col = self.read_column_piece(i, stripe_idx)?;
-            let arr = to_arrow_array(col, &lt).map_err(|e| ProtiumError::Schema {
+            let target = arrow_schema.field(i).data_type();
+            let arr = file_column_to_arrow(col, &lt, target).map_err(|e| ProtiumError::Schema {
                 column: name.clone(),
                 reason: format!("Arrow conversion failed: {e}"),
             })?;

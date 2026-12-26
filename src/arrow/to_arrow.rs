@@ -27,12 +27,23 @@ use super::schema::{logical_type_to_arrow_field, union_fields};
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
 use crate::core::rows::{can_group, take_rows};
-use crate::core::schema::{LogicalColumn, LogicalType, TimeUnit, validate_offsets};
+use crate::core::schema::{LogicalColumn, LogicalType, TimeUnit};
 use crate::core::slices::{Slice, SliceColumn};
 
 /// Like [`to_arrow_array`], but returns an array of type `target`, which may have
 /// plain types where `lt` has dictionaries. See [`super::decode_dictionaries`].
 pub fn to_arrow_array_as(
+    column: LogicalColumn,
+    lt: &LogicalType,
+    target: &DataType,
+) -> Result<ArrayRef> {
+    check(&column, lt)?;
+    file_column_to_arrow(column, lt, target)
+}
+
+/// [`to_arrow_array_as`] for a column that was read from a file. The reader has made sure that
+/// it has the type `lt`.
+pub(crate) fn file_column_to_arrow(
     column: LogicalColumn,
     lt: &LogicalType,
     target: &DataType,
@@ -47,13 +58,13 @@ pub fn to_arrow_array_as(
             let inner = Box::new(inner.clone());
             let value = Box::new(value);
             let column = LogicalColumn::Nullable { present, value };
-            to_arrow_array(column, &LogicalType::Nullable { inner })?
+            convert(column, &LogicalType::Nullable { inner }, None)?
         }
         (column, lt) if !wanted => {
             let (column, lt) = decode_dictionary(column, lt)?;
-            to_arrow_array(column, lt)?
+            convert(column, lt, None)?
         }
-        (column, lt) => to_arrow_array(column, lt)?,
+        (column, lt) => convert(column, lt, None)?,
     };
     if array.data_type() == target {
         return Ok(array);
@@ -90,7 +101,15 @@ fn decode_dictionary(
 /// Returns [`ProtiumError::Format`] if the column does not have the type `lt`, and if Arrow
 /// cannot hold it, for example because an offset exceeds `i32::MAX`.
 pub fn to_arrow_array(column: LogicalColumn, lt: &LogicalType) -> Result<ArrayRef> {
+    check(&column, lt)?;
     convert(column, lt, None)
+}
+
+fn check(column: &LogicalColumn, lt: &LogicalType) -> Result<()> {
+    column.check(lt).map_err(|e| match e {
+        ProtiumError::Schema { reason, .. } => format_error(&reason),
+        e => e,
+    })
 }
 
 /// Which rows of an array have a value in a column. A column with nulls holds only the
@@ -103,7 +122,7 @@ struct Rows<'a> {
     null: bool,
 }
 
-/// Without `rows` every row has a value.
+/// Without `rows` every row has a value. `column` has the type `lt`.
 fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Result<ArrayRef> {
     use LogicalColumn as LC;
     use LogicalType as LT;
@@ -194,7 +213,6 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             convert(*value, inner, any_null.then_some(rows))?
         }
         (LC::List { offsets, values }, LT::List { inner }) => {
-            validate_offsets(&offsets, values.row_count())?;
             let values = convert(*values, inner, None)?;
             let item = Arc::new(logical_type_to_arrow_field("item", inner)?);
             let array =
@@ -209,7 +227,6 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             },
             LT::Map { key, value },
         ) => {
-            validate_offsets(&offsets, keys.row_count())?;
             let fields = Fields::from(vec![
                 logical_type_to_arrow_field("key", key)?,
                 logical_type_to_arrow_field("value", value)?,
@@ -227,9 +244,6 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             Arc::new(array.map_err(arrow_error)?)
         }
         (LC::Struct { fields }, LT::Struct { fields: specs }) => {
-            if fields.len() != specs.len() {
-                return Err(format_error("a struct has the wrong number of fields"));
-            }
             let mut arrow_fields = Vec::with_capacity(fields.len());
             let mut arrays = Vec::with_capacity(fields.len());
             let inside = rows.map(|rows| Rows {
@@ -264,12 +278,7 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             let array = DictionaryArray::<UInt32Type>::try_new(indices, values);
             Arc::new(array.map_err(arrow_error)?)
         }
-        (column, lt) => {
-            return Err(ProtiumError::Format(format!(
-                "to_arrow_array: logical type {lt:?} does not match column variant {}",
-                variant_name(&column)
-            )));
-        }
+        _ => return Err(format_error("a column does not have its type")),
     })
 }
 
@@ -437,9 +446,6 @@ fn union(
     specs: &[(String, LogicalType)],
     rows: Option<Rows>,
 ) -> Result<ArrayRef> {
-    if variants.len() != specs.len() {
-        return Err(format_error("a union has the wrong number of variants"));
-    }
     if rows.is_some_and(|rows| rows.null) {
         return Err(format_error("Arrow unions cannot be null"));
     }
@@ -489,29 +495,6 @@ fn format_error(message: &str) -> ProtiumError {
 
 fn arrow_error(e: ArrowError) -> ProtiumError {
     ProtiumError::Format(format!("converting to Arrow: {e}"))
-}
-
-fn variant_name(column: &LogicalColumn) -> &'static str {
-    match column {
-        LogicalColumn::Primitive(_) => "Primitive",
-        LogicalColumn::Utf8(_) => "Utf8",
-        LogicalColumn::Binary(_) => "Binary",
-        LogicalColumn::Dictionary { .. } => "Dictionary",
-        LogicalColumn::Struct { .. } => "Struct",
-        LogicalColumn::List { .. } => "List",
-        LogicalColumn::Map { .. } => "Map",
-        LogicalColumn::Nullable { .. } => "Nullable",
-        LogicalColumn::Union { .. } => "Union",
-        LogicalColumn::Bool(_) => "Bool",
-        LogicalColumn::Decimal128 { .. } => "Decimal128",
-        LogicalColumn::Date32 { .. } => "Date32",
-        LogicalColumn::Date64 { .. } => "Date64",
-        LogicalColumn::Datetime { .. } => "Datetime",
-        LogicalColumn::Time { .. } => "Time",
-        LogicalColumn::Duration { .. } => "Duration",
-        LogicalColumn::Decimal256 { .. } => "Decimal256",
-        LogicalColumn::Uuid(_) => "Uuid",
-    }
 }
 
 // ---------------------------------------------------------------------------

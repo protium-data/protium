@@ -12,7 +12,7 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use super::memory::Memory;
 use super::schema::logical_type_to_arrow;
-use super::to_arrow::{bits, spread_into, to_arrow_array_as};
+use super::to_arrow::{bits, file_column_to_arrow, spread_into};
 use crate::core::coder::{ColumnData, DataType, NumbersMut};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::file::{FileMetadata, Numbers, ProtiumReader, number_type};
@@ -140,7 +140,7 @@ pub fn read_batches<R: Read + Seek>(
         }
         let values = reader.read_rows(&spec.name, rows.clone())?;
         let target = schema.field(field).data_type();
-        let array = to_arrow_array_as(values, &spec.logical_type, target);
+        let array = file_column_to_arrow(values, &spec.logical_type, target);
         let array = array.map_err(|e| ProtiumError::Schema {
             column: spec.name.clone(),
             reason: format!("Arrow conversion: {e}"),

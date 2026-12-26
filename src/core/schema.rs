@@ -2593,7 +2593,7 @@ fn offsets(lengths: &[u32], row_count: usize) -> Result<Vec<u32>> {
     Ok(offsets)
 }
 
-pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
+fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
     let Some(&last) = offsets.last() else {
         return Err(schema_error("offsets cannot be empty"));
     };

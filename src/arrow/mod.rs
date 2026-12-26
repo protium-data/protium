@@ -63,4 +63,5 @@ pub mod to_arrow;
 pub use from_arrow::from_arrow_array;
 pub use read::read_batches;
 pub use schema::{decode_dictionaries, schema_from_arrow, schema_to_arrow};
+pub(crate) use to_arrow::file_column_to_arrow;
 pub use to_arrow::{to_arrow_array, to_arrow_array_as};
