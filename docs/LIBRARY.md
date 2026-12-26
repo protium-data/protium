@@ -624,7 +624,7 @@ example to seconds, does not find all rows.
 ```rust
 use datafusion::prelude::SessionConfig;
 use protium::schema::encodings::default_encodings;
-use protium::sql::{ProtiumTableProvider, session_context};
+use protium::sql::{ProtiumTableProvider, create_logical_plan, session_context};
 use protium::{CoderRegistry, ColumnSpec, LogicalColumn, LogicalType, ProtiumWriter, Schema};
 use std::fs::File;
 use std::sync::Arc;
@@ -645,15 +645,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = session_context(config);
     context.register_table("events", Arc::new(ProtiumTableProvider::try_new(&path)?))?;
     let query = "SELECT State, count(*) AS n FROM events GROUP BY State ORDER BY n";
-    context.sql(query).await?.show().await?;
+    let plan = create_logical_plan(&context.state(), query).await?;
+    context.execute_logical_plan(plan).await?.show().await?;
     Ok(())
 }
 ```
 
-Use `session_context` instead of `SessionContext::new_with_config`. DataFusion 56 has some errors that
-give wrong answers, and this function does not use the parts that have them. The
-[command line guide](CLI.md#queries-with-wrong-results) lists others that cannot be avoided in this
-way. It also says [which conditions can skip data](CLI.md#why-queries-are-fast).
+Use `session_context` instead of `SessionContext::new_with_config`, and `create_logical_plan` instead
+of `SessionContext::sql`. DataFusion 56 has some errors that give wrong answers, and these functions
+avoid them: the first does not use the parts that have them, and the second corrects joins with
+`USING` and some forms of `ORDER BY`. The [command line guide](CLI.md#queries-with-wrong-results)
+lists others that cannot be avoided in this way. It also says
+[which conditions can skip data](CLI.md#why-queries-are-fast).
 
 ## Parquet, Avro, CSV, JSON and ASN.1
 

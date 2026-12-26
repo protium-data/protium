@@ -57,7 +57,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium::sql::session_context`, the session of `protium sql`, which avoids errors of DataFusion
   56. It also runs queries that DataFusion alone refuses: with `IN (SELECT count(*) …)`, with
   several tables in a subquery that uses columns from outside, and all those for which one of its
-  optimizations fails.
+  optimizations fails. `protium::sql::create_logical_plan` plans the text of a query for it.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
@@ -66,6 +66,13 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - SQL: columns that are not unique are not taken for unique any more. After a join, a second
   `GROUP BY` lost groups, and `count(*) OVER (ORDER BY …)` was too small. `ORDER BY n, k` did not
   sort by `k` in some queries whose rows were in the order of `n` before.
+- SQL: after `a FULL JOIN b USING (k)` and `RIGHT JOIN`, `k` was null in the rows that only `b` has.
+  It has the value of `b` there, also in `WHERE`, where it was an error. If a subquery without a name
+  selects both `a.k` and `b.k` after a `LEFT`, `RIGHT` or `FULL JOIN`, `k` is ambiguous outside of it.
+  `-k` is ambiguous after `NATURAL JOIN`, but not after `USING (k)`.
+- SQL: `ORDER BY 2` and `ORDER BY` with a selected expression work with `GROUP BY`. Some of these
+  queries were errors, and others were not sorted.
+- SQL: clauses that had no effect, such as `PREWHERE` and `CONNECT BY`, are errors.
 - SQL: `INTERSECT ALL` and `EXCEPT ALL` did not count equal rows, and `TABLESAMPLE` read all rows.
 - SQL: `ORDER BY m` did not sort if `m` is a `max`, `min` or `count` of the last rows, such as
   `max(x) OVER (ORDER BY ts ROWS 3 PRECEDING)`, and put nulls first if it is one of all rows so far.

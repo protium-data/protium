@@ -68,7 +68,7 @@ mod session;
 
 pub use exec::ProtiumExec;
 pub use pruning::ProtiumPruningStatistics;
-pub use session::session_context;
+pub use session::{create_logical_plan, session_context};
 
 use std::fs::File;
 use std::io;

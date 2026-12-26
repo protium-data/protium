@@ -68,7 +68,21 @@ async fn optimizations_that_fail_are_left_out() {
                 WHERE a.x IS NULL ORDER BY b.x DESC NULLS LAST, sum DESC NULLS LAST LIMIT 2",
             &["4 15", "3 45"],
         ),
+        (
+            "SELECT 1 AS k UNION ALL SELECT DISTINCT 2 UNION ALL SELECT 0.5 ORDER BY k",
+            &["0.5", "1.0", "2.0"],
+        ),
     ])
+    .await;
+}
+
+#[tokio::test]
+async fn both_keys_of_using_can_be_distinct() {
+    check(&[(
+        "SELECT DISTINCT t.x, v.x FROM t FULL JOIN (SELECT a AS x FROM u) v USING (x)
+            ORDER BY t.x, v.x",
+        &["1 1", "2 2", "3 null", "4 null", "null 5", "null null"],
+    )])
     .await;
 }
 

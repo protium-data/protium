@@ -10,7 +10,9 @@ mod order;
 mod refused;
 mod samples;
 mod set_operations;
+mod statement;
 mod totals;
+mod using;
 mod values;
 
 use std::sync::Arc;
@@ -38,7 +40,9 @@ use self::order::RightOrders;
 use self::refused::{KeepOnError, SecondTry};
 use self::samples::Samples;
 use self::set_operations::{CountEqualRows, MarkOtherJoins, RefuseLostRows};
+pub use self::statement::create_logical_plan;
 use self::totals::CompareTotals;
+use self::using::MergedColumns;
 use self::values::{RightConversions, RightValues};
 
 /// A session with this configuration in which DataFusion 56 gives fewer wrong answers. It avoids
@@ -89,8 +93,9 @@ use self::values::{RightConversions, RightValues};
 ///
 /// For this it turns off the options `optimizer.enable_leaf_expression_pushdown`,
 /// `optimizer.enable_topk_aggregation`, `optimizer.enable_window_limits` and
-/// `sql_parser.map_string_types_to_utf8view`, sets `execution.time_zone` to `+00:00` if it is not
-/// set, and changes the rules of the optimizer. Rules that you add to the session are not changed.
+/// `sql_parser.map_string_types_to_utf8view`, turns on `sql_parser.collect_spans`, sets
+/// `execution.time_zone` to `+00:00` if it is not set, and changes the rules of the optimizer. Rules
+/// that you add to the session are not changed.
 ///
 /// The first error is still there in `|>`, in `WITH … AS MATERIALIZED`, and in data frames:
 /// `DataFrame::aggregate` adds columns that do not depend on the others, and it can leave out one
@@ -100,6 +105,7 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
     options.optimizer.enable_leaf_expression_pushdown = false;
     options.optimizer.enable_topk_aggregation = false;
     options.optimizer.enable_window_limits = false;
+    options.sql_parser.collect_spans = true;
     options.sql_parser.map_string_types_to_utf8view = false;
     if options.execution.time_zone.is_none() {
         options.execution.time_zone = "+00:00".parse().ok();
@@ -107,7 +113,11 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
-        .with_relation_planners(vec![Arc::new(RightKeys), Arc::new(Samples)])
+        .with_relation_planners(vec![
+            Arc::new(RightKeys),
+            Arc::new(Samples),
+            Arc::new(MergedColumns),
+        ])
         .with_analyzer_rules(analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())

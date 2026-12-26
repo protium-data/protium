@@ -630,21 +630,56 @@ fn queries_of_the_guide_are_still_wrong() {
     let grouped = "SELECT u.k, b.ts FROM (SELECT k FROM b GROUP BY k) u
         JOIN b ON u.k = b.k GROUP BY u.k, b.ts";
     let count = "|> AGGREGATE count(*) AS n GROUP BY k, ts |> AGGREGATE count(*) AS n";
+    let listed = "SELECT count(*) FROM (SELECT price::decimal(12, 2) AS price, k FROM a)
+        WHERE (price, k)";
+    let range = "RANGE 0.15 PRECEDING";
+    let tenths = "FROM (SELECT (value / 10.0)::decimal(4, 1) AS p FROM range(10, 13))";
+    let anti = "SELECT count(*) FROM a LEFT JOIN b USING (k) LEFT ANTI JOIN";
+    let recursive = "WITH RECURSIVE t(a, b, c) AS
+        (VALUES (1, NULL, 2), (1, 2, NULL), (1, 5, 6), (1, 7, 8)), r AS (SELECT * FROM t";
     for (wrong, instead, right) in [
         (
+            "FROM a |> FULL JOIN b USING (k) |> AGGREGATE count(k) AS n",
             "SELECT count(k) FROM a FULL JOIN b USING (k)",
-            "SELECT count(coalesce(a.k, b.k)) FROM a FULL JOIN b ON a.k = b.k",
             "6",
         ),
         (
-            "SELECT count(k) FROM (SELECT 1 AS k) x RIGHT JOIN b USING (k)",
-            "SELECT count(coalesce(x.k, b.k)) FROM (SELECT 1 AS k) x RIGHT JOIN b ON x.k = b.k",
+            "FROM a |> WHERE k = 1 |> RIGHT JOIN b USING (k) |> AGGREGATE count(k) AS n",
+            "SELECT count(k) FROM (SELECT * FROM a WHERE k = 1) RIGHT JOIN b USING (k)",
             "3",
         ),
         (
             "SELECT max(round(price::decimal(12, 2) * 0.5, 2)) FROM a",
             "SELECT max(round(price::decimal(12, 2) * 0.5::decimal(2, 1), 2)) FROM a",
             "617283.95",
+        ),
+        (
+            &format!("{listed} IN ((1234567.89, 1), (1.10, 2))"),
+            &format!("{listed} IN (('1234567.89', 1), ('1.10', 2))"),
+            "2",
+        ),
+        (
+            &format!(
+                "SELECT max(n) FROM (SELECT count(*) OVER (ORDER BY p {range}) AS n {tenths})"
+            ),
+            &format!(
+                "SELECT max(n) FROM (SELECT count(*) OVER (ORDER BY p::decimal(5, 2) {range}) AS n
+                    {tenths})"
+            ),
+            "2",
+        ),
+        (
+            &format!("{anti} b USING (k) WHERE a.k < 3"),
+            &format!("{anti} b AS c USING (k) WHERE a.k < 3"),
+            "1",
+        ),
+        (
+            &format!("{recursive} UNION SELECT * FROM r) SELECT count(*) FROM r"),
+            &format!(
+                "{recursive} UNION ALL SELECT * FROM r WHERE false)
+                    SELECT count(*) FROM (SELECT DISTINCT * FROM r)"
+            ),
+            "4",
         ),
         (
             &format!("{grouped} {count}"),

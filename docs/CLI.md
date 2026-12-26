@@ -534,8 +534,12 @@ DataFusion 56 has errors. It answers some queries wrongly, without a message:
 
 | Query | What is wrong | Write instead |
 |---|---|---|
-| `a FULL JOIN b USING (k)`, `a RIGHT JOIN b USING (k)` | `k` is null in the rows that only `b` has | `ON a.k = b.k`, and `coalesce(a.k, b.k)` for `k` |
+| `FROM a \|> FULL JOIN b USING (k)`, `FROM a \|> RIGHT JOIN b USING (k)` | `k` is null in the rows that only `b` has | `SELECT * FROM a FULL JOIN b USING (k)` |
 | `round(price * 1.005, 2)`, if `price` is a decimal | `price * 1.005` is a 64-bit float, so the result can be a cent too small | `round(price * 1.005::decimal(4, 3), 2)` |
+| `(price, k) IN ((99999.99, 1), …)`, if `price` is a decimal | 99999.99 is not found | `(price, k) IN (('99999.99', 1), …)`, or `price = 99999.99 AND k = 1` |
+| `ORDER BY price RANGE 0.15 PRECEDING`, if `price` is a `decimal(4, 1)` | 0.15 is rounded to 0.2 | `ORDER BY price::decimal(5, 2) RANGE 0.15 PRECEDING` |
+| `a LEFT JOIN b USING (k) LEFT ANTI JOIN b USING (k) WHERE a.k > 1` | Rows are missing, because `b` is there twice | `… LEFT ANTI JOIN b AS c USING (k) …` |
+| `WITH RECURSIVE … UNION …`, if two columns after the first one can be null | Rows are missing | `UNION ALL`, and `SELECT DISTINCT` from the result |
 | `SELECT u.k, b.ts … GROUP BY u.k, b.ts \|> AGGREGATE … GROUP BY k, ts`, if `u` is the result of `GROUP BY k` and joined with `b` | Groups are missing | `SELECT * FROM (SELECT … GROUP BY u.k, b.ts) \|> AGGREGATE …` |
 
 DataFusion has [a list of further ones](https://github.com/apache/datafusion/issues/28354).

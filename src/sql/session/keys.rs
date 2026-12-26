@@ -31,6 +31,7 @@ use ::datafusion::optimizer::{
 use ::datafusion::sql::sqlparser::ast::TableFactor;
 
 use super::any_part;
+use super::using::{unknown_outside, with_plain_names, without_merged_names};
 
 /// Plans the relations of a query with the right keys. The planner chooses the rows of a window
 /// function by them, and accepts columns that are missing in `GROUP BY`.
@@ -51,12 +52,14 @@ impl RelationPlanner for RightKeys {
         if IS_OWN.replace(false) {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         }
+        let unknown_outside = unknown_outside(&relation);
         // This calls the function again with the same relation.
         IS_OWN.set(true);
         let plan = context.plan(relation);
         IS_OWN.set(false);
+        let plan = with_plain_names(without_merged_names(plan?, unknown_outside)?)?;
         // A view can come from a `DataFrame`.
-        let mut plan = without_added_groups(plan?)?;
+        let mut plan = without_added_groups(plan)?;
         if has_wrong_keys(&plan)? {
             plan = match with_right_keys(without_relations(plan)?)? {
                 // The planner of `LATERAL` needs the name of the relation at the top.
@@ -121,7 +124,7 @@ impl UserDefinedLogicalNodeCore for Relation {
     }
 }
 
-fn without_relations(plan: LogicalPlan) -> DfResult<LogicalPlan> {
+pub(super) fn without_relations(plan: LogicalPlan) -> DfResult<LogicalPlan> {
     if !any_part(&plan, |part| Relation::input(part).is_some())? {
         return Ok(plan);
     }
@@ -149,6 +152,7 @@ pub(super) struct LeaveOutAddedGroups;
 
 impl AnalyzerRule for LeaveOutAddedGroups {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> DfResult<LogicalPlan> {
+        let plan = without_merged_names(plan, |_| true)?;
         without_relations(without_added_groups(plan)?)
     }
 

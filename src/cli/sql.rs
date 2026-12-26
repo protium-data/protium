@@ -16,7 +16,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
 use protium::ProtiumError;
-use protium::sql::{ProtiumTableProvider, session_context};
+use protium::sql::{ProtiumTableProvider, create_logical_plan, session_context};
 use url::Url;
 
 use super::convert::Output;
@@ -156,7 +156,7 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
 
     let batches = runtime
         .block_on(async {
-            let plan = ctx.state().create_logical_plan(query).await;
+            let plan = create_logical_plan(&ctx.state(), query).await;
             let mut plan = plan.map_err(|e| match e {
                 // Its own message is easier to read than `ParserError("...")`.
                 DataFusionError::SQL(e, _) => anyhow::Error::new(e),
