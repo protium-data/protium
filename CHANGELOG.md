@@ -22,7 +22,13 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   they read them, instead of loading the whole file first. For a CSV file of 455 MB,
   `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
   still loaded as a whole. In Rust, use `CsvInferrer::add_reader` and `JsonInferrer::add_reader`.
-- The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
+- The CLI is smaller: 92 instead of 114 MB with SQL, and 8 MB without.
+- The crate uses Arrow 60 and DataFusion 56 instead of 55 and 47. A program that uses these
+  crates too needs the same main versions. SQL has `FILTER (WHERE …)` and `QUALIFY` now, UUIDs
+  can be written as `X'…'`, and conditions such as `cell > 9.5` can skip stripes too. `0.0` and
+  `-0.0` are equal, as in other databases. The guide lists some queries that
+  [have wrong results](docs/CLI.md#queries-with-wrong-results) in this version. SQL needs Rust 1.95
+  to compile, everything else still 1.88.
 - `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
   than Arrow allows.
 - Files with few rows are smaller: by half with 100 or 200 rows, and by 5 % with 1,000 rows (medians
@@ -48,6 +54,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `LogicalColumn::validate`, which tells whether a file can have the column.
 - `LogicalColumn::empty` and `ColumnData::empty`: columns of any type without rows.
 - `Catalog::open_existing`, which does not create the directory.
+- `protium::sql::session_context`, the session of `protium sql`, which avoids some errors of
+  DataFusion 56.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
@@ -285,6 +293,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   what the optimizer had chosen. They are decoded now, as everywhere else.
 - Errors about a value in an Avro file name its row, counted from 1 and over the whole file, as for
   CSV and JSON. They counted from 0, and in every stripe or list again.
+- SQL: rows of an outer join that have no partner had the UUID of another row instead of null.
+- SQL: `x NOT IN (…)` returned rows although one of the values is null. `DISTINCT` and `INTERSECT`
+  with several columns, and `sum(DISTINCT …)` per group, did not take NaN for the same value as NaN.
 
 ## [0.1.0] - 2026-12-25
 

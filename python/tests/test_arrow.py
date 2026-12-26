@@ -706,8 +706,8 @@ def test_uuids_come_back(tmp_path):
 
 
 @pytest.mark.parametrize("codes, offsets, error", [
-    ([5, 6], [0, 0], "number 6"),
-    ([5, 7], [0, 1], "out of bounds"),
+    ([5, 6], [0, 0], "got 6 at index 1"),
+    ([5, 7], [0, 1], "within the length of the child"),
 ])
 def test_unions_whose_rows_have_no_value_are_errors(tmp_path, codes, offsets, error):
     """pyarrow creates such unions without looking at them."""

@@ -190,7 +190,7 @@ fn translate_primitive(field: &PqType) -> Result<LogicalType> {
     let converted = info.converted_type();
 
     let decimal = match logical {
-        Some(PqLogical::Decimal { precision, scale }) => Some((*precision, *scale)),
+        Some(PqLogical::Decimal(decimal)) => Some((decimal.precision, decimal.scale)),
         None if converted == ConvertedType::DECIMAL => {
             Some((field.get_precision(), field.get_scale()))
         }
@@ -241,13 +241,10 @@ fn translate_int32(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
             PqLogical::Date => LogicalType::Date {
                 unit: DateUnit::Days,
             },
-            PqLogical::Time { .. } => LogicalType::Time {
+            PqLogical::Time(_) => LogicalType::Time {
                 unit: TimeUnit::Millis,
             },
-            PqLogical::Integer {
-                bit_width,
-                is_signed,
-            } => match (bit_width, is_signed) {
+            PqLogical::Integer(integer) => match (integer.bit_width, integer.is_signed) {
                 (8, false) => LogicalType::Primitive {
                     data_type: DataType::U8,
                 },
@@ -306,20 +303,17 @@ fn translate_int32(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
 fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> LogicalType {
     if let Some(lt) = logical {
         return match lt {
-            PqLogical::Timestamp {
-                unit,
-                is_adjusted_to_u_t_c,
-            } => {
+            PqLogical::Timestamp(timestamp) => {
                 use parquet::basic::TimeUnit as PqTimeUnit;
                 // Parquet's TimeUnit enum has MILLIS, MICROS, NANOS.
                 // SECONDS is not a standard Parquet timestamp unit; treat as MILLIS.
-                let protium_unit = match unit {
+                let protium_unit = match timestamp.unit {
                     PqTimeUnit::MILLIS => TimeUnit::Millis,
                     PqTimeUnit::MICROS => TimeUnit::Micros,
                     PqTimeUnit::NANOS => TimeUnit::Nanos,
                 };
                 // Parquet `is_adjusted_to_UTC` true → timezone = Some("UTC").
-                let timezone = if *is_adjusted_to_u_t_c {
+                let timezone = if timestamp.is_adjusted_to_u_t_c {
                     Some("UTC".to_string())
                 } else {
                     None
@@ -329,16 +323,13 @@ fn translate_int64(logical: Option<&PqLogical>, converted: ConvertedType) -> Log
                     timezone,
                 }
             }
-            PqLogical::Time { unit, .. } => LogicalType::Time {
-                unit: match unit {
+            PqLogical::Time(time) => LogicalType::Time {
+                unit: match time.unit {
                     parquet::basic::TimeUnit::NANOS => TimeUnit::Nanos,
                     _ => TimeUnit::Micros,
                 },
             },
-            PqLogical::Integer {
-                bit_width,
-                is_signed,
-            } => match (bit_width, is_signed) {
+            PqLogical::Integer(integer) => match (integer.bit_width, integer.is_signed) {
                 (64, false) => LogicalType::Primitive {
                     data_type: DataType::U64,
                 },

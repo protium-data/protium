@@ -37,10 +37,8 @@ schema-json = ["serde_json/preserve_order"]
 schema-asn1 = []
 schema-parquet = ["dep:parquet"]
 arrow = ["dep:arrow", "dep:bytes", "dep:memmap2", "dep:zerocopy"]
-# DataFusion SQL query support. Enables `protium::sql::ProtiumTableProvider`.
-# Requires arrow (transitively). Uses datafusion 47.x which pins arrow ^55.
-# Only core features enabled: no parquet, no jit, no compression extras.
-datafusion = ["arrow", "dep:datafusion", "dep:async-trait", "dep:futures-core", "dep:tokio"]
+# SQL with DataFusion: `protium::sql::ProtiumTableProvider`.
+datafusion = ["arrow", "dep:datafusion", "dep:async-trait", "dep:futures-core", "dep:tokio", "dep:url"]
 
 [dependencies]
 blake3 = "1"
@@ -65,9 +63,10 @@ zstd = "0.13"
 clap = { version = "4", features = ["derive"], optional = true }
 anyhow = { version = "1", optional = true }
 csv = { version = "1", optional = true }
-parquet = { version = "58", default-features = false, features = ["snap", "zstd", "lz4"], optional = true }
+# Before 60.2, pages of lists that have values could be marked as pages with only nulls.
+parquet = { version = "60.2", default-features = false, features = ["snap", "zstd", "lz4"], optional = true }
 apache-avro = { version = "0.21", default-features = false, optional = true }
-arrow = { version = "55", default-features = false, optional = true }
+arrow = { version = "60.2", default-features = false, optional = true }
 # Memory for large tables, see `src/arrow/memory.rs`.
 bytes = { version = "1.9", optional = true }
 memmap2 = { version = "0.9.5", optional = true }
@@ -76,10 +75,11 @@ async-trait = { version = "0.1", optional = true }
 futures-core = { version = "0.3", default-features = false, optional = true }
 # Runs the queries of `protium sql`.
 tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
-# DataFusion 47.x requires arrow ^55.0.0 — same minor series as our arrow dep.
-# default-features = false: skip parquet integration, jit, compression extras.
-# Enabled sub-features: just what ProtiumTableProvider / ExecutionPlan needs.
-datafusion = { version = "47", default-features = false, features = [
+# DataFusion names files by URLs.
+url = { version = "2", optional = true }
+# The version of Arrow must be the one that DataFusion needs. Cargo.lock has Arrow 60.2, because
+# 60.3 rounds times before 1970 down and DataFusion 56 expects that it rounds towards 1970.
+datafusion = { version = "56", default-features = false, features = [
     "nested_expressions",
     "string_expressions",
     "datetime_expressions",
@@ -87,6 +87,7 @@ datafusion = { version = "47", default-features = false, features = [
     "regex_expressions",
     "crypto_expressions",
     "unicode_expressions",
+    "sql",
 ], optional = true }
 
 [dev-dependencies]
@@ -94,7 +95,7 @@ arbitrary = { version = "1.4", features = ["derive"] }
 arbtest = "0.3"
 criterion = { version = "0.5", features = ["html_reports"] }
 flate2 = "1"
-parquet = { version = "58", default-features = false, features = ["snap", "zstd", "lz4"] }
+parquet = { version = "60.2", default-features = false, features = ["snap", "zstd", "lz4"] }
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"

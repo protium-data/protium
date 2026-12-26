@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayData, RecordBatch, RecordBatchOptions, make_array};
+use arrow::array::{Array, RecordBatch};
 use arrow::compute::concat;
 use arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
@@ -312,7 +312,7 @@ fn extract_logical_column(
     }
 
     // --- Python list path ---
-    if let Ok(list) = value.downcast::<PyList>() {
+    if let Ok(list) = value.cast::<PyList>() {
         if list.is_empty() {
             // Can't infer type from empty list; default to Utf8.
             let col = LogicalColumn::Utf8(StringColumn::new());
@@ -346,7 +346,7 @@ fn extract_logical_column(
         if first.is_instance_of::<PyBytes>() {
             let mut blobs = BytesColumn::with_capacity(list.len(), 0);
             for item in list.iter() {
-                let b = item.downcast::<PyBytes>().map_err(|_| {
+                let b = item.cast::<PyBytes>().map_err(|_| {
                     PyTypeError::new_err("list elements must all be bytes for a binary column")
                 })?;
                 blobs.push(b.as_bytes()).map_err(protium_err)?;
@@ -400,7 +400,7 @@ fn compress(
     values: &Bound<'_, PyAny>,
     dtype: Option<&str>,
 ) -> PyResult<Py<PyBytes>> {
-    let cd = if let Ok(list) = values.downcast::<PyList>() {
+    let cd = if let Ok(list) = values.cast::<PyList>() {
         let dt = dtype.ok_or_else(|| {
             PyTypeError::new_err("dtype argument required when values is a list; e.g. dtype='i64'")
         })?;
@@ -423,7 +423,7 @@ fn compress(
 
 /// Decompress `PTC0` bytes back to a numpy array.
 #[pyfunction]
-fn decompress(py: Python<'_>, buf: &[u8]) -> PyResult<PyObject> {
+fn decompress(py: Python<'_>, buf: &[u8]) -> PyResult<Py<PyAny>> {
     let cd = protium::decompress(buf).map_err(protium_err)?;
     let arr = column_data_to_array(py, cd)?;
     Ok(arr.into())
@@ -488,7 +488,7 @@ fn write_protium(py: Python<'_>, path: PathBuf, data: &Bound<'_, PyDict>) -> PyR
 /// Raises ``NotImplementedError`` for nullable / nested / dict / semantic
 /// columns — use :func:`read_table` for those (returns a pyarrow Table).
 #[pyfunction]
-fn read_protium(py: Python<'_>, path: PathBuf) -> PyResult<PyObject> {
+fn read_protium(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> {
     let mut protium_reader = open_reader(&path)?;
 
     let dict = PyDict::new(py);
@@ -521,7 +521,7 @@ fn open_reader(path: &Path) -> PyResult<ProtiumReader<BufReader<File>>> {
 ///
 /// Supports only flat (non-nested) columns; nested / nullable / semantic
 /// columns raise `NotImplementedError` directing the caller to `read_table`.
-fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyObject> {
+fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<Py<PyAny>> {
     match col {
         LogicalColumn::Primitive(cd) => {
             let arr = column_data_to_array(py, cd)?;
@@ -563,53 +563,15 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<PyOb
 // Public API — Arrow / pandas interop
 // ---------------------------------------------------------------------------
 
-/// Import a `pyarrow.RecordBatch`.
-///
-/// `RecordBatch::from_pyarrow_bound` panics if a struct inside another struct has an
-/// offset, which it has in a slice of a table: arrow applies the offset twice.
+/// Import a `pyarrow.RecordBatch`. Arrow checks the values, which pyarrow does not.
 fn import_batch(batch: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
-    let schema = ArrowSchema::from_pyarrow_bound(&batch.getattr("schema")?)?;
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    for column in batch.getattr("columns")?.try_iter()? {
-        let mut data = ArrayData::from_pyarrow_bound(&column?)?;
-        data.align_buffers();
-        let rows = data.len();
-        columns.push(make_array(without_struct_offsets(&data, 0, rows)));
-    }
-    let rows = batch.getattr("num_rows")?.extract()?;
-    let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    RecordBatch::try_new_with_options(Arc::new(schema), columns, &options)
-        .map_err(|e| PyValueError::new_err(format!("reading Arrow data: {e}")))
-}
-
-/// `len` rows of `data` from `offset`, where structs have no offset but the fields in
-/// them do. Does not copy values.
-fn without_struct_offsets(data: &ArrayData, offset: usize, len: usize) -> ArrayData {
-    if data.child_data().is_empty() {
-        return data.slice(offset, len);
-    }
-    let is_struct = matches!(data.data_type(), ArrowDataType::Struct(_));
-    let children = data
-        .child_data()
-        .iter()
-        .map(|child| {
-            if is_struct {
-                without_struct_offsets(child, data.offset() + offset, len)
-            } else {
-                without_struct_offsets(child, 0, child.len())
-            }
-        })
-        .collect();
-    let builder = if is_struct {
-        ArrayData::builder(data.data_type().clone())
-            .len(len)
-            .nulls(data.nulls().map(|nulls| nulls.slice(offset, len)))
-    } else {
-        data.slice(offset, len).into_builder()
-    };
-    // SAFETY: these are the buffers of `data`, and `slice` checks that the rows are in
-    // range. The safe `build` rejects dictionaries without values, whose rows are null.
-    unsafe { builder.child_data(children).build_unchecked() }
+    RecordBatch::from_pyarrow_bound(batch).map_err(|e| {
+        let py = batch.py();
+        if e.is_instance_of::<PyTypeError>(py) {
+            return e;
+        }
+        PyValueError::new_err(format!("reading Arrow data: {}", e.value(py)))
+    })
 }
 
 /// Coerce a Python object into a pyarrow Table, then into a list of RecordBatches.
@@ -668,7 +630,7 @@ fn coerce_to_batches(
     // for stripe_rows and we re-slice below.
     let combined = table.call_method0("combine_chunks")?;
     let batches_obj = combined.call_method0("to_batches")?;
-    let batch_list = batches_obj.downcast::<PyList>()?;
+    let batch_list = batches_obj.cast::<PyList>()?;
 
     let mut batches = Vec::with_capacity(batch_list.len());
     for b in batch_list.iter() {
@@ -949,7 +911,7 @@ fn optimize_schema(
         zstd_level,
         threads,
     };
-    let schema = py.allow_threads(|| options.choose(&source, &batches));
+    let schema = py.detach(|| options.choose(&source, &batches));
     let json = schema.and_then(|s| s.to_json()).map_err(protium_err)?;
     String::from_utf8(json).map_err(|e| PyValueError::new_err(e.to_string()))
 }
@@ -1021,7 +983,7 @@ fn write_table(
     };
     let bloom_filters = bloom_filters.unwrap_or_default();
     // Other Python threads can run while this one works.
-    py.allow_threads(|| {
+    py.detach(|| {
         let schema = match schema {
             Some(schema) => schema,
             None if optimize => options.choose(&source, &batches).map_err(protium_err)?,
@@ -1134,7 +1096,7 @@ fn read_table(
     stripe_range: Option<(usize, usize)>,
     row_range: Option<(u64, u64)>,
     threads: usize,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let protium_reader = open_reader(&path)?;
     let full_schema = protium_reader.schema();
 
@@ -1166,7 +1128,7 @@ fn read_table(
     let metadata = protium_reader.metadata();
     // Other Python threads can run while this one works.
     let batches = py
-        .allow_threads(|| {
+        .detach(|| {
             read_batches(
                 &metadata,
                 || File::open(&path).map(BufReader::new),

@@ -59,7 +59,7 @@ all numbers, and [BENCHMARKS.md](docs/BENCHMARKS.md) shows how to get them yours
 
 ## Command line
 
-Cargo builds the program from its source code. This needs [Rust](https://rustup.rs) 1.88 or later,
+Cargo builds the program from its source code. This needs [Rust](https://rustup.rs) 1.95 or later,
 and takes a few minutes:
 
 ```bash

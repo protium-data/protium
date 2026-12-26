@@ -7,7 +7,7 @@ Please open an issue before a larger change, so that we can agree on it before y
 
 ## Set up
 
-You need Rust 1.88 or later, on Linux or macOS.
+You need Rust 1.95 or later, on Linux or macOS. Without SQL, 1.88 is enough.
 
 ```bash
 git clone https://github.com/protium-data/protium && cd protium

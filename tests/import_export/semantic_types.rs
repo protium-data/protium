@@ -313,11 +313,7 @@ mod parquet_semantic {
         // Build schema manually for logical-type annotation (parquet-rs API)
         let field = Type::primitive_type_builder("ts", parquet::basic::Type::INT64)
             .with_repetition(Repetition::REQUIRED)
-            .with_logical_type(Some(PqLogical::Timestamp {
-                // PqTu::MICROS is a unit struct constant, not a function call.
-                unit: PqTu::MICROS,
-                is_adjusted_to_u_t_c: true,
-            }))
+            .with_logical_type(Some(PqLogical::timestamp(true, PqTu::MICROS)))
             .build()
             .unwrap();
         let message = Type::group_type_builder("m")
@@ -343,10 +339,7 @@ mod parquet_semantic {
 
         let field = Type::primitive_type_builder("ts", parquet::basic::Type::INT64)
             .with_repetition(Repetition::REQUIRED)
-            .with_logical_type(Some(PqLogical::Timestamp {
-                unit: PqTu::NANOS,
-                is_adjusted_to_u_t_c: false,
-            }))
+            .with_logical_type(Some(PqLogical::timestamp(false, PqTu::NANOS)))
             .build()
             .unwrap();
         let message = Type::group_type_builder("m")
@@ -376,10 +369,7 @@ mod parquet_semantic {
             .with_repetition(Repetition::REQUIRED)
             .with_precision(9)
             .with_scale(2)
-            .with_logical_type(Some(PqLogical::Decimal {
-                precision: 9,
-                scale: 2,
-            }))
+            .with_logical_type(Some(PqLogical::decimal(2, 9)))
             .build()
             .unwrap();
         let message = Type::group_type_builder("m")
@@ -407,10 +397,7 @@ mod parquet_semantic {
             .with_repetition(Repetition::REQUIRED)
             .with_precision(18)
             .with_scale(6)
-            .with_logical_type(Some(PqLogical::Decimal {
-                precision: 18,
-                scale: 6,
-            }))
+            .with_logical_type(Some(PqLogical::decimal(6, 18)))
             .build()
             .unwrap();
         let message = Type::group_type_builder("m")

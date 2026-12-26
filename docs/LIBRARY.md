@@ -29,21 +29,22 @@ shows how, with complete programs: the tests of the project compile and run all 
 protium = "0.1"
 ```
 
-The crate needs Rust 1.88 or later. What you do not use can be left out with cargo features:
+The crate needs Rust 1.88 or later, and 1.95 for `datafusion`. What you do not use can be left out
+with cargo features:
 
 | Feature | What it adds | Crates to compile |
 |---|---|---:|
 | none | Files, threads, the optimizer, catalogs, single arrays, your own coders | 46 |
 | `schema-avro` (on by default) | `protium::schema::avro`: Avro files and schemas | 81 |
-| `schema-parquet` | `protium::schema::parquet`: Parquet files | 69 |
-| `schema-csv` | `protium::schema::csv`: finds the types of a CSV file, writes CSV | 49 |
-| `schema-json` | `protium::schema::json`: finds the types of a JSON file, writes JSON | 46 |
+| `schema-parquet` | `protium::schema::parquet`: Parquet files | 65 |
+| `schema-csv` | `protium::schema::csv`: finds the types of a CSV file, writes CSV | 53 |
+| `schema-json` | `protium::schema::json`: finds the types of a JSON file, writes JSON | 50 |
 | `schema-asn1` | `protium::schema::asn1`: ASN.1 modules, and records in BER and DER | 46 |
-| `arrow` | `protium::arrow`: Arrow arrays and record batches, reading with several threads | 88 |
-| `datafusion` | `protium::sql`: SQL queries. Turns on `arrow` | 229 |
+| `arrow` | `protium::arrow`: Arrow arrays and record batches, reading with several threads | 86 |
+| `datafusion` | `protium::sql`: SQL queries. Turns on `arrow` | 239 |
 | `cli` | The program `protium`. A library does not need it | 112 |
 
-Protium uses `arrow` 55 and `datafusion` 47. A program that uses these crates too needs the same
+Protium uses `arrow` 60 and `datafusion` 56. A program that uses these crates too needs the same
 main versions in its own `Cargo.toml`.
 
 ### Faster builds for x86-64
@@ -548,7 +549,7 @@ fn main() -> protium::Result<()> {
 
 ## Arrow
 
-This needs the feature `arrow`, and the crate `arrow` 55 in your own `Cargo.toml`.
+This needs the feature `arrow`, and the crate `arrow` 60 in your own `Cargo.toml`.
 
 ```rust
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -604,22 +605,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## SQL
 
-This needs the feature `datafusion`, and `datafusion` 47 and `tokio` in your own `Cargo.toml`:
+This needs the feature `datafusion`, and `datafusion` 56 and `tokio` in your own `Cargo.toml`:
 
 ```toml
 [dependencies]
 protium = { version = "0.1", features = ["datafusion"] }
-datafusion = { version = "47", default-features = false }
+datafusion = { version = "56", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 A file becomes a table of a DataFusion session. Queries read only the columns that they need, and
 skip stripes and pages where no row can match.
 
+If you have times before 1970, also add `arrow-cast = "=60.2.0"`. The next version rounds such times
+in another way than DataFusion 56 expects, and a condition that converts them to a larger unit, for
+example to seconds, does not find all rows.
+
 ```rust
-use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion::prelude::SessionConfig;
 use protium::schema::encodings::default_encodings;
-use protium::sql::ProtiumTableProvider;
+use protium::sql::{ProtiumTableProvider, session_context};
 use protium::{CoderRegistry, ColumnSpec, LogicalColumn, LogicalType, ProtiumWriter, Schema};
 use std::fs::File;
 use std::sync::Arc;
@@ -637,7 +642,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Without this option, `State` in a query means `state`.
     let config = SessionConfig::new()
         .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
-    let context = SessionContext::new_with_config(config);
+    let context = session_context(config);
     context.register_table("events", Arc::new(ProtiumTableProvider::try_new(&path)?))?;
     let query = "SELECT State, count(*) AS n FROM events GROUP BY State ORDER BY n";
     context.sql(query).await?.show().await?;
@@ -645,7 +650,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The [command line guide](CLI.md#why-queries-are-fast) says which conditions can skip data.
+Use `session_context` instead of `SessionContext::new_with_config`. DataFusion 56 has some errors that
+give wrong answers, and this function does not use the parts that have them. The
+[command line guide](CLI.md#queries-with-wrong-results) lists others that cannot be avoided in this
+way. It also says [which conditions can skip data](CLI.md#why-queries-are-fast).
 
 ## Parquet, Avro, CSV, JSON and ASN.1
 

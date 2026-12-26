@@ -1,6 +1,7 @@
 //! Protium columns → Parquet file.
 
 use std::borrow::Cow;
+use std::io::Write;
 use std::sync::Arc;
 
 use parquet::basic::{LogicalType as PqLogical, Repetition, TimeUnit as PqTimeUnit};
@@ -43,7 +44,7 @@ use crate::schema::columns_in_order;
 ///   cannot hold: structs without fields, and nullable values inside another
 ///   `Nullable` or as a variant of a union.
 /// - [`ProtiumError::Io`] / [`ProtiumError::Format`] for Parquet-level errors.
-pub fn write_parquet<W: std::io::Write + Send>(
+pub fn write_parquet<W: Write + Send>(
     schema: &Schema,
     columns: &std::collections::HashMap<String, LogicalColumn>,
     writer: W,
@@ -62,6 +63,7 @@ pub fn write_parquet<W: std::io::Write + Send>(
         .build()
         .map_err(|e| pq_error("schema build", e))?;
     let props = Arc::new(WriterProperties::builder().build());
+    let writer = KeepsEnd { writer, end: None };
     let mut file = SerializedFileWriter::new(writer, Arc::new(root), props)
         .map_err(|e| pq_error("writer init", e))?;
     let mut group = file
@@ -74,8 +76,54 @@ pub fn write_parquet<W: std::io::Write + Send>(
     }
 
     group.close().map_err(|e| pq_error("row group close", e))?;
-    file.close().map_err(|e| pq_error("file close", e))?;
+    let leaves = file.schema_descr().num_columns();
+    file.inner_mut().end = Some(Vec::new());
+    let KeepsEnd { mut writer, end } = file.into_inner().map_err(|e| pq_error("file close", e))?;
+    let mut end = end.unwrap_or_default();
+    order_floats_by_type(&mut end, leaves);
+    writer.write_all(&end)?;
+    writer.flush()?;
     Ok(())
+}
+
+/// Writes a file. What comes after `end` is set stays there.
+struct KeepsEnd<W> {
+    writer: W,
+    end: Option<Vec<u8>>,
+}
+
+impl<W: Write> Write for KeepsEnd<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match &mut self.end {
+            Some(end) => end.write(bytes),
+            None => self.writer.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// Declare in the metadata at the end of a file that the statistics of floats follow the order
+/// of their type.
+///
+/// `parquet` declares the total order of IEEE 754, which many programs do not know: Polars
+/// before 1.43.2 cannot open such a file, and Arrow C++ does not use the statistics. They are
+/// right for both orders, because the order of the type has rules for zeros and NaN in them.
+fn order_floats_by_type(end: &mut [u8], leaves: usize) {
+    /// Each is the number of a variant, whose struct is empty, and the end of the union.
+    const TYPE_ORDER: [u8; 3] = [0x1c, 0, 0];
+    const TOTAL_ORDER: [u8; 3] = [0x2c, 0, 0];
+    /// The end of the metadata, its length and `PAR1`.
+    const AFTER: usize = 1 + 4 + 4;
+    let after = end.len().saturating_sub(AFTER);
+    let orders = &mut end[after.saturating_sub(3 * leaves)..after];
+    for order in orders.as_chunks_mut().0 {
+        if *order == TOTAL_ORDER {
+            *order = TYPE_ORDER;
+        }
+    }
 }
 
 fn unsupported(what: &str) -> ProtiumError {
@@ -125,12 +173,7 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
             .with_logical_type(annotation)
             .build()
     };
-    let integer = |bit_width, is_signed| {
-        Some(PqLogical::Integer {
-            bit_width,
-            is_signed,
-        })
-    };
+    let integer = |bit_width, is_signed| Some(PqLogical::integer(bit_width, is_signed));
     let required = Repetition::REQUIRED;
     match lt {
         LogicalType::Unknown { reason } => return Err(unsupported(reason)),
@@ -201,30 +244,22 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
         LogicalType::Utf8 => leaf(BYTE_ARRAY, Some(PqLogical::String)),
         LogicalType::Binary => leaf(BYTE_ARRAY, None),
         LogicalType::Date { .. } => leaf(INT32, Some(PqLogical::Date)),
-        LogicalType::Datetime { unit, timezone } => leaf(
-            INT64,
-            Some(PqLogical::Timestamp {
-                is_adjusted_to_u_t_c: timezone.is_some(),
-                unit: match unit {
-                    TimeUnit::Seconds | TimeUnit::Millis => PqTimeUnit::MILLIS,
-                    TimeUnit::Micros => PqTimeUnit::MICROS,
-                    TimeUnit::Nanos => PqTimeUnit::NANOS,
-                },
-            }),
-        ),
+        LogicalType::Datetime { unit, timezone } => {
+            let unit = match unit {
+                TimeUnit::Seconds | TimeUnit::Millis => PqTimeUnit::MILLIS,
+                TimeUnit::Micros => PqTimeUnit::MICROS,
+                TimeUnit::Nanos => PqTimeUnit::NANOS,
+            };
+            let is_utc = timezone.is_some();
+            leaf(INT64, Some(PqLogical::timestamp(is_utc, unit)))
+        }
         LogicalType::Time { unit } => {
             let (physical, unit) = match unit {
                 TimeUnit::Seconds | TimeUnit::Millis => (INT32, PqTimeUnit::MILLIS),
                 TimeUnit::Micros => (INT64, PqTimeUnit::MICROS),
                 TimeUnit::Nanos => (INT64, PqTimeUnit::NANOS),
             };
-            leaf(
-                physical,
-                Some(PqLogical::Time {
-                    is_adjusted_to_u_t_c: false,
-                    unit,
-                }),
-            )
+            leaf(physical, Some(PqLogical::time(false, unit)))
         }
         LogicalType::Duration { .. } => leaf(INT64, integer(64, true)),
         LogicalType::Uuid => PqType::primitive_type_builder(name, FIXED_LEN_BYTE_ARRAY)
@@ -244,7 +279,7 @@ fn parquet_field(name: &str, lt: &LogicalType, repetition: Repetition) -> Result
                 .with_precision(precision)
                 .with_scale(scale)
                 .with_repetition(repetition)
-                .with_logical_type(Some(PqLogical::Decimal { precision, scale }))
+                .with_logical_type(Some(PqLogical::decimal(scale, precision)))
                 .build()
         }
     }

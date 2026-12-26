@@ -518,7 +518,7 @@ fn sql_prints_the_message_of_an_error_once() {
         (
             "SELECT ID FROM t",
             "t.protium",
-            "No field named \"ID\". Valid fields are",
+            "No field named \"ID\". Did you mean 't.id'?\nValid fields are t.id, t.label.",
         ),
         ("SELECT id FROM cells", "t.protium", "cells' not found"),
         (
@@ -545,6 +545,205 @@ fn sql_prints_the_message_of_an_error_once() {
         assert!(!error.contains("ProtiumTableProvider"), "{error}");
         assert!(!error.contains("ParserError"), "{error}");
     }
+}
+
+/// Write `text` as `NAME.csv`, and convert it to `NAME.protium` with few rows per stripe.
+fn convert_csv(dir: &TempDir, name: &str, text: &str, stripe_rows: &str) {
+    fs::write(dir.path().join(name).with_extension("csv"), text).unwrap();
+    let [from, to] = ["csv", "protium"].map(|ending| format!("{name}.{ending}"));
+    let mut convert = protium_cmd();
+    convert.current_dir(dir).args(["convert", &from, "-o", &to]);
+    convert.args(["--stripe-rows", stripe_rows]);
+    convert.assert().success();
+}
+
+/// `tests/sql/session.rs` has more queries that need the session of the command.
+#[test]
+fn the_command_avoids_errors_of_datafusion() {
+    let dir = TempDir::new().unwrap();
+    convert_csv(&dir, "a", "k\n1\n2\n2\n", "2");
+    convert_csv(&dir, "b", "k\n2\n2\n3\n", "2");
+    let query = "SELECT sum(one) FROM (SELECT k, 1 AS one FROM a) a JOIN b ON a.k = b.k";
+    assert_eq!(number_from(&dir, query, &["a.protium", "b.protium"]), "4");
+}
+
+#[test]
+fn sum_of_no_rows_is_null() {
+    let dir = TempDir::new().unwrap();
+    copy_to_named(&write_id_file(0), &dir, "t.protium");
+    for value in ["id", "1", "one"] {
+        let query = format!("SELECT sum({value}) IS NULL FROM (SELECT id, 1 AS one FROM t)");
+        assert_eq!(number_from(&dir, &query, &["t.protium"]), "true", "{value}");
+    }
+}
+
+#[test]
+fn sets_have_one_nan_and_a_null_can_be_any_value() {
+    let dir = TempDir::new().unwrap();
+    convert_csv(&dir, "t", "f,k\nNaN,1\nNaN,1\n1.5,1\n1.5,\n", "2");
+    for (query, expected) in [
+        ("SELECT count(*) FROM (SELECT DISTINCT f, k FROM t)", "3"),
+        (
+            "SELECT count(*) FROM (SELECT f, k FROM t INTERSECT SELECT f, k FROM t)",
+            "3",
+        ),
+        (
+            "SELECT max(n) FROM (SELECT f, sum(DISTINCT k) AS n FROM t GROUP BY f)",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE f NOT IN (SELECT k FROM t)",
+            "0",
+        ),
+    ] {
+        assert_eq!(
+            number_from(&dir, query, &["t.protium"]),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+/// The guide has a table of queries with wrong results, and of what to write instead. Queries
+/// that a new version of DataFusion answers right must leave the guide.
+#[test]
+fn queries_of_the_guide_are_still_wrong() {
+    let dir = TempDir::new().unwrap();
+    let calls = "k,start,stop,price
+1,2026-01-01 00:00:00,2026-01-01 01:00:00,1234567.89
+2,2026-01-01 00:00:00,2026-01-09 00:00:00,1.10
+2,2026-01-02 00:00:00,2026-01-04 00:00:00,2.20
+";
+    let events = "k,ts
+2,2026-01-01 05:00:00
+2,2026-01-01 06:00:00
+3,2026-01-02 07:00:00
+";
+    convert_csv(&dir, "a", calls, "2");
+    convert_csv(&dir, "b", events, "2");
+    let rows = "row_number() OVER (PARTITION BY k)";
+    let joined = |k: &str| {
+        format!(
+            "(SELECT {k}, b.ts, b.ts::date AS day FROM (SELECT k FROM b GROUP BY k) u
+                JOIN b ON u.k = b.k GROUP BY {k}, b.ts, day)"
+        )
+    };
+    let (from_group, from_table) = (joined("u.k"), joined("b.k"));
+    for (wrong, instead, right) in [
+        (
+            "SELECT count(*) FROM a WHERE stop::timestamp - start::timestamp <= INTERVAL '3 days'",
+            "SELECT count(*) FROM a WHERE stop::timestamp <= start::timestamp + INTERVAL '3 days'",
+            "2",
+        ),
+        (
+            "SELECT count(k) FROM a FULL JOIN b USING (k)",
+            "SELECT count(coalesce(a.k, b.k)) FROM a FULL JOIN b ON a.k = b.k",
+            "6",
+        ),
+        (
+            "SELECT count(k) FROM (SELECT 1 AS k) x RIGHT JOIN b USING (k)",
+            "SELECT count(coalesce(x.k, b.k)) FROM (SELECT 1 AS k) x RIGHT JOIN b ON x.k = b.k",
+            "3",
+        ),
+        (
+            "SELECT count(*) FROM a WHERE price::decimal(12, 2) = 1234567.89",
+            "SELECT count(*) FROM a WHERE price::decimal(12, 2) = '1234567.89'",
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT start, (SELECT count(*) FROM b WHERE b.ts::date = a.start)
+                FROM (SELECT start::date AS start FROM a) a)",
+            "SELECT count(*) FROM (SELECT start, count(b.ts) FROM a
+                LEFT JOIN b ON b.ts::date = a.start::date GROUP BY a.k, start)",
+            "3",
+        ),
+        (
+            &format!("SELECT count(*) FROM (SELECT k, ts FROM {from_group} GROUP BY k, ts)"),
+            &format!("SELECT count(*) FROM (SELECT k, ts FROM {from_table} GROUP BY k, ts)"),
+            "3",
+        ),
+        (
+            &format!("SELECT min(n) FROM (SELECT count(*) OVER (ORDER BY k) AS n FROM {from_group})"),
+            &format!("SELECT min(n) FROM (SELECT count(*) OVER (ORDER BY k) AS n FROM {from_table})"),
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM (SELECT k FROM a EXCEPT ALL SELECT 2)",
+            &format!("SELECT count(*) FROM (SELECT k, {rows} FROM a EXCEPT SELECT 2, 1)"),
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM a TABLESAMPLE (0 PERCENT)",
+            "SELECT count(*) FROM a WHERE random() < 0",
+            "0",
+        ),
+    ] {
+        let answer = |query: &str| number_from(&dir, query, &["a.protium", "b.protium"]);
+        assert_eq!(answer(instead), right, "{instead}");
+        assert_ne!(answer(wrong), right, "remove it from docs/CLI.md: {wrong}");
+    }
+}
+
+/// A `COPY` that fails leaves the old file, or none, and nothing next to it.
+#[test]
+fn copy_replaces_a_file_only_with_a_complete_one() {
+    let dir = TempDir::new().unwrap();
+    // These characters have a meaning in patterns and in URLs.
+    let dir = dir.path().join("data [1] %41");
+    fs::create_dir(&dir).unwrap();
+    fs::copy(write_id_file(3).path(), dir.join("t.protium")).unwrap();
+    let copy = |divisor: &str, target: &str| {
+        let query = format!("COPY (SELECT 6/{divisor} AS q FROM t) TO '{target}'");
+        let mut command = protium_cmd();
+        command.current_dir(&dir).args(["sql", &query, "t.protium"]);
+        command.assert()
+    };
+    let url = format!("file:///{}/url.csv", dir.display()).replace('%', "%25");
+    for (target, name) in [
+        ("out.csv", "out.csv"),
+        ("out.json", "out.json"),
+        ("out.arrow", "out.arrow"),
+        ("a%20b#c.csv", "a%20b#c.csv"),
+        (&url, "url.csv"),
+    ] {
+        let path = dir.join(name);
+        copy("id", target).failure();
+        assert!(!path.exists(), "{name}");
+        fs::write(&path, "old").unwrap();
+        copy("id", target).failure();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old", "{name}");
+        copy("(id + 1)", target).success();
+        let new = fs::read(&path).unwrap();
+        match name {
+            _ if name.ends_with(".csv") => assert_eq!(new, b"q\n6\n3\n2\n", "{name}"),
+            _ if name.ends_with(".json") => {
+                assert_eq!(new, b"{\"q\":6}\n{\"q\":3}\n{\"q\":2}\n", "{name}");
+            }
+            _ => assert!(new.starts_with(b"ARROW1"), "{name}"),
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{name}");
+    }
+
+    // Without rows, there is still a file.
+    let mut command = protium_cmd();
+    let query = "COPY (SELECT id FROM t WHERE id > 5) TO 'none.csv'";
+    command.current_dir(&dir).args(["sql", query, "t.protium"]);
+    command.assert().success();
+    assert_eq!(fs::read_to_string(dir.join("none.csv")).unwrap(), "id\n");
+
+    let mut permissions = fs::metadata(dir.join("none.csv")).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(dir.join("none.csv"), permissions).unwrap();
+    let error = copy("(id + 1)", "none.csv").failure();
+    error.stderr(predicate::str::contains("none.csv': Permission denied"));
+    assert_eq!(fs::read_to_string(dir.join("none.csv")).unwrap(), "id\n");
+
+    // Everything else is a directory, which gets new files.
+    for _ in 0..2 {
+        copy("(id + 1)", "several.csv/").success();
+    }
+    assert_eq!(fs::read_dir(dir.join("several.csv")).unwrap().count(), 2);
 }
 
 /// A query can read several files.

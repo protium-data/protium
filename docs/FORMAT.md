@@ -318,7 +318,8 @@ all `i` from 0 to the number of hash functions - 1. Here `h1` is the hash of the
 is the hash of the 8 bytes of `h1`, and the sum and the product wrap at 2^64. What is hashed:
 numbers little-endian in the size of their type, but `f16` as `f32`; dates, times and
 durations as the `i32` or `i64` of their leaf; the bytes of `utf8` and `binary`; UUIDs as
-they are stored. NaN and infinite values are not in a filter.
+they are stored. NaN and infinite values are not in a filter. The two zeros of floats have
+different hashes, so whoever looks for a zero must look for both.
 
 ```text
 hash(bytes):                                  all arithmetic wraps at 2^64

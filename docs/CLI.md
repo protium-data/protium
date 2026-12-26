@@ -32,9 +32,9 @@ The tests of the project run the examples of this guide, so they show what the p
 cargo install protium --locked --features cli,datafusion
 ```
 
-This builds the program from its source code. It needs [Rust](https://rustup.rs) 1.88 or later, and
-takes a few minutes. Without `datafusion` there is no `protium sql`, and the program is much
-smaller. In a clone of the repository, write `--path .` instead of `protium`.
+This builds the program from its source code. It needs [Rust](https://rustup.rs) 1.95 or later, and
+takes a few minutes. Without `datafusion` there is no `protium sql`, the program is much smaller,
+and Rust 1.88 is enough. In a clone of the repository, write `--path .` instead of `protium`.
 
 ### Faster builds for x86-64
 
@@ -455,7 +455,8 @@ another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`.
 
 - Write the names of files and columns exactly as they are, with capital and small letters.
 - Put a name in double quotes if it starts with a digit, has other characters than letters, digits
-  and `_`, or is a word of SQL such as `user`. Without them, `5g_rsrp` is the number 5 in every row.
+  and `_`, or is a word of SQL such as `interval`. Without them, `5g_rsrp` is the number 5 in every
+  row.
   The shell must not remove them: `protium sql 'SELECT "5g_rsrp" FROM cells' cells.protium`.
 - Without `ORDER BY`, the rows come in any order.
 - `DESCRIBE events` lists the columns and their types.
@@ -465,13 +466,11 @@ another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`.
   `unnest(tags)` gives a row per element.
 - Binary columns are shown as hexadecimal digits. Some Parquet files have their texts in such
   columns; `CAST(url AS VARCHAR)` shows them.
-- Compare a UUID with `arrow_cast(X'…', 'FixedSizeBinary(16)')`, with its 32 digits between the
-  quotes. A text is an error.
+- Compare a UUID with `X'…'`, with its 32 digits between the quotes. A text is an error.
 
-The SQL comes from [Apache DataFusion](https://datafusion.apache.org/user-guide/sql/), version 47:
-joins, subqueries, `WITH`, window functions and about 280 functions. Some newer things in its
-documentation do not work yet, such as `FILTER (WHERE …)` and `QUALIFY`. No query changes the
-rows of a table; only `COPY` writes a file.
+The SQL comes from [Apache DataFusion](https://datafusion.apache.org/user-guide/sql/), version 56:
+joins, subqueries, `WITH`, window functions and more than 200 functions. Its documentation can
+describe a newer version. No query changes the rows of a table; only `COPY` writes a file.
 
 ### Write the result to a file
 
@@ -488,10 +487,10 @@ ts,amount
 2026-01-02T09:31:10Z,7.0
 ```
 
-The ending of the name says the format: `.csv`, `.json` or `.arrow`. An older file is overwritten.
-Use this for large results, because a result on the screen is first collected in memory. For a
-`.protium` file, write CSV and convert it. To get whole columns with their types, use
-[`slice`](#slice).
+The ending of the name says the format: `.csv`, `.json` or `.arrow`. An older file is replaced when
+the new one is complete. Use this for large results, because a result on the screen is first
+collected in memory. For a `.protium` file, write CSV and convert it. To get whole columns with their
+types, use [`slice`](#slice).
 
 ### Why queries are fast
 
@@ -518,14 +517,30 @@ stripes=1/3
 
 | These conditions can skip stripes | These cannot |
 |---|---|
-| `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (…)` | `<>`, `NOT IN` |
+| `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN (…)` | `<>`, `NOT IN`, unless a stripe has no other values |
 | `LIKE 'abc%'`, `starts_with(name, 'abc')` | `LIKE '%abc'`, `ILIKE` |
 | `IS NULL`, `IS NOT NULL` | `coalesce(name, …) = …` |
-| whole numbers for a column of them: `cell > 9` | anything else: `cell > 9.5`, `cell > '9'` |
-| `ts >= '2026-01-02' AND ts < '2026-01-03'` | a function of the column: `date_trunc('day', ts) = …`, `ts::date = …` |
+| numbers of any type: `cell > 9`, `cell > 9.5`, `cell > '9'` | calculations: `cell + 1 = 10`, `abs(cell) = 9` |
+| `ts >= '2026-01-02' AND ts < '2026-01-03'`, and for times `ts::date = …` and `date_trunc('day', ts) = …` | `ts::date = …` and `date_trunc('day', ts) = …` if `ts` is a text |
 | `AND`, `OR` and `NOT` of these | fields of a struct, elements of a list |
 
 A query uses all CPUs. On Linux, `taskset -c 0-3 protium sql …` limits it to four.
+
+### Queries with wrong results
+
+DataFusion 56 has errors. It answers some queries wrongly, without a message:
+
+| Query | What is wrong | Write instead |
+|---|---|---|
+| `stop - start <= INTERVAL '3 days'` | Finds longer times too | `stop <= start + INTERVAL '3 days'`, or `INTERVAL '72 hours'` |
+| `a FULL JOIN b USING (k)`, `a RIGHT JOIN b USING (k)` | `k` is null in the rows that only `b` has | `ON a.k = b.k`, and `coalesce(a.k, b.k)` for `k` |
+| `price = 1234567.89`, if `price` is a decimal | A number with seven or more digits before the point is rounded, so the row is not found | `price = '1234567.89'` |
+| `(SELECT count(*) FROM b WHERE b.ts::date = a.day)` for every row of `a` | Several rows for one row of `a`, if the column of `b` is converted | `LEFT JOIN b ON …` with `GROUP BY` |
+| `GROUP BY u.k, b.ts`, if `u` is the result of `GROUP BY k` and joined with `b` | If the result is grouped again, groups are missing. `count(*) OVER (ORDER BY k)` is too small | `b.k` instead of `u.k` |
+| `INTERSECT ALL`, `EXCEPT ALL` | The number of equal rows | No `ALL`, and `row_number() OVER (PARTITION BY k)` as one more column |
+| `FROM a TABLESAMPLE (10 PERCENT)` | Reads all rows | `FROM a WHERE random() < 0.1` |
+
+DataFusion has [a list of further ones](https://github.com/apache/datafusion/issues/28354).
 
 ## stats
 

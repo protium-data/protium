@@ -9,7 +9,7 @@ use protium::schema::encodings::default_encodings;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, DateUnit,
     FieldSpec, LogicalColumn, LogicalType, MinMaxValue, ProtiumError, ProtiumReader, ProtiumWriter,
-    Schema, TimeUnit, filter_might_contain_mmv,
+    Schema, TimeUnit, f16, filter_might_contain_mmv,
 };
 
 const STRIPES: i64 = 3;
@@ -178,6 +178,48 @@ fn bloom_filters_separate_stripes() {
     // Sized for 1 %.
     let rate = false_positives as f64 / (ROWS * STRIPES * (STRIPES - 1)) as f64;
     assert!(rate < 0.02, "false-positive rate {rate}");
+}
+
+/// `0.0 = -0.0` is true, but their bytes are not the same.
+#[test]
+fn both_zeros_are_found() {
+    fn filter_of(zero: f32, others: u16, data_type: DataType) -> ContainmentFilter {
+        let values = (1..=others).flat_map(|v| [f32::from(v); 20]);
+        let values = std::iter::once(zero).chain(values);
+        let values = match data_type {
+            DataType::F16 => ColumnData::F16(values.map(f16::from_f32).collect()),
+            DataType::F32 => ColumnData::F32(values.collect()),
+            _ => ColumnData::F64(values.map(f64::from).collect()),
+        };
+        let lt = LogicalType::Primitive { data_type };
+        let encodings = protium::schema::encodings::default_encodings(&lt);
+        let schema = Schema::new(vec![ColumnSpec::new("x", lt, encodings)]);
+        let mut w = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &CoderRegistry::default())
+            .unwrap()
+            .with_bloom_filters(&["x"])
+            .unwrap();
+        w.write_column("x", LogicalColumn::Primitive(values))
+            .unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        filter(&mut open(&bytes), 0, "x").unwrap()
+    }
+    for zero in [0.0, -0.0] {
+        for (data_type, value) in [
+            (DataType::F16, MinMaxValue::F16 as fn(f32) -> MinMaxValue),
+            (DataType::F32, MinMaxValue::F32),
+            (DataType::F64, |x| MinMaxValue::F64(x.into())),
+        ] {
+            let set = filter_of(zero, 10, data_type);
+            let bloom = filter_of(zero, 300, data_type);
+            assert!(matches!(set, ContainmentFilter::DistinctSet(_)));
+            assert!(matches!(bloom, ContainmentFilter::Bloom { .. }));
+            for filter in [&set, &bloom] {
+                assert!(filter_might_contain_mmv(filter, &value(0.0)));
+                assert!(filter_might_contain_mmv(filter, &value(-0.0)));
+                assert!(!filter_might_contain_mmv(filter, &value(-1.0)));
+            }
+        }
+    }
 }
 
 #[test]
