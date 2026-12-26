@@ -32,7 +32,8 @@ use anyhow::{Context, bail};
 use protium::catalog::{Catalog, schema_hash};
 use protium::schema::asn1::BerDecoder;
 use protium::{
-    CoderRegistry, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumWriter, Schema,
+    CoderRegistry, ColumnData, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumWriter,
+    Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -673,8 +674,39 @@ fn export_protium(
         Ok(())
     })?;
 
+    if matches!(to_fmt, Fmt::Csv | Fmt::Json) {
+        let is_json = to_fmt == Fmt::Json;
+        let names = schema.columns.iter().map(|spec| spec.name.as_str());
+        let names = names.filter(|&name| columns.get(name).is_some_and(|c| loses_nan(c, is_json)));
+        let names: Vec<&str> = names.collect();
+        if !names.is_empty() {
+            eprintln!(
+                "warning: null instead of NaN and infinity, which JSON does not have: {}",
+                names.join(", ")
+            );
+        }
+    }
     eprintln!("wrote '{}'", output.display());
     Ok(())
+}
+
+/// Whether `column` has NaN or infinity in a place where the output has JSON: everywhere if
+/// `is_json`, otherwise in the lists, maps and unions of a CSV file.
+fn loses_nan(column: &LogicalColumn, is_json: bool) -> bool {
+    use LogicalColumn as C;
+    let any = |columns: &[(String, C)], is_json| columns.iter().any(|(_, c)| loses_nan(c, is_json));
+    match column {
+        C::Primitive(ColumnData::F16(v)) => is_json && v.iter().any(|x| !x.is_finite()),
+        C::Primitive(ColumnData::F32(v)) => is_json && v.iter().any(|x| !x.is_finite()),
+        C::Primitive(ColumnData::F64(v)) => is_json && v.iter().any(|x| !x.is_finite()),
+        C::Nullable { value, .. } => loses_nan(value, is_json),
+        C::Dictionary { dictionary, .. } => loses_nan(dictionary, is_json),
+        C::Struct { fields } => any(fields, is_json),
+        C::List { values, .. } => loses_nan(values, true),
+        C::Map { keys, values, .. } => loses_nan(keys, true) || loses_nan(values, true),
+        C::Union { variants, .. } => any(variants, true),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -251,6 +251,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   0.10000000149011612 for 0.1.
 - Exports to CSV and JSON wrote a `Z` at the end of every `Datetime`, which means UTC. Only
   those with a time zone have it now. The others are the time on a local clock.
+- NaN and infinity become `null` in JSON, which does not have them. `protium convert` says in
+  which columns this happens.
 - The errors for an empty file, a file that is cut off and a pipe say so. For damaged data they
   no longer call the name of a column or of a part of the file a coder.
 - After `ProtiumWriter::write_column` had refused a column, all other columns needed as many

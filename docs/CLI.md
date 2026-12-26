@@ -180,7 +180,7 @@ Whole numbers, fractions, texts, `true` and `false` are the same everywhere. The
 | `Decimal` | `1.10` | the same, as text | decimal | `decimal` |
 | `Uuid` | text | text | UUID | `uuid` |
 | `Binary` | hexadecimal digits | hexadecimal digits | bytes | `bytes` |
-| NaN, infinity | `NaN`, `inf` | `null` | the same | the same |
+| NaN, infinity | `NaN`, `inf`; in JSON text `null` | `null`, with a warning | the same | the same |
 | `Struct` | a column per field | object | group | `record` |
 | `List`, `Map` | JSON text | array, object | list, map | `array`, `map` (keys must be text) |
 | `Union` | JSON text such as `{"int":1}` | object such as `{"int":1}` | a struct with a field per kind, one of them set | union |

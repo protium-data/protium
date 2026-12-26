@@ -306,6 +306,67 @@ fn stdout_keeps_what_others_wrote() {
     }
 }
 
+/// JSON has no NaN and no infinity, but CSV has them outside of lists, maps and unions.
+#[test]
+fn a_warning_names_the_columns_that_lose_nan() {
+    use protium::schema::encodings::default_encodings;
+    use protium::{ColumnData, ColumnSpec, LogicalColumn, LogicalType};
+
+    let floats = |values: [f64; 2]| LogicalColumn::Primitive(ColumnData::F64(values.into()));
+    let float = LogicalType::Primitive {
+        data_type: protium::DataType::F64,
+    };
+    let list = LogicalType::List {
+        inner: Box::new(float.clone()),
+    };
+    let lists = |values| LogicalColumn::List {
+        offsets: vec![0, 2],
+        values: Box::new(floats(values)),
+    };
+    let columns = [
+        ("whole", float.clone(), floats([1.0, 2.0])),
+        ("nan", float.clone(), floats([1.0, f64::NAN])),
+        ("inf", float, floats([f64::NEG_INFINITY, 2.0])),
+        ("list", list.clone(), lists([1.0, 2.0])),
+        ("nans", list, lists([1.0, f64::NAN])),
+    ];
+    // Two rows, but one in the lists.
+    let (flat, nested) = columns.split_at(3);
+    let dir = TempDir::new().unwrap();
+    for (columns, format, warning) in [
+        (flat, "json", Some("nan, inf")),
+        (flat, "csv", None),
+        (flat, "parquet", None),
+        (nested, "json", Some("nans")),
+        (nested, "csv", Some("nans")),
+        (nested, "avro", None),
+    ] {
+        let specs = columns.iter();
+        let specs =
+            specs.map(|(name, lt, _)| ColumnSpec::new(*name, lt.clone(), default_encodings(lt)));
+        let path = dir.path().join("in.protium");
+        let file = fs::File::create(&path).unwrap();
+        let schema = protium::Schema::new(specs.collect());
+        let registry = protium::CoderRegistry::default();
+        let mut writer = protium::ProtiumWriter::new(file, schema, &registry).unwrap();
+        for (name, _, column) in columns {
+            writer.write_column(name, column.clone()).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let out = dir.path().join("out").with_extension(format);
+        let mut convert = protium_cmd();
+        let ran = convert.arg("convert").arg(&path).arg("-o").arg(&out);
+        let warning = warning.map_or(String::new(), |names| {
+            format!(
+                "warning: null instead of NaN and infinity, which JSON does not have: {names}\n"
+            )
+        });
+        let wrote = format!("{warning}wrote '{}'\n", out.display());
+        ran.assert().success().stderr(wrote);
+    }
+}
+
 /// A pipe cannot be read a second time to find other types.
 #[test]
 fn data_with_a_schema_go_from_a_pipe_to_stdout() {
