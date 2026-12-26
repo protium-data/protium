@@ -8,8 +8,10 @@ mod pushdown;
 mod pushdown_equality;
 mod queries;
 mod random_queries;
+mod refused;
 mod session;
 mod statistics;
+mod subqueries;
 #[path = "../common/table.rs"]
 #[allow(dead_code)]
 mod table;

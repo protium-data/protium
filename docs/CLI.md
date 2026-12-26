@@ -535,7 +535,6 @@ DataFusion 56 has errors. It answers some queries wrongly, without a message:
 | `stop - start <= INTERVAL '3 days'` | Finds longer times too | `stop <= start + INTERVAL '3 days'`, or `INTERVAL '72 hours'` |
 | `a FULL JOIN b USING (k)`, `a RIGHT JOIN b USING (k)` | `k` is null in the rows that only `b` has | `ON a.k = b.k`, and `coalesce(a.k, b.k)` for `k` |
 | `price = 1234567.89`, if `price` is a decimal | A number with seven or more digits before the point is rounded, so the row is not found | `price = '1234567.89'` |
-| `(SELECT count(*) FROM b WHERE b.ts::date = a.day)` for every row of `a` | Several rows for one row of `a`, if the column of `b` is converted | `LEFT JOIN b ON …` with `GROUP BY` |
 | `SELECT u.k, b.ts … GROUP BY u.k, b.ts \|> AGGREGATE … GROUP BY k, ts`, if `u` is the result of `GROUP BY k` and joined with `b` | Groups are missing | `SELECT * FROM (SELECT … GROUP BY u.k, b.ts) \|> AGGREGATE …` |
 | `INTERSECT ALL`, `EXCEPT ALL` | The number of equal rows | No `ALL`, and `row_number() OVER (PARTITION BY k)` as one more column |
 | `FROM a TABLESAMPLE (10 PERCENT)` | Reads all rows | `FROM a WHERE random() < 0.1` |

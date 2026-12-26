@@ -54,8 +54,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `LogicalColumn::validate`, which tells whether a file can have the column.
 - `LogicalColumn::empty` and `ColumnData::empty`: columns of any type without rows.
 - `Catalog::open_existing`, which does not create the directory.
-- `protium::sql::session_context`, the session of `protium sql`, which avoids some errors of
-  DataFusion 56.
+- `protium::sql::session_context`, the session of `protium sql`, which avoids errors of DataFusion
+  56. It also runs queries that DataFusion alone refuses: with `IN (SELECT count(*) …)`, with
+  several tables in a subquery that uses columns from outside, and all those for which one of its
+  optimizations fails.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.

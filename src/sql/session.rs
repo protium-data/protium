@@ -3,8 +3,11 @@
 //! `tests/sql/session.rs` has queries for each of them. It fails as soon as DataFusion answers them
 //! right, so that the code for this error can go.
 
+mod correlated;
 mod keys;
 mod order;
+mod refused;
+mod totals;
 
 use std::sync::Arc;
 
@@ -20,7 +23,14 @@ use ::datafusion::physical_optimizer::optimizer::{
     ConfigOnlyContext, PhysicalOptimizer, PhysicalOptimizerContext,
 };
 use ::datafusion::physical_plan::ExecutionPlan;
+use ::datafusion::physical_plan::aggregates::AggregateExec;
 use ::datafusion::prelude::{SessionConfig, SessionContext};
+
+use self::correlated::Decorrelate;
+use self::keys::{RightKeys, WithRightKeys};
+use self::order::HideMovedKeys;
+use self::refused::{KeepOnError, SecondTry};
+use self::totals::CompareTotals;
 
 /// A session with this configuration in which DataFusion 56 gives fewer wrong answers. It avoids
 /// these errors:
@@ -40,6 +50,10 @@ use ::datafusion::prelude::{SessionConfig, SessionContext};
 /// - `GROUP BY` with `ORDER BY` and `LIMIT` returns the wrong groups if a number is `NaN`.
 /// - The sum of a constant column after a join is the one from before the join. See
 ///   <https://github.com/apache/datafusion/pull/28730>.
+/// - An aggregate with `FILTER` over the result of another aggregate returns that result. See
+///   <https://github.com/apache/datafusion/pull/27307>.
+/// - Subqueries that use columns from outside take another column with the same name, and forget
+///   conditions after `HAVING`. See <https://github.com/apache/datafusion/issues/28751>.
 ///
 /// For this it turns off the options `optimizer.enable_window_limits` and
 /// `optimizer.enable_topk_aggregation`, and changes the rules of the optimizer. Rules that you add
@@ -55,18 +69,32 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
-        .with_relation_planners(vec![Arc::new(keys::RightKeys)])
+        .with_relation_planners(vec![Arc::new(RightKeys)])
         .with_analyzer_rules(keys::analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())
+        .with_query_planner(Arc::new(SecondTry))
         .build();
     SessionContext::new_with_state(state)
 }
 
 fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let mut rules = Optimizer::new().rules;
+    // `= ANY` and the like have to be `EXISTS` before, and `EXISTS` not a join yet.
+    let decorrelation = |rule: &Arc<dyn OptimizerRule + Send + Sync>| {
+        rule.name() == "decorrelate_predicate_subquery"
+    };
+    if let Some(position) = rules.iter().position(decorrelation) {
+        rules.insert(position, Arc::new(CompareTotals));
+    }
     for rule in &mut rules {
         let is_wrong_for = match rule.name() {
+            "decorrelate_lateral_join"
+            | "decorrelate_predicate_subquery"
+            | "scalar_subquery_to_join" => {
+                *rule = Arc::new(Decorrelate(Arc::clone(rule)));
+                continue;
+            }
             "eliminate_cross_join" => has_inner_join_with_equal_nulls,
             "extract_equijoin_predicate" => is_join_with_equal_nulls,
             "push_down_filter" => is_condition_on_total,
@@ -74,7 +102,11 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             | "eliminate_join"
             | "optimize_projections"
             | "replace_distinct_aggregate" => {
-                *rule = Arc::new(keys::WithRightKeys(Arc::clone(rule)));
+                *rule = Arc::new(WithRightKeys(Arc::clone(rule)));
+                continue;
+            }
+            "single_distinct_aggregation_to_group_by" => {
+                *rule = Arc::new(KeepOnError(Arc::clone(rule)));
                 continue;
             }
             _ => continue,
@@ -165,7 +197,7 @@ fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let mut rules = PhysicalOptimizer::new().rules;
     for rule in &mut rules {
         if rule.name() == "aggregate_statistics" {
-            *rule = Arc::new(NotAboveJoins(Arc::clone(rule)));
+            *rule = Arc::new(OwnStatistics(Arc::clone(rule)));
         }
     }
     // This rule leaves out sorts.
@@ -173,16 +205,19 @@ fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         .iter()
         .position(|rule| rule.name() == "EnsureRequirements")
     {
-        rules.insert(place, Arc::new(order::HideMovedKeys));
+        rules.insert(place, Arc::new(HideMovedKeys));
     }
     rules
 }
 
-/// Applies a rule to the parts of a plan that have no join in them.
+/// Answers an aggregate from statistics only if they are its own.
+///
+/// DataFusion takes the statistics of the input of a join for those of its result, and the answer
+/// of the next aggregate without `FILTER` for the one of an aggregate with it.
 #[derive(Debug)]
-struct NotAboveJoins(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+struct OwnStatistics(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
-impl PhysicalOptimizerRule for NotAboveJoins {
+impl PhysicalOptimizerRule for OwnStatistics {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -196,7 +231,12 @@ impl PhysicalOptimizerRule for NotAboveJoins {
         plan: Arc<dyn ExecutionPlan>,
         context: &dyn PhysicalOptimizerContext,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !plan.exists(|part| Ok(part.name().ends_with("JoinExec")))? {
+        let is_misleading = |part: &Arc<dyn ExecutionPlan>| {
+            let aggregate = part.downcast_ref::<AggregateExec>();
+            part.name().ends_with("JoinExec")
+                || aggregate.is_some_and(|it| it.filter_expr().iter().any(Option::is_some))
+        };
+        if !plan.exists(|part| Ok(is_misleading(part)))? {
             return self.0.optimize_with_context(plan, context);
         }
         let plan = plan.map_children(|child| {

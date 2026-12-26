@@ -181,6 +181,24 @@ async fn sums_of_a_constant_count_the_rows_after_a_join() {
     .await;
 }
 
+#[tokio::test]
+async fn aggregates_with_a_filter_have_an_answer_of_their_own() {
+    check(
+        &["CREATE TABLE t(x INT) AS VALUES (1), (2), (3), (4), (NULL), (2)"],
+        &[
+            (
+                "SELECT sum(n) FILTER (WHERE n < 3) FROM (SELECT count(*) AS n FROM t)",
+                &["null"],
+            ),
+            (
+                "SELECT max(n) FILTER (WHERE n < 3) FROM (SELECT count(*) AS n FROM t)",
+                &["null"],
+            ),
+        ],
+    )
+    .await;
+}
+
 /// The errors are rare. All other queries have to be as fast as with DataFusion alone.
 #[tokio::test]
 async fn other_queries_have_the_plan_of_datafusion() {

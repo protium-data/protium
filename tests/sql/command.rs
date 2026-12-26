@@ -653,13 +653,6 @@ fn queries_of_the_guide_are_still_wrong() {
             "1",
         ),
         (
-            "SELECT count(*) FROM (SELECT start, (SELECT count(*) FROM b WHERE b.ts::date = a.start)
-                FROM (SELECT start::date AS start FROM a) a)",
-            "SELECT count(*) FROM (SELECT start, count(b.ts) FROM a
-                LEFT JOIN b ON b.ts::date = a.start::date GROUP BY a.k, start)",
-            "3",
-        ),
-        (
             &format!("{grouped} {count}"),
             &format!("SELECT * FROM ({grouped}) {count}"),
             "3",
