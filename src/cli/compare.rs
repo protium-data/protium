@@ -6,6 +6,8 @@ use anyhow::Context;
 use protium::CoderRegistry;
 use protium::optimizer::{Optimizer, measure_encoding, reshape_to_schema_type};
 
+use super::stdout::print;
+
 /// Run the `compare` subcommand.
 ///
 /// Loads the input data, runs [`Optimizer`] with each requested terminal codec,
@@ -80,20 +82,21 @@ pub fn run(input: &Path, codecs: &[String], delimiter: u8) -> anyhow::Result<()>
     }
 
     // Print Markdown table.
-    println!("| Codec  | Encoded bytes | Ratio vs raw |");
-    println!("|--------|--------------|--------------|");
-    for row in &rows {
-        let ratio = if row.encoded == 0 {
-            f64::INFINITY
-        } else {
-            raw_size as f64 / row.encoded as f64
-        };
-        println!(
-            "| {:<6} | {:>12} | {:>10.2}× |",
-            row.codec, row.encoded, ratio
-        );
-    }
-    println!();
-    println!("Raw size: {} bytes", raw_size);
-    Ok(())
+    print(|out| {
+        writeln!(out, "| Codec  | Encoded bytes | Ratio vs raw |")?;
+        writeln!(out, "|--------|--------------|--------------|")?;
+        for row in &rows {
+            let ratio = if row.encoded == 0 {
+                f64::INFINITY
+            } else {
+                raw_size as f64 / row.encoded as f64
+            };
+            writeln!(
+                out,
+                "| {:<6} | {:>12} | {:>10.2}× |",
+                row.codec, row.encoded, ratio
+            )?;
+        }
+        writeln!(out, "\nRaw size: {raw_size} bytes")
+    })
 }

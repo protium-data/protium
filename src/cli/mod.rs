@@ -15,5 +15,6 @@ pub mod split;
 #[cfg(feature = "datafusion")]
 pub mod sql;
 pub mod stats;
+pub mod stdout;
 pub mod verify;
 pub mod widen;

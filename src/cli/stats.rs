@@ -10,11 +10,14 @@
 //! instant even for very large files.
 
 use std::fs::File;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Context;
 use protium::catalog::Catalog;
 use protium::{CoderRegistry, LogicalColumn, LogicalType, MinMaxValue, ProtiumReader};
+
+use super::stdout::print;
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -73,8 +76,11 @@ pub fn run(
     });
 
     if meta.row_count == 0 || meta.stripe_count == 0 {
-        print_empty(&meta, as_json)?;
-        return Ok(());
+        return if as_json {
+            print_json(&meta, &[])
+        } else {
+            print(|out| write_empty(out, &meta))
+        };
     }
 
     // Build per-column stats table (initially with Skipped min/max).
@@ -119,11 +125,10 @@ pub fn run(
 
     // Render output.
     if as_json {
-        print_json(&meta, &col_stats)?;
+        print_json(&meta, &col_stats)
     } else {
-        print_markdown(&meta, &col_stats);
+        print(|out| write_markdown(out, &meta, &col_stats))
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -661,83 +666,76 @@ fn min_max_column_data(data: &protium::ColumnData) -> (StatValue, StatValue) {
 // Rendering — empty-file case
 // ---------------------------------------------------------------------------
 
-fn print_empty(meta: &FileMeta, as_json: bool) -> anyhow::Result<()> {
-    if as_json {
-        let out = serde_json::json!({
-            "file": meta.path,
-            "format": meta.format_version,
-            "written_by": meta.written_by,
-            "size_bytes": meta.size_bytes(),
-            "schema_header_bytes": meta.header_bytes(),
-            "body_bytes": meta.body_bytes(),
-            "bloom_filter_bytes": meta.bloom_filter_bytes,
-            "shared_bytes": meta.shared_bytes,
-            "group_bytes": meta.group_bytes,
-            "column_groups": groups_to_json(meta),
-            "footer_bytes": meta.footer_bytes(),
-            "stripes": meta.stripe_count,
-            "rows": meta.row_count,
-            "columns": []
-        });
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        println!("File:     {}", meta.path);
-        println!("Format:   {}", meta.format_version);
-        println!("Writer:   {}", meta.written_by);
-        println!("Size:     {}", fmt_bytes(meta.size_bytes()));
-        println!("  Schema header: {}", fmt_bytes(meta.header_bytes()));
-        println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
-        if meta.bloom_filter_bytes > 0 {
-            println!("  Bloom filters: {}", fmt_bytes(meta.bloom_filter_bytes));
-        }
-        println!("  Footer:        {}", fmt_bytes(meta.footer_bytes()));
-        println!("Stripes:  {}", meta.stripe_count);
-        println!("Rows:     {}", fmt_number(meta.row_count));
-        println!();
-        println!("0 rows; no per-column stats.");
+fn write_empty(out: &mut dyn Write, meta: &FileMeta) -> io::Result<()> {
+    writeln!(out, "File:     {}", meta.path)?;
+    writeln!(out, "Format:   {}", meta.format_version)?;
+    writeln!(out, "Writer:   {}", meta.written_by)?;
+    writeln!(out, "Size:     {}", fmt_bytes(meta.size_bytes()))?;
+    writeln!(out, "  Schema header: {}", fmt_bytes(meta.header_bytes()))?;
+    writeln!(out, "  Body:          {}", fmt_bytes(meta.body_bytes()))?;
+    if meta.bloom_filter_bytes > 0 {
+        writeln!(
+            out,
+            "  Bloom filters: {}",
+            fmt_bytes(meta.bloom_filter_bytes)
+        )?;
     }
-    Ok(())
+    writeln!(out, "  Footer:        {}", fmt_bytes(meta.footer_bytes()))?;
+    writeln!(out, "Stripes:  {}", meta.stripe_count)?;
+    writeln!(out, "Rows:     {}", fmt_number(meta.row_count))?;
+    writeln!(out, "\n0 rows; no per-column stats.")
 }
 
 // ---------------------------------------------------------------------------
 // Rendering — markdown
 // ---------------------------------------------------------------------------
 
-fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
-    println!("File:     {}", meta.path);
-    println!("Format:   {}", meta.format_version);
-    println!("Writer:   {}", meta.written_by);
-    println!("Size:     {} total", fmt_bytes(meta.size_bytes()));
-    println!("  Schema header: {}", fmt_bytes(meta.header_bytes()));
-    println!("  Body:          {}", fmt_bytes(meta.body_bytes()));
+fn write_markdown(
+    out: &mut dyn Write,
+    meta: &FileMeta,
+    col_stats: &[ColumnStats],
+) -> io::Result<()> {
+    writeln!(out, "File:     {}", meta.path)?;
+    writeln!(out, "Format:   {}", meta.format_version)?;
+    writeln!(out, "Writer:   {}", meta.written_by)?;
+    writeln!(out, "Size:     {} total", fmt_bytes(meta.size_bytes()))?;
+    writeln!(out, "  Schema header: {}", fmt_bytes(meta.header_bytes()))?;
+    writeln!(out, "  Body:          {}", fmt_bytes(meta.body_bytes()))?;
     if meta.bloom_filter_bytes > 0 {
-        println!("  Bloom filters: {}", fmt_bytes(meta.bloom_filter_bytes));
+        writeln!(
+            out,
+            "  Bloom filters: {}",
+            fmt_bytes(meta.bloom_filter_bytes)
+        )?;
     }
     if meta.shared_bytes > 0 {
-        println!(
+        writeln!(
+            out,
             "  Shared:        {} counted for several columns or stripes, stored once",
             fmt_bytes(meta.shared_bytes)
-        );
+        )?;
     }
-    println!("  Footer:        {}", fmt_bytes(meta.footer_bytes()));
-    println!("Stripes:  {}", meta.stripe_count);
+    writeln!(out, "  Footer:        {}", fmt_bytes(meta.footer_bytes()))?;
+    writeln!(out, "Stripes:  {}", meta.stripe_count)?;
     for (columns, stripes) in &meta.groups {
-        println!(
+        writeln!(
+            out,
             "Group:    {} (in {stripes} of {} stripes)",
             columns.join(", "),
             meta.stripe_count
-        );
+        )?;
     }
     if !meta.groups.is_empty() {
-        println!(
+        writeln!(
+            out,
             "          {} for row numbers, not counted for any column below",
             fmt_bytes(meta.group_bytes)
-        );
+        )?;
     }
-    println!("Rows:     {}", fmt_number(meta.row_count));
-    println!();
-    println!("Per-column statistics:");
-    println!();
+    writeln!(out, "Rows:     {}", fmt_number(meta.row_count))?;
+    writeln!(out)?;
+    writeln!(out, "Per-column statistics:")?;
+    writeln!(out)?;
 
     let total_body = meta.body_bytes();
 
@@ -786,7 +784,8 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
         .max(max_header.len());
 
     // Header row.
-    println!(
+    writeln!(
+        out,
         "| {name:<name_w$} | {type_:<type_w$} | {bytes:>bytes_w$} | {pct:>pct_w$} | {min:<min_w$} | {max:<max_w$} |",
         name = "Column",
         type_ = "Type",
@@ -794,9 +793,10 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
         pct = pct_header,
         min = min_header,
         max = max_header,
-    );
+    )?;
     // Separator row.
-    println!(
+    writeln!(
+        out,
         "|{:-<nw$}|{:-<tw$}|{:-<bw$}|{:-<pw$}|{:-<mnw$}|{:-<mxw$}|",
         "",
         "",
@@ -810,10 +810,11 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
         pw = pct_w + 2,
         mnw = min_w + 2,
         mxw = max_w + 2,
-    );
+    )?;
 
     for c in col_stats {
-        println!(
+        writeln!(
+            out,
             "| {name:<name_w$} | {type_:<type_w$} | {bytes:>bytes_w$} | {pct:>pct_w$} | {min:<min_w$} | {max:<max_w$} |",
             name = c.name,
             type_ = c.type_str,
@@ -821,8 +822,9 @@ fn print_markdown(meta: &FileMeta, col_stats: &[ColumnStats]) {
             pct = fmt_pct(c.bytes, total_body),
             min = stat_display(&c.min),
             max = stat_display(&c.max),
-        );
+        )?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -868,8 +870,8 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
         "rows": meta.row_count,
         "columns": columns,
     });
-    println!("{}", serde_json::to_string_pretty(&out)?);
-    Ok(())
+    let json = serde_json::to_string_pretty(&out)?;
+    print(|out| writeln!(out, "{json}"))
 }
 
 // ---------------------------------------------------------------------------

@@ -4,8 +4,9 @@
 //! All tests use deterministic synthetic data written to temporary files.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Write, pipe};
 use std::path::PathBuf;
+use std::process::Stdio;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -356,4 +357,120 @@ fn convert_json_roundtrip() {
     vcmd.assert()
         .success()
         .stdout(predicate::str::contains("OK"));
+}
+
+// ---------------------------------------------------------------------------
+// Standard output and standard error that nobody reads
+// ---------------------------------------------------------------------------
+
+/// The program in the directory `dir`, with arguments that have no spaces.
+fn protium_in(dir: &TempDir, args: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_protium"));
+    command.current_dir(dir.path()).args(args.split(' '));
+    command
+}
+
+/// The end of a pipe that a program writes to, after the one that reads it has ended, as
+/// `head` does when it has its lines.
+fn closed_pipe() -> Stdio {
+    let (_, writer) = pipe().unwrap();
+    writer.into()
+}
+
+/// `dir` with `test.csv`, `test.protium`, `empty.protium`, which has no rows, and `catalog`.
+fn write_files_for_all_commands(dir: &TempDir) {
+    write_test_csv(dir);
+    fs::write(dir.path().join("empty.csv"), "id,value\n").unwrap();
+    for args in [
+        "convert empty.csv -o empty.protium",
+        "convert test.csv -o test.protium --catalog catalog",
+        "convert test.csv -o test.protium",
+    ] {
+        let out = protium_in(dir, args).output().unwrap();
+        assert!(out.status.success(), "{args}: {out:?}");
+    }
+}
+
+/// Every command that prints to standard output, for the files of
+/// [`write_files_for_all_commands`].
+const PRINTING_COMMANDS: [&str; 10] = [
+    "infer-schema test.csv",
+    "optimize-schema test.csv",
+    "compare test.csv",
+    "stats test.protium",
+    "stats test.protium --json",
+    "stats empty.protium",
+    "stats empty.protium --json",
+    "verify test.protium",
+    "catalog list catalog",
+    "catalog verify catalog",
+];
+
+#[test]
+fn commands_end_quietly_when_nobody_reads_their_output() {
+    let dir = TempDir::new().unwrap();
+    write_files_for_all_commands(&dir);
+    for args in PRINTING_COMMANDS {
+        let out = protium_in(&dir, args).stdout(closed_pipe()).output();
+        let out = out.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{args}");
+        assert_eq!(out.status.code(), Some(0), "{args}");
+    }
+}
+
+/// A full disk is not a reader that has ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_fail_when_their_output_cannot_be_written() {
+    let dir = TempDir::new().unwrap();
+    write_files_for_all_commands(&dir);
+    for args in PRINTING_COMMANDS {
+        let full = fs::File::create("/dev/full").unwrap();
+        let out = protium_in(&dir, args).stdout(full).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "error: writing to standard output: No space left on device (os error 28)\n",
+            "{args}"
+        );
+        assert_eq!(out.status.code(), Some(1), "{args}");
+    }
+}
+
+/// The file that a command was told to write is incomplete then.
+#[test]
+fn a_closed_pipe_as_the_output_file_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    write_files_for_all_commands(&dir);
+    for args in [
+        "convert test.protium --to csv -o /dev/stdout",
+        "convert test.csv --to protium -o /dev/stdout",
+    ] {
+        let out = protium_in(&dir, args).stdout(closed_pipe()).output();
+        let out = out.unwrap();
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(message.contains("Broken pipe"), "{args}: {message}");
+        assert_eq!(out.status.code(), Some(1), "{args}");
+    }
+}
+
+/// `2>&1 | head` ends after some notes, but the files are still needed.
+#[test]
+fn files_are_written_when_nobody_reads_the_notes() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("numbers.csv"), "id\n1\n").unwrap();
+    fs::write(dir.path().join("texts.csv"), "id\none\n").unwrap();
+    // A warning says that the column is text now, before the file is written.
+    for args in [
+        "infer-schema numbers.csv --out schema.json",
+        "convert texts.csv --schema schema.json -o texts.protium",
+    ] {
+        let status = protium_in(&dir, args).stderr(closed_pipe()).status();
+        assert_eq!(status.unwrap().code(), Some(0), "{args}");
+    }
+    assert!(dir.path().join("texts.protium").exists());
+
+    // The exit code of an error does not need its message.
+    let mut verify = protium_in(&dir, "verify texts.csv");
+    let status = verify.stderr(closed_pipe()).status().unwrap();
+    assert_eq!(status.code(), Some(1));
 }

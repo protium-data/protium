@@ -18,10 +18,21 @@
 // Safety-first: deny panicking unwrap/expect/panic in binary code too (the
 // library is covered by the same deny in lib.rs). See lib.rs for rationale.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// `println!` panics if the reader has ended, as after `| head`. Use `cli::stdout::print`.
+#![deny(clippy::print_stdout)]
 
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+
+/// Like `eprintln!` of the standard library, but without a panic if nobody reads the notes
+/// (`2>&1 | head`): the files that a command writes are needed all the same.
+macro_rules! eprintln {
+    ($($message:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($message)*);
+    }};
+}
 
 mod cli;
 
@@ -488,8 +499,11 @@ fn main() {
         Commands::Sql { query, files } => cli::sql::run(&query, &files),
     };
 
-    if let Err(e) = result {
-        eprintln!("error: {e:#}");
-        std::process::exit(1);
+    match result {
+        Err(e) if !cli::stdout::is_closed(&e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        _ => {}
     }
 }

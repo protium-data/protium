@@ -69,10 +69,11 @@ pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
         );
     }
 
-    println!(
-        "OK: {} column(s) × {row_count} rows ({stripe_count} stripe(s)) — '{}'",
-        ok,
-        path.display()
-    );
-    Ok(())
+    super::stdout::print(|out| {
+        writeln!(
+            out,
+            "OK: {ok} column(s) × {row_count} rows ({stripe_count} stripe(s)) — '{}'",
+            path.display()
+        )
+    })
 }

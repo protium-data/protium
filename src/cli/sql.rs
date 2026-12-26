@@ -110,7 +110,5 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
     // 4. Pretty-print results to stdout.
     let formatted = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
         .context("formatting result batches")?;
-    println!("{formatted}");
-
-    Ok(())
+    super::stdout::print(|out| writeln!(out, "{formatted}"))
 }

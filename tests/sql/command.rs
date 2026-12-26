@@ -394,3 +394,22 @@ fn sql_shows_the_columns_of_empty_results() {
             .stdout(predicate::str::contains("| number |"));
     }
 }
+
+/// The same with one row and with many, which do not fit into the pipe.
+#[test]
+fn sql_ends_quietly_when_nobody_reads_its_output() {
+    let tmp = write_id_file(20_000);
+    let dir = TempDir::new().unwrap();
+    let protium = copy_to_named(&tmp, &dir, "nums.protium");
+    for query in ["SELECT count(*) FROM nums", "SELECT * FROM nums"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_protium"))
+            .args(["sql", query, protium.to_str().unwrap()])
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{query}");
+        assert_eq!(out.status.code(), Some(0), "{query}");
+    }
+}

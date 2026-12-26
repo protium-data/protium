@@ -125,6 +125,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   without the first ones, and no error. CSV and JSON can be read from a pipe with `--schema`,
   and BER without `--optimize`. Whatever has to read its input twice stops with an error that
   says so, instead of waiting forever for a named pipe.
+- `protium stats x.protium | head` ended with the message of a crash, like all commands if
+  their output was not read to the end. They end quietly now. If nobody read the notes on
+  standard error either (`2>&1 | head`), a conversion could end without its file.
 
 ## [0.1.0] - 2026-12-25
 

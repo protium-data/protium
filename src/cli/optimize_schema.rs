@@ -59,7 +59,7 @@ pub fn run(
             .with_context(|| format!("writing schema to '{}'", out.display()))?;
         eprintln!("optimized schema written to '{}'", out.display());
     } else {
-        println!("{json}");
+        super::stdout::print(|out| writeln!(out, "{json}"))?;
     }
     Ok(())
 }
