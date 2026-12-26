@@ -52,6 +52,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   [`docs/LIBRARY.md`](docs/LIBRARY.md) the library. The help of the program is easier to read.
 
 ### Added
+- Releases have the program for Linux and macOS, on x86-64 and ARM, so nobody needs Rust to use it.
+  [`docs/CLI.md`](docs/CLI.md#install) says how to install it.
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which can read about 20 %
   faster, depending on the data. `import pyprotium` chooses the right one.
 - The guides say how to compile the CLI and your own programs for CPUs with AVX2.

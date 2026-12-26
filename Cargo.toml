@@ -28,6 +28,11 @@ exclude = [
 [package.metadata.docs.rs]
 all-features = true
 
+# `cargo binstall` finds the archives of our releases without settings. Other builds of the program
+# lack its features.
+[package.metadata.binstall]
+disabled-strategies = ["quick-install", "compile"]
+
 # `cargo fuzz` sets it.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

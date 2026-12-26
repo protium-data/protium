@@ -59,6 +59,9 @@ all numbers, and [BENCHMARKS.md](docs/BENCHMARKS.md) shows how to get them yours
 
 ## Command line
 
+<!-- For the first release with archives, instead of the next sentence:
+[Download](docs/CLI.md#install) the program for Linux or macOS, or let Cargo build it from its
+source code. That needs [Rust](https://rustup.rs) 1.95 or later, and takes a few minutes: -->
 Cargo builds the program from its source code. This needs [Rust](https://rustup.rs) 1.95 or later,
 and takes a few minutes:
 
