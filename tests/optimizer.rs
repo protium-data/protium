@@ -1707,6 +1707,29 @@ fn files_must_have_the_same_columns() {
     );
 }
 
+#[test]
+fn errors_name_the_column_that_does_not_fit() {
+    let numbers = |values: Vec<i64>| LogicalColumn::Primitive(ColumnData::I64(values));
+    let lt = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let field = |name: &str| FieldSpec::new(name, lt.clone(), vec![vec![CoderSpec::new("pcodec")]]);
+    let fields = vec![field("x"), field("y")];
+    let wrong = LogicalColumn::Struct {
+        fields: vec![
+            ("x".into(), numbers(vec![1, 2])),
+            ("y".into(), numbers(vec![1, 2, 3])),
+        ],
+    };
+    let columns = vec![
+        ("a".into(), lt.clone(), numbers(vec![1, 2])),
+        ("b".into(), LogicalType::Struct { fields }, wrong),
+    ];
+    let error = Optimizer::new().optimize(columns).unwrap_err().to_string();
+    assert!(error.contains("column 'b': "), "{error}");
+    assert!(error.contains("'y'"), "{error}");
+}
+
 /// Text that repeats at a distance gets a higher zstd level, and noise does not.
 #[test]
 fn zstd_level_only_where_it_pays() {

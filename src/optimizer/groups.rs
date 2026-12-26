@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use foldhash::HashSet;
 
+use crate::core::file::in_column;
 use crate::core::pages::{PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::core::rows::{
@@ -92,12 +93,11 @@ pub(super) fn choose(
     threads: usize,
 ) -> Result<Vec<Vec<String>>> {
     let pipelines = schema.resolve_all(registry)?;
-    let columns = files.into_iter().flat_map(|file| {
-        let types = schema.columns.iter().map(|spec| &spec.logical_type);
-        file.into_iter().zip(&pipelines).zip(types)
-    });
-    let columns = parallel::map(columns.collect(), threads, |((data, pipelines), lt)| {
-        Column::new(data, lt, pipelines)
+    let columns = files
+        .into_iter()
+        .flat_map(|file| file.into_iter().zip(&pipelines).zip(&schema.columns));
+    let columns = parallel::map(columns.collect(), threads, |((data, pipelines), spec)| {
+        Column::new(data, &spec.logical_type, pipelines).map_err(|e| in_column(&spec.name, e))
     });
     let files = by_file(columns, schema.columns.len())?;
 
