@@ -525,15 +525,18 @@ fn read_csv_chunks(
         })
     };
 
-    for (row_idx, result) in rdr.records().enumerate() {
-        let record = result.with_context(|| format!("reading CSV row {}", row_idx + 1))?;
-        protium::schema::csv::check_fields(row_idx + 1, &record, headers.len())?;
+    let mut record = csv::StringRecord::new();
+    while rdr
+        .read_record(&mut record)
+        .with_context(|| format!("reading CSV row {}", first_row + rows + 1))?
+    {
+        rows += 1;
+        protium::schema::csv::check_fields(first_row + rows, &record, headers.len())?;
         for (values, place) in raw.iter_mut().zip(&places) {
             if let Some(i) = *place {
                 values.push(record.get(i).unwrap_or(""))?;
             }
         }
-        rows += 1;
         if rows == chunk_rows {
             emit(std::mem::replace(&mut raw, empty()), first_row, rows)?;
             first_row += rows;

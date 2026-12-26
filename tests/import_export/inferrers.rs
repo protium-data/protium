@@ -12,13 +12,13 @@
     feature = "schema-parquet"
 ))]
 
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read};
 
 use protium::schema::csv::{
-    CsvInferOptions, schema_from_csv_str, schema_from_csv_str_with_options,
+    CsvInferOptions, CsvInferrer, schema_from_csv_str, schema_from_csv_str_with_options,
 };
 use protium::schema::json::{
-    JsonInferOptions, schema_from_json_str, schema_from_json_str_with_options,
+    JsonInferOptions, JsonInferrer, schema_from_json_str, schema_from_json_str_with_options,
 };
 use protium::schema::parquet::schema_from_parquet_schema;
 use protium::{
@@ -671,6 +671,67 @@ fn json_round_trip_flat_record() {
     );
     assert_eq!(results[0], ids);
     assert_eq!(results[1], labels);
+}
+
+// ===========================================================================
+// Inputs that are not in memory
+// ===========================================================================
+
+/// Gives one byte at a time.
+struct Slow<'a>(&'a [u8]);
+
+impl Read for Slow<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = buffer.len().min(1);
+        self.0.read(&mut buffer[..len])
+    }
+}
+
+#[test]
+fn readers_give_the_same_schema_as_text() {
+    for has_header in [true, false] {
+        for csv in [
+            "\u{feff}a,b\r\n1,\"x\r\n\r\ny\"\r\n\r\n2.5\r\n",
+            "a,b\n\"\",ü\n3,NULL",
+            "a\n",
+            "",
+        ] {
+            let opts = CsvInferOptions {
+                has_header,
+                ..CsvInferOptions::default()
+            };
+            let mut inferrer = CsvInferrer::new(opts.clone());
+            let result = inferrer.add_reader(Slow(csv.as_bytes()));
+            let schema = result.and_then(|()| inferrer.schema());
+            let want = schema_from_csv_str_with_options(csv, &opts);
+            assert_eq!(schema.ok(), want.ok(), "{csv:?}");
+        }
+    }
+    for json in [
+        "{\"a\":1}\r\n\r\n{\"a\":\"ü\",\"b\":null}",
+        "\n[{\"a\":1},\n\n{\"a\":\"x\\ny\"}]\n",
+        "[]",
+        "",
+    ] {
+        let mut inferrer = JsonInferrer::new(JsonInferOptions::default());
+        let result = inferrer.add_reader(BufReader::new(Slow(json.as_bytes())));
+        let schema = result.and_then(|()| inferrer.schema());
+        assert_eq!(schema.ok(), schema_from_json_str(json).ok(), "{json:?}");
+    }
+}
+
+/// The error comes although there is always more to read.
+#[test]
+fn readers_are_not_read_to_the_end_first() {
+    let endless = |text: &'static str| text.as_bytes().chain(std::io::repeat(b'\n'));
+    let mut inferrer = CsvInferrer::new(CsvInferOptions::default());
+    let error = inferrer.add_reader(endless("a\n1\n2,3\n")).unwrap_err();
+    assert!(error.to_string().contains("row 2"), "{error}");
+
+    let mut inferrer = JsonInferrer::new(JsonInferOptions::default());
+    let json = BufReader::new(endless("{\"a\":1}\n2\n"));
+    let error = inferrer.add_reader(json).unwrap_err();
+    assert!(error.to_string().contains("line 2"), "{error}");
 }
 
 // ===========================================================================

@@ -37,6 +37,7 @@
 //! * All columns are either `Primitive(I64)`, `Primitive(F64)`, `Uuid` or `Utf8`.
 //! * An all-null column defaults to `Utf8` (not enough information to infer).
 
+use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::rc::Rc;
@@ -93,14 +94,14 @@ impl Default for CsvInferOptions {
 /// for CSV parse errors, or [`ProtiumError::Schema`] if the resulting schema
 /// fails validation.
 pub fn schema_from_csv(path: &Path) -> Result<Schema> {
-    let content = std::fs::read_to_string(path).map_err(ProtiumError::Io)?;
-    schema_from_csv_str_with_options(&content, &CsvInferOptions::default())
+    schema_from_csv_with_options(path, &CsvInferOptions::default())
 }
 
 /// Infer a Protium [`Schema`] from a CSV file with custom [`CsvInferOptions`].
 pub fn schema_from_csv_with_options(path: &Path, opts: &CsvInferOptions) -> Result<Schema> {
-    let content = std::fs::read_to_string(path).map_err(ProtiumError::Io)?;
-    schema_from_csv_str_with_options(&content, opts)
+    let mut inferrer = CsvInferrer::new(opts.clone());
+    inferrer.add_reader(File::open(path)?)?;
+    inferrer.schema()
 }
 
 /// Infer a Protium [`Schema`] from an in-memory CSV string.
@@ -332,8 +333,13 @@ impl CsvInferrer {
 
     /// Take the rows of one more file into account.
     pub fn add(&mut self, csv: &str) -> Result<()> {
+        self.add_reader(csv.as_bytes())
+    }
+
+    /// Like [`CsvInferrer::add`], but keeps only one row in memory. `csv` needs no buffer.
+    pub fn add_reader(&mut self, csv: impl Read) -> Result<()> {
         let opts = &self.opts;
-        let mut reader = reader(csv.as_bytes(), opts.delimiter, opts.has_header)?;
+        let mut reader = reader(csv, opts.delimiter, opts.has_header)?;
         // Without a header, this is the first row, which is read as a row too.
         let first = reader
             .headers()
@@ -352,11 +358,16 @@ impl CsvInferrer {
         let places = places(&mut self.columns, names, self.files > 0);
         self.files += 1;
 
-        for (row, record) in reader.records().enumerate() {
-            let record = record.map_err(|e| {
-                ProtiumError::Format(format!("CSV parse error at row {}: {e}", row + 1))
-            })?;
-            check_fields(row + 1, &record, places.len())?;
+        let parse_error =
+            |row, e| ProtiumError::Format(format!("CSV parse error at row {row}: {e}"));
+        let mut record = csv::StringRecord::new();
+        let mut row = 1;
+        while reader
+            .read_record(&mut record)
+            .map_err(|e| parse_error(row, e))?
+        {
+            check_fields(row, &record, places.len())?;
+            row += 1;
             for (i, &place) in places.iter().enumerate() {
                 // Fields that a short row does not have are null.
                 let field = record.get(i).unwrap_or("");

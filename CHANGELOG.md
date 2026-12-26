@@ -16,6 +16,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   of 2 MB. The process needs no more memory than before, and gives nearly all of it back.
 - Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
   that is needed, not to the end of the page.
+- `infer-schema`, `optimize-schema` and `convert` find the types of CSV and NDJSON files while
+  they read them, instead of loading the whole file first. For a CSV file of 455 MB,
+  `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
+  still loaded as a whole. In Rust, use `CsvInferrer::add_reader` and `JsonInferrer::add_reader`.
 - The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
 - `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
   than Arrow allows.

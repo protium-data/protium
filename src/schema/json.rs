@@ -46,7 +46,8 @@
 //!   file (per Protium Union semantics).
 
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -103,14 +104,14 @@ impl Default for JsonInferOptions {
 
 /// Infer a Protium [`Schema`] from a JSON or NDJSON file at `path`.
 pub fn schema_from_json(path: &Path) -> Result<Schema> {
-    let content = std::fs::read_to_string(path).map_err(ProtiumError::Io)?;
-    schema_from_json_str_with_options(&content, &JsonInferOptions::default())
+    schema_from_json_with_options(path, &JsonInferOptions::default())
 }
 
 /// Infer a Protium [`Schema`] from a JSON or NDJSON file with custom options.
 pub fn schema_from_json_with_options(path: &Path, opts: &JsonInferOptions) -> Result<Schema> {
-    let content = std::fs::read_to_string(path).map_err(ProtiumError::Io)?;
-    schema_from_json_str_with_options(&content, opts)
+    let mut inferrer = JsonInferrer::new(opts.clone());
+    inferrer.add_reader(BufReader::new(File::open(path)?))?;
+    inferrer.schema()
 }
 
 /// Infer a Protium [`Schema`] from an in-memory JSON or NDJSON string.
@@ -145,8 +146,14 @@ impl JsonInferrer {
 
     /// Take the records of one more file into account.
     pub fn add(&mut self, json: &str) -> Result<()> {
+        self.add_reader(json.as_bytes())
+    }
+
+    /// Like [`JsonInferrer::add`], but keeps only one line of NDJSON in memory. A JSON array
+    /// is read completely.
+    pub fn add_reader(&mut self, json: impl BufRead) -> Result<()> {
         let left = self.opts.max_records - self.acc.total_records;
-        for record in records(json.as_bytes())?.take(left) {
+        for record in records(json)?.take(left) {
             self.acc.observe(&record?, 0);
         }
         Ok(())
@@ -344,13 +351,12 @@ impl ObjAcc {
     fn observe(&mut self, obj: &serde_json::Map<String, serde_json::Value>, depth: usize) {
         self.total_records += 1;
         for (key, value) in obj {
-            if !self.fields.contains_key(key) {
-                self.field_order.push(key.clone());
-                self.fields.insert(key.clone(), FieldAcc::default());
-            }
             if let Some(field) = self.fields.get_mut(key) {
                 field.observe(value, depth);
-                field.record_count += 1;
+            } else {
+                self.field_order.push(key.clone());
+                let field = self.fields.entry(key.clone()).or_default();
+                field.observe(value, depth);
             }
         }
     }
@@ -367,6 +373,7 @@ impl FieldAcc {
     }
 
     fn observe(&mut self, v: &serde_json::Value, depth: usize) {
+        self.record_count += 1;
         match v {
             serde_json::Value::Null => self.seen_null = true,
             serde_json::Value::Bool(_) => self.seen_bool = true,
