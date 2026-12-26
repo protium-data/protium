@@ -2516,13 +2516,13 @@ pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()>
 
 fn check_present(present: &[bool], value: &LogicalColumn) -> Result<()> {
     let rows = present.iter().filter(|&&p| p).count();
-    let values = value.row_count();
-    if values != rows {
-        return Err(schema_error(&format!(
+    match value.known_row_count() {
+        Some(values) if values != rows => Err(schema_error(&format!(
             "{values} values for {rows} rows that are not null"
-        )));
+        ))),
+        None if rows > 0 => Err(schema_error("a struct without fields can only be null")),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn bools_to_bytes(values: &[bool]) -> Vec<u8> {

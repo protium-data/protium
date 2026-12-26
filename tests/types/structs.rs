@@ -263,6 +263,24 @@ fn empty_struct_file_roundtrip_zero_rows() {
     assert!(fields.is_empty(), "empty struct should have no fields");
 }
 
+/// Nothing would tell how many of them there are.
+#[test]
+fn structs_without_fields_can_only_be_null() {
+    let lt = LogicalType::Nullable {
+        inner: Box::new(LogicalType::Struct { fields: vec![] }),
+    };
+    let write = |present: Vec<bool>| {
+        let spec = ColumnSpec::new("e", lt.clone(), default_encodings(&lt));
+        let mut writer = ProtiumWriter::new(Vec::new(), Schema::new(vec![spec]), &registry())?;
+        let value = Box::new(LogicalColumn::Struct { fields: vec![] });
+        writer.write_column("e", LogicalColumn::Nullable { present, value })
+    };
+    write(vec![false, false]).unwrap();
+    let error = write(vec![true, false]).unwrap_err().to_string();
+    let expected = "'e': a struct without fields can only be null";
+    assert!(error.contains(expected), "{error}");
+}
+
 // ---------------------------------------------------------------------------
 // schema JSON round-trip with serde(tag = "kind")
 // ---------------------------------------------------------------------------
