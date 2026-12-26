@@ -26,8 +26,8 @@
 //! position; see [`crate::schema::csv::column_names`].
 //!
 //! Blank lines are not rows. The fields that a short row does not have are empty, and a
-//! row with more fields than the first line is an error; see
-//! [`crate::schema::csv::check_fields`].
+//! row with more fields than the first line is an error, unless the additional ones are
+//! empty.
 //!
 //! Default null sentinels: `""`, `"NULL"`, `"null"`, `"NA"`.
 //!
@@ -126,6 +126,8 @@ pub fn schema_from_csv_str_with_options(csv: &str, opts: &CsvInferOptions) -> Re
 /// # Errors
 ///
 /// Returns [`ProtiumError::Io`] if the start of `input` cannot be read.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
 pub fn reader(
     mut input: impl Read,
     delimiter: u8,
@@ -174,6 +176,8 @@ pub fn column_names<'a>(header: impl IntoIterator<Item = &'a str>) -> Vec<String
 /// # Errors
 ///
 /// Returns [`ProtiumError::Format`] if there is a value without a column.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
 pub fn check_fields(row: usize, record: &csv::StringRecord, columns: usize) -> Result<()> {
     let fields = record.len();
     if fields <= columns || record.iter().skip(columns).all(str::is_empty) {
@@ -299,6 +303,8 @@ fn is_canonical(integer: &str) -> bool {
 
 /// Whether `float` is the number in `text`, apart from its last digits. It is not if the
 /// number is so large that the float is infinite, or so small that the float is 0.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
 #[inline]
 pub fn is_in_range(text: &str, float: f64) -> bool {
     let has = |digits: std::ops::RangeInclusive<u8>| {

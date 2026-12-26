@@ -195,6 +195,8 @@ impl JsonInferrer {
 /// [`ProtiumError::Format`] with the place in the file, for text that is not JSON and for
 /// objects that have a name twice, because only one of the values could be kept.
 /// [`ProtiumError::Schema`] for values that are not objects. The errors of `f`.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
 pub fn for_each_record<E: From<ProtiumError>>(
     mut input: impl BufRead,
     schema: Option<&Schema>,
