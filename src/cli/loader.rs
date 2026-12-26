@@ -1219,7 +1219,7 @@ pub fn json_values_to_logical_column(
                     ),
                     serde_json::Value::String(s) => Ok(s.clone()),
                     // Allow Number/Bool coercion to string for Utf8.
-                    serde_json::Value::Number(n) => Ok(n.to_string()),
+                    serde_json::Value::Number(n) => Ok(number_text(n)),
                     serde_json::Value::Bool(b) => Ok(b.to_string()),
                     other => bail!(
                         "row {i}: expected a string JSON value for Utf8, got {}",
@@ -1542,6 +1542,17 @@ fn pick_union_variant(
                 }
             )
         })
+}
+
+/// The text of a JSON number. Integers that are too large for 64 bits are floats here, and
+/// get all of their digits. From 10^21 on, floats have an exponent, as in JavaScript.
+fn number_text(number: &serde_json::Number) -> String {
+    match number.as_f64() {
+        Some(float) if number.is_f64() && (2f64.powi(63)..1e21).contains(&float.abs()) => {
+            float.to_string()
+        }
+        _ => number.to_string(),
+    }
 }
 
 /// Convert a [`serde_json::Value`] to a plain string.

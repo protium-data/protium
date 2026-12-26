@@ -35,7 +35,7 @@
 //! If a field is **absent** in some records it is considered nullable.
 //!
 //! Integers that are too large for 64 bits count as strings, unless a float has all of
-//! their digits.
+//! their digits. A field that has both kinds of them is `Utf8`.
 //!
 //! # Limitations
 //!
@@ -50,7 +50,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::{ColumnSpec, DataType, FieldSpec, LogicalType, ProtiumError, Result, Schema};
 
@@ -259,21 +259,32 @@ fn parse(json: &str) -> serde_json::Result<Value> {
 
 fn has_large_float(value: &Value) -> bool {
     match value {
-        Value::Number(n) => n.is_f64() && n.as_f64().is_some_and(|f| f.abs() >= 2f64.powi(63)),
+        Value::Number(n) => is_large_float(n),
         Value::Array(items) => items.iter().any(has_large_float),
         Value::Object(fields) => fields.values().any(has_large_float),
         _ => false,
     }
 }
 
+/// Whether a number is a float that is too large for 64-bit integers.
+fn is_large_float(number: &Number) -> bool {
+    let float = number.as_f64().filter(|_| number.is_f64());
+    float.is_some_and(|float| float.abs() >= 2f64.powi(63))
+}
+
+/// Whether `text` is an integer that is too large for 64 bits.
+fn is_large_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let is_integer = digits.len() > 18 && digits.bytes().all(|b| b.is_ascii_digit());
+    is_integer && text.parse::<i64>().is_err() && text.parse::<u64>().is_err()
+}
+
 /// Put quotes around the integers in `json` that only a float can hold, with fewer digits.
 fn quote_large_integers(json: &str) -> String {
     let of_number = |c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E');
     let loses_digits = |number: &str| {
-        let is_integer = !number.contains(['.', 'e', 'E']);
-        let fits = number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok();
         let float = number.parse::<f64>();
-        is_integer && !fits && float.is_ok_and(|float| float.to_string() != number)
+        is_large_integer(number) && float.is_ok_and(|float| float.to_string() != number)
     };
     let mut quoted = String::with_capacity(json.len() + 2);
     let mut in_string = false;
@@ -319,6 +330,8 @@ struct FieldAcc {
     seen_str: bool,
     /// A string that is not a UUID.
     seen_text: bool,
+    /// A float or a string that is not an integer too large for 64 bits.
+    seen_no_large_int: bool,
     seen_null: bool,
     obj_acc: Option<ObjAcc>,
     arr_acc: Option<Box<ArrAcc>>,
@@ -385,11 +398,13 @@ impl FieldAcc {
                     self.seen_u64 |= !n.is_i64();
                 } else {
                     self.seen_float = true;
+                    self.seen_no_large_int |= !is_large_float(n);
                 }
             }
             serde_json::Value::String(s) => {
                 self.seen_str = true;
                 self.seen_text = self.seen_text || !is_uuid(s);
+                self.seen_no_large_int = self.seen_no_large_int || !is_large_integer(s);
             }
             serde_json::Value::Object(obj) => {
                 if depth < JSON_MAX_DEPTH {
@@ -461,10 +476,13 @@ impl FieldAcc {
             }
         } else if total_kinds <= max_union_variants {
             let numbers = self.seen_int && self.seen_float && total_kinds == 2;
+            let float_or_text = self.seen_float && self.seen_str && total_kinds == 2;
             if numbers && !self.seen_wide_int {
                 LogicalType::Primitive {
                     data_type: DataType::F64,
                 }
+            } else if float_or_text && !self.seen_no_large_int {
+                LogicalType::Utf8
             } else {
                 // Incompatible types → Union (variant count ≤ max).
                 build_union(self, max_union_variants)

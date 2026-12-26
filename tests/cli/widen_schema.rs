@@ -402,8 +402,16 @@ fn json_numbers_do_not_change() {
             ["\"89860012345678901234\"", "\"89860012345678901235\""],
         ),
         (
+            ["89860012345678901234", "89860012345678900000"],
+            ["\"89860012345678901234\"", "\"89860012345678900000\""],
+        ),
+        (
             ["-89860012345678901234", "1"],
             [r#"{"string":"-89860012345678901234"}"#, r#"{"int":1}"#],
+        ),
+        (
+            ["89860012345678901234", "1.5"],
+            [r#"{"string":"89860012345678901234"}"#, r#"{"float":1.5}"#],
         ),
         (
             [r#"{"b":[-89860012345678901234],"c":"\" 89860012345678901234 \\"}"#; 2],
@@ -646,6 +654,8 @@ fn json_integers_that_are_too_large_for_64_bits_keep_their_digits() {
     let float = "100000000000000000000";
     let cases = [
         (LogicalType::Utf8, large, Some(large)),
+        (LogicalType::Utf8, float, Some(float)),
+        (LogicalType::Utf8, "1e300", Some("1e+300")),
         (decimal, large, Some(large)),
         (primitive(DataType::I64), large, None),
         (primitive(DataType::F64), large, None),
