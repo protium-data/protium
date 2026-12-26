@@ -403,7 +403,10 @@ fn predicate(rng: &mut Rng) -> String {
         ),
     };
     let typed = rng.pick(&["g", "i", "j", "l", "m", "o", "p", "q", "r", "u"]);
-    match rng.range(0, 46) {
+    let pattern = rng.pick(&["v1%", "v_5", "%5", "v05", "v0%z", "%"]);
+    match rng.range(0, 48) {
+        46 => format!("s {not}LIKE '{pattern}'"),
+        47 => format!("d {not}LIKE '{pattern}'"),
         25..36 => format!("{typed} {op} {}", literal(typed, v)),
         36..45 => format!(
             "{typed} {not}IN ({}, {})",

@@ -77,6 +77,7 @@ use std::sync::{Arc, OnceLock};
 use ::async_trait::async_trait;
 use ::datafusion::catalog::{Session, TableProvider};
 use ::datafusion::common::stats::Precision;
+use ::datafusion::common::tree_node::TreeNode;
 use ::datafusion::common::{ColumnStatistics, DFSchema, Statistics};
 use ::datafusion::datasource::TableType;
 use ::datafusion::error::{DataFusionError, Result as DfResult};
@@ -96,6 +97,22 @@ use crate::sql::pruning::{ColumnCache, min_max_to_scalar};
 /// Open a file. The errors of [`File`] do not say which file it is.
 fn open(path: &Path) -> io::Result<File> {
     File::open(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Whether a filter has a pattern such as `100\%`. DataFusion 47 takes the backslash for a
+/// character of the text when it looks for stripes without matching rows, and finds too many.
+fn has_escaped_pattern(filter: &Expr) -> DfResult<bool> {
+    let is_escaped = |e: &Expr| {
+        let text = match e {
+            Expr::Literal(value) => value.try_as_str().flatten(),
+            _ => None,
+        };
+        Ok(text.is_some_and(|text| text.contains('\\')))
+    };
+    filter.exists(|e| match e {
+        Expr::Like(like) => like.pattern.exists(is_escaped),
+        _ => Ok(false),
+    })
 }
 
 /// DataFusion [`TableProvider`] for a `.protium` file.
@@ -344,6 +361,9 @@ impl TableProvider for ProtiumTableProvider {
         // Column names without a table, as in the filters.
         let names = DFSchema::try_from(table.as_ref().clone())?;
         for filter in filters {
+            if has_escaped_pattern(filter)? {
+                continue;
+            }
             let Ok(filter) = create_physical_expr(filter, &names, state.execution_props()) else {
                 continue;
             };
