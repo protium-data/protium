@@ -402,11 +402,7 @@ impl Values {
         let text = match value {
             Self::Text(values, _) => values.get(0).map(|v| format!("{v:?}")),
             Self::Json(values) => values.first().map(ToString::to_string),
-            Self::Typed(_, LogicalColumn::Nullable { present, .. }) if present == [false] => {
-                Some("null".into())
-            }
-            Self::Typed(_, LogicalColumn::Nullable { value, .. }) => as_text(&value),
-            Self::Typed(_, column) => as_text(&column),
+            Self::Typed(from, column) => as_text(&column, &from),
             Self::Missing(_) => None,
         };
         let mut text = text.unwrap_or("another type".into());
@@ -418,14 +414,28 @@ impl Values {
     }
 }
 
-/// The only value of a column, for a message.
-fn as_text(column: &LogicalColumn) -> Option<String> {
-    let texts = numbers_or_text(column)?;
-    let text = texts.iter().next()?;
-    Some(match column {
-        LogicalColumn::Utf8(_) | LogicalColumn::Binary(_) => format!("{text:?}"),
-        _ => text.to_owned(),
-    })
+/// The only value of a column of type `lt`, for a message.
+fn as_text(column: &LogicalColumn, lt: &LogicalType) -> Option<String> {
+    use LogicalType as T;
+    let decimal = |value: Option<I256>, scale| value.map(|v| v.to_decimal_string(scale));
+    match (column, lt) {
+        (LogicalColumn::Nullable { present, .. }, _) if *present == [false] => Some("null".into()),
+        (LogicalColumn::Nullable { value, .. }, T::Nullable { inner }) => as_text(value, inner),
+        (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }) => {
+            decimal(values.first().map(|&v| v.into()), *scale)
+        }
+        (LogicalColumn::Decimal256 { values }, T::Decimal256 { scale, .. }) => {
+            decimal(values.first().copied(), *scale)
+        }
+        _ => {
+            let texts = numbers_or_text(column)?;
+            let text = texts.iter().next()?;
+            Some(match column {
+                LogicalColumn::Utf8(_) | LogicalColumn::Binary(_) => format!("{text:?}"),
+                _ => text.to_owned(),
+            })
+        }
+    }
 }
 
 /// Read `chunk_rows` rows at a time. Returns the columns and fields of the input that
@@ -633,9 +643,22 @@ fn convert_column(
         | (column, T::Utf8, T::Utf8)
         | (column, T::Binary, T::Binary) => column,
         (column, T::Date { unit: a }, T::Date { unit: b }) if a == b => column,
-        (column, T::Decimal128 { scale: a, .. }, T::Decimal128 { scale: b, .. }) if a == b => {
-            column
-        }
+        (
+            column,
+            T::Decimal128 { precision, scale },
+            T::Decimal128 {
+                precision: p,
+                scale: s,
+            },
+        )
+        | (
+            column,
+            T::Decimal256 { precision, scale },
+            T::Decimal256 {
+                precision: p,
+                scale: s,
+            },
+        ) if scale == s && precision <= p => column,
         (column, T::Datetime { unit: a, .. }, T::Datetime { unit: b, .. })
         | (column, T::Time { unit: a }, T::Time { unit: b })
         | (column, T::Duration { unit: a }, T::Duration { unit: b })
@@ -659,9 +682,6 @@ fn convert_column(
             LogicalColumn::Duration {
                 values: change_unit(values, *a, *b)?,
             }
-        }
-        (column, T::Decimal256 { scale: a, .. }, T::Decimal256 { scale: b, .. }) if a == b => {
-            column
         }
         (column, T::Uuid, T::Uuid) => column,
         (LogicalColumn::Uuid(values), _, T::Binary) => {
@@ -1670,19 +1690,16 @@ pub fn strings_to_logical_column(
         }
         // Semantic types: parse from string representation.
         LogicalType::Bool => parse_bools(values),
-        LogicalType::Decimal128 { scale, .. } => {
-            let v: Vec<i128> = values
+        LogicalType::Decimal128 { precision, scale } => {
+            let values = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    parse_decimal128_str(s, *scale).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "row {i}: cannot parse {s:?} as a decimal with scale {scale}"
-                        )
-                    })
+                    parse_decimal128_str(s, *precision, *scale)
+                        .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
                 })
                 .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Decimal128 { values: v })
+            Ok(LogicalColumn::Decimal128 { values })
         }
         LogicalType::Date { unit } => {
             let days = values.iter().enumerate().map(|(i, s)| {
@@ -1724,14 +1741,13 @@ pub fn strings_to_logical_column(
                 LogicalColumn::Duration { values }
             })
         }
-        LogicalType::Decimal256 { scale, .. } => {
+        LogicalType::Decimal256 { precision, scale } => {
             let values = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    parse_decimal256_str(s, *scale).with_context(|| {
-                        format!("row {i}: cannot parse {s:?} as a decimal with scale {scale}")
-                    })
+                    parse_decimal256_str(s, *precision, *scale)
+                        .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
                 })
                 .collect::<anyhow::Result<_>>()?;
             Ok(LogicalColumn::Decimal256 { values })
@@ -1788,6 +1804,12 @@ fn split_nullable(
     Ok((present, non_null))
 }
 
+/// Whether `text` is only digits, after an optional sign.
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Whether an integer is written the way that numbers are printed, without leading
 /// zeros or a plus sign.
 fn is_canonical(integer: &str) -> bool {
@@ -1798,8 +1820,7 @@ fn is_canonical(integer: &str) -> bool {
 /// has is, such as `0.1`; integers must be exact. `printed` gives the digits of types
 /// with fewer than an `f64`.
 fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> bool {
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    if digits.bytes().all(|b| b.is_ascii_digit()) {
+    if is_integer(text) {
         // Below 2^63, where the cast does not saturate.
         let same = |n: i64| value.abs() < i64::MAX as f64 && value as i64 == n;
         return is_canonical(text) && text.parse().is_ok_and(same);
@@ -1925,15 +1946,19 @@ fn column_data_bytes(cd: &ColumnData) -> usize {
 /// Parse a decimal number (`"12.345"`, `"-0.01"`, `"42"`, `"1e-7"`) as the
 /// integer that a decimal with `scale` fractional digits stores for it.
 ///
-/// `None` if the text is not a number, does not fit, or has more fractional
-/// digits than `scale` that are not zero.
-fn parse_decimal128_str(s: &str, scale: u8) -> Option<i128> {
-    parse_decimal256_str(s, scale).and_then(|v| i128::try_from(v).ok())
+/// `None` if the text is not a number, has more digits than `precision`, or has more
+/// fractional digits than `scale` that are not zero. Integers must be written the way
+/// numbers are printed, like those in [`parse_primitive_vec`], but `-0` is 0.
+fn parse_decimal128_str(s: &str, precision: u8, scale: u8) -> Option<i128> {
+    parse_decimal256_str(s, precision, scale).and_then(|v| i128::try_from(v).ok())
 }
 
 /// Like [`parse_decimal128_str`], for 256 bits.
-fn parse_decimal256_str(s: &str, scale: u8) -> Option<I256> {
-    let s = s.trim();
+fn parse_decimal256_str(s: &str, precision: u8, scale: u8) -> Option<I256> {
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if is_integer(unsigned) && !is_canonical(unsigned) {
+        return None;
+    }
     let (mantissa, exponent) = match s.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (s, 0),
@@ -1960,6 +1985,9 @@ fn parse_decimal256_str(s: &str, scale: u8) -> Option<I256> {
         if digits.split_off(end).bytes().any(|b| b != b'0') {
             return None;
         }
+    }
+    if digits.trim_start_matches(['-', '+', '0']).len() > usize::from(precision) {
+        return None;
     }
     digits.parse().ok()
 }
@@ -2120,7 +2148,59 @@ mod text_tests {
             ("abc", 2, None),
             ("1e99", 2, None),
         ] {
-            assert_eq!(parse_decimal128_str(text, scale), want, "{text:?}");
+            assert_eq!(parse_decimal128_str(text, 38, scale), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn decimals_have_at_most_their_precision() {
+        for (text, precision, scale, want) in [
+            ("999.99", 5, 2, Some(99_999)),
+            ("-999.99", 5, 2, Some(-99_999)),
+            ("000999.99000", 5, 2, Some(99_999)),
+            ("0.01", 1, 2, Some(1)),
+            ("99999e-2", 5, 2, Some(99_999)),
+            ("0", 1, 2, Some(0)),
+            ("1000", 5, 2, None),
+            ("-1000.00", 5, 2, None),
+            ("1e3", 5, 2, None),
+            ("100000e-2", 5, 2, None),
+        ] {
+            let text = (text, precision, scale);
+            assert_eq!(
+                parse_decimal128_str(text.0, precision, scale),
+                want,
+                "{text:?}"
+            );
+        }
+        let nines = "9".repeat(76);
+        assert!(parse_decimal256_str(&nines, 76, 0).is_some());
+        assert_eq!(parse_decimal256_str(&nines, 75, 0), None);
+        assert_eq!(parse_decimal256_str(&nines, 76, 1), None);
+    }
+
+    /// As in columns of integers, where `007` is not 7.
+    #[test]
+    fn decimals_are_written_like_numbers() {
+        for (text, want) in [
+            ("0", Some(0)),
+            // The same number, as floats are printed.
+            ("-0", Some(0)),
+            ("-0.00", Some(0)),
+            ("-7", Some(-700)),
+            ("7.5", Some(750)),
+            (".5", Some(50)),
+            ("5.", Some(500)),
+            ("007", None),
+            ("-07", None),
+            ("00", None),
+            ("-00", None),
+            ("+7", None),
+            (" 7", None),
+            ("7.5 ", None),
+            ("1e 2", None),
+        ] {
+            assert_eq!(parse_decimal128_str(text, 5, 2), want, "{text:?}");
         }
     }
 

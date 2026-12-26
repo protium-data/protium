@@ -42,9 +42,10 @@ pub fn widen(
         return Ok(None);
     }
 
-    // For the others, the types of this input, which all of its values fit.
+    // For the others, the types of this input, which all of its values fit. `better` has
+    // types that are closer to those of the schema, but may not fit.
     let mut wider = schema.clone();
-    let mut nested = Vec::new();
+    let mut better = Vec::new();
     let inferred = match only_nulls.iter().all(|&only| only) {
         true => None,
         false => Some(infer_schema_for_fmt(input, fmt, opts)?),
@@ -56,12 +57,14 @@ pub fn widen(
         }
         match of_input.map(|c| &c.logical_type) {
             Some(lt) if !only_nulls[i] => {
-                let candidates = [true, false].map(|trust| merge(&spec.logical_type, lt, trust));
+                if let Some(decimal) = longest_decimal(&spec.logical_type, lt) {
+                    better.push((i, vec![decimal]));
+                } else if !is_flat(lt) {
+                    let types = [true, false].map(|trust| merge(&spec.logical_type, lt, trust));
+                    better.push((i, types.to_vec()));
+                }
                 spec.logical_type = lt.clone();
                 spec.encodings = default_encodings(lt);
-                if !is_flat(lt) {
-                    nested.push((i, candidates));
-                }
             }
             _ => {
                 let lt = nullable(spec.logical_type.clone());
@@ -72,7 +75,7 @@ pub fn widen(
             }
         }
     }
-    for (i, lt) in fitting(input, fmt, opts, schema, nested)? {
+    for (i, lt) in fitting(input, fmt, opts, schema, better)? {
         wider.columns[i] = ColumnSpec::new(
             schema.columns[i].name.clone(),
             lt.clone(),
@@ -105,17 +108,17 @@ pub fn widen(
 }
 
 /// For every column, the first of its candidates that all values fit, if there is one.
-fn fitting<const N: usize>(
+fn fitting(
     input: &Path,
     fmt: Format,
     opts: &LoadOptions<'_>,
     schema: &Schema,
-    columns: Vec<(usize, [LogicalType; N])>,
+    columns: Vec<(usize, Vec<LogicalType>)>,
 ) -> anyhow::Result<Vec<(usize, LogicalType)>> {
     if columns.is_empty() {
         return Ok(Vec::new());
     }
-    let mut fits = vec![[true; N]; columns.len()];
+    let mut fits: Vec<Vec<bool>> = columns.iter().map(|(_, c)| vec![true; c.len()]).collect();
     read_chunks(input, fmt, schema, CHUNK_ROWS, opts, &mut |chunk| {
         for ((i, candidates), fits) in columns.iter().zip(&mut fits) {
             let values: &Values = &chunk.columns[*i];
@@ -131,6 +134,28 @@ fn fitting<const N: usize>(
         Some((i, fitting.0))
     });
     Ok(first.collect())
+}
+
+/// For fractions with too many digits for the decimal `declared`, one that has room for as
+/// many as possible. A float, the type that is found for them, could round them.
+fn longest_decimal(declared: &LogicalType, found: &LogicalType) -> Option<LogicalType> {
+    use LogicalType as T;
+    let float = T::Primitive {
+        data_type: DataType::F64,
+    };
+    match (declared, found) {
+        (T::Nullable { inner: a }, b) => longest_decimal(a, b).map(nullable),
+        (a, T::Nullable { inner: b }) => longest_decimal(a, b).map(nullable),
+        (T::Decimal128 { scale, .. }, b) if *b == float => Some(T::Decimal128 {
+            precision: 38,
+            scale: *scale,
+        }),
+        (T::Decimal256 { scale, .. }, b) if *b == float => Some(T::Decimal256 {
+            precision: 76,
+            scale: *scale,
+        }),
+        _ => None,
+    }
 }
 
 /// Describe how `to` differs from `from`.

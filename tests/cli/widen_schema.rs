@@ -87,9 +87,9 @@ type Case<'a> = (LogicalType, &'a str, Option<&'a str>);
 
 /// Convert a file that has one row, with a column for each of `cases`.
 ///
-/// Values that do not fit must come back as they are, with a warning, and must be an error
-/// with `--strict-schema`.
-fn check_values(extension: &str, cases: &[Case]) {
+/// Values that do not fit must come back with the same text, with a warning, and must be an
+/// error with `--strict-schema`. Returns the warnings.
+fn check_values(extension: &str, cases: &[Case]) -> String {
     let dir = TempDir::new().unwrap();
     let csv = extension == "csv";
     let row = |values: Vec<&str>| {
@@ -128,7 +128,9 @@ fn check_values(extension: &str, cases: &[Case]) {
     let warnings = ok(&dir, &convert);
     let back = if csv { "back.csv" } else { "back.json" };
     ok(&dir, &["convert", "x.protium", "-o", back]);
-    assert_eq!(read(&dir, back), want, "{extension}: {warnings}");
+    let texts = |file: &str| file.replace('"', "");
+    let got = read(&dir, back);
+    assert_eq!(texts(&got), texts(&want), "{extension}: {warnings}");
 
     for (i, (lt, value, want)) in cases.iter().enumerate() {
         let case = format!("{extension}: {value} as {lt:?}");
@@ -145,6 +147,7 @@ fn check_values(extension: &str, cases: &[Case]) {
             }
         }
     }
+    warnings
 }
 
 /// Like [`check_values`], for the values in a list in an object.
@@ -499,6 +502,84 @@ fn dates_and_times_must_exist() {
     check_values("csv", &cases);
     check_values("json", &cases);
     check_nested_values(&cases);
+}
+
+#[test]
+fn decimals_have_at_most_the_digits_of_their_type() {
+    let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let wide = |precision, scale| LogicalType::Decimal256 { precision, scale };
+    let cases = [
+        (decimal(5, 2), "123.45", Some("123.45")),
+        (decimal(5, 2), "-999.99", Some("-999.99")),
+        (decimal(5, 2), "1000", None),
+        (decimal(5, 2), "1000.25", None),
+        (decimal(5, 2), "\"-1234567.25\"", None),
+        (wide(5, 2), "999.99", Some("999.99")),
+        (wide(5, 2), "1000", None),
+        // More digits than a float has.
+        (decimal(18, 2), "\"12345678901234567.89\"", None),
+        // An identifier, as in columns of integers.
+        (decimal(5, 2), "\"007\"", None),
+        (decimal(5, 2), "\"+5\"", None),
+        (decimal(5, 2), "\" 5\"", None),
+        // The same number as 0.
+        (decimal(5, 2), "-0", Some("0.00")),
+    ];
+    for extension in ["csv", "json", "parquet", "avro"] {
+        let warnings = check_values(extension, &cases);
+        let wider = "'c3' is stored as Decimal128(38,2) instead of Decimal128(5,2)";
+        assert!(warnings.contains(wider), "{extension}: {warnings}");
+    }
+    check_nested_values(&cases);
+}
+
+/// The types of a file with a decimal, `from`, and a schema, `to`.
+#[test]
+fn decimals_of_typed_files_fit_or_stay() {
+    let dir = TempDir::new().unwrap();
+    let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let write_schema = |lt: &LogicalType| {
+        let column = ColumnSpec::new("a", lt.clone(), default_encodings(lt));
+        let json = Schema::new(vec![column]).to_json().unwrap();
+        std::fs::write(dir.path().join("s.json"), json).unwrap();
+    };
+    for (from, value, to, fits) in [
+        (decimal(9, 2), "999.99", decimal(5, 2), true),
+        (decimal(9, 2), "1000.00", decimal(5, 2), false),
+        (decimal(9, 2), "1000.00", decimal(6, 2), true),
+        (decimal(5, 2), "999.99", decimal(9, 2), true),
+        (decimal(5, 2), "999.90", decimal(4, 1), true),
+        (decimal(5, 2), "999.99", decimal(5, 1), false),
+        (decimal(5, 2), "999.99", decimal(5, 3), false),
+        (
+            nullable(decimal(9, 2)),
+            "1000.00",
+            nullable(decimal(5, 2)),
+            false,
+        ),
+    ] {
+        let case = format!("{value} from {from:?} to {to:?}");
+        write_schema(&from);
+        write(&dir, "in.json", &format!("{{\"a\":\"{value}\"}}\n"));
+        let schema_option = ["--schema", "s.json", "--strict-schema"];
+        let args = ["convert", "in.json", "-o", "in.protium"];
+        ok(&dir, &[&args[..], &schema_option].concat());
+        write_schema(&to);
+        for file in ["in.parquet", "in.avro"] {
+            ok(&dir, &["convert", "in.protium", "-o", file]);
+            let args = ["convert", file, "-o", "x.protium"];
+            let strict = protium(&dir, &[&args[..], &schema_option].concat());
+            let error = String::from_utf8(strict.stderr).unwrap();
+            assert_eq!(strict.status.success(), fits, "{file} {case}: {error}");
+            let reason = format!("row 1 has {value}");
+            assert_eq!(error.contains(&reason), !fits, "{file} {case}: {error}");
+
+            ok(&dir, &[&args[..], &schema_option[..2]].concat());
+            let stored = schema(&dir.path().join("x.protium"));
+            let want = if fits { &to } else { &from };
+            assert_eq!(stored.columns[0].logical_type, *want, "{file} {case}");
+        }
+    }
 }
 
 /// Files that say which types they have can have dates as numbers of days, or of

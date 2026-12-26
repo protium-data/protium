@@ -89,6 +89,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   files, dates such as 20240501 were read as so many days after 1970. All of these do not fit
   their column now, which gives a warning, or an error with `--strict-schema`. Whole numbers in
   Parquet and Avro files can still be dates, in the years 0 to 9999.
+- `convert --schema` stored numbers with more digits than their decimal type has, such as
+  1234567.25 with 5 digits. These do not fit now: the column gets a decimal type with more
+  digits and a warning, or it is an error with `--strict-schema`. The same is true for texts
+  such as `007` and `+5`, which decimals changed to 7 and 5. Columns of integers never did.
 
 ## [0.1.0] - 2026-12-25
 
