@@ -658,6 +658,10 @@ avoid them: the first does not use the parts that have them, and the second corr
 lists others that cannot be avoided in this way. It also says
 [which conditions can skip data](CLI.md#why-queries-are-fast).
 
+In other sessions, `ORDER BY` with `LIMIT`, `min` and `max` read rows that they do not need. For them
+the option `optimizer.enable_join_dynamic_filter_pushdown` must be off: with it, queries with several
+joins can wait for ever.
+
 ## Parquet, Avro, CSV, JSON and ASN.1
 
 Every module needs the [feature](#add-it-to-a-project) with its name, for example

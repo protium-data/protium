@@ -465,22 +465,23 @@ into Arrow with one thread:
 
 Wall time of the whole command `protium sql` in milliseconds, on 1 M rows of ClickBench,
 median of 10 runs. Starting the program and
-planning a query takes 10 of them:
+planning a query takes 9 of them:
 
 | Query | 8 stripes (default) | 100 stripes | 1 stripe | What it reads |
 |---|---:|---:|---:|---|
-| `SELECT count(*) FROM hits` | 10 | 10 | 10 | only the footer |
-| `SELECT max(EventTime), min(EventTime) FROM hits` | 10 | 11 | 10 | only the footer and statistics |
-| `SELECT WatchID, EventTime FROM hits LIMIT 5` | 10 | 11 | 10 | one page of two columns |
-| `SELECT * FROM hits LIMIT 5` | 21 | 24 | 37 | one page of all 105 columns |
-| `… count(*) … WHERE EventTime > 9999999999` | 11 | 11 | 11 | statistics: no stripe can match |
-| `… count(*) … WHERE RegionID = 9999999` | 12 | 12 | 11 | statistics: no stripe can match |
-| `… count(*) … WHERE EventTime > 1373893800` | 13 | 13 | 19 | one column; 22 % of the rows match |
-| `… count(*) … WHERE RegionID = 229` | 14 | 14 | 17 | one column; 20 % of the rows match |
-| `… count(*) … WHERE URL LIKE '%google%'` | 44 | 30 | 112 | one column with long texts |
-| `SELECT URL, Title … WHERE WatchID = <one row>` | 15 | 14 | 21 | `WatchID`, and one page of the others |
-| `SELECT * … WHERE WatchID = <one row>` | 29 | 29 | 49 | `WatchID`, and one page of the others |
-| `SELECT RegionID, count(*) AS c … GROUP BY RegionID ORDER BY c DESC LIMIT 10` | 17 | 15 | 23 | one column |
+| `SELECT count(*) FROM hits` | 9 | 9 | 9 | only the footer |
+| `SELECT max(EventTime), min(EventTime) FROM hits` | 10 | 9 | 9 | only the footer and statistics |
+| `SELECT WatchID, EventTime FROM hits LIMIT 5` | 10 | 10 | 9 | one page of two columns |
+| `SELECT * FROM hits LIMIT 5` | 17 | 20 | 32 | one page of all 105 columns |
+| `… count(*) … WHERE EventTime > 9999999999` | 10 | 10 | 9 | statistics: no stripe can match |
+| `… count(*) … WHERE RegionID = 9999999` | 10 | 11 | 10 | statistics: no stripe can match |
+| `… count(*) … WHERE EventTime > 1373893800` | 12 | 13 | 18 | one column; 22 % of the rows match |
+| `… count(*) … WHERE RegionID = 229` | 12 | 13 | 17 | one column; 20 % of the rows match |
+| `… count(*) … WHERE URL LIKE '%google%'` | 36 | 29 | 107 | one column with long texts |
+| `SELECT URL, Title … WHERE WatchID = <one row>` | 15 | 13 | 23 | `WatchID`, and one page of the others |
+| `SELECT * … WHERE WatchID = <one row>` | 29 | 27 | 50 | `WatchID`, and one page of the others |
+| `SELECT RegionID, count(*) AS c … GROUP BY RegionID ORDER BY c DESC LIMIT 10` | 14 | 14 | 24 | one column |
+| `SELECT * … ORDER BY EventTime DESC LIMIT 10` | 81 | 54 | 164 | `EventTime`, and the pages of the others that can have one of the ten rows |
 
 - **`count(*)`, `min` and `max` do not depend on the size of the table**: they need nothing
   but the footer and the statistics.

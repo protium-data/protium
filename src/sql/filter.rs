@@ -17,10 +17,11 @@ use ::datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns}
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, DictionaryArray, UInt32Array,
 };
-use arrow::compute::{FilterBuilder, and, prep_null_mask_filter, take};
+use arrow::compute::{FilterBuilder, and, and_not, prep_null_mask_filter, take};
 use arrow::datatypes::{SchemaRef, UInt32Type};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
+use super::dynamic::{Best, Watch};
 use crate::arrow::file_column_to_arrow;
 use crate::core::file::ProtiumReader;
 
@@ -107,34 +108,79 @@ fn distinct_values(array: &ArrayRef) -> Option<(ArrayRef, UInt32Array)> {
     Some((Arc::new(values), places))
 }
 
-/// Some pages of a stripe.
-struct Selection<'a, R: Read + Seek> {
-    reader: &'a mut ProtiumReader<R>,
-    table: &'a SchemaRef,
-    stripe: usize,
-    /// How many rows of the stripe are wanted, from its start.
+/// A stripe that is being read.
+struct Stripe<R: Read + Seek> {
+    reader: ProtiumReader<R>,
+    /// The types that the columns of the file should have.
+    table: SchemaRef,
+    number: usize,
+    /// How many of its rows are wanted, from its start.
     rows: usize,
     page_rows: usize,
-    pages: Vec<usize>,
-    /// Which rows of `pages` meet the conditions that were checked.
-    matches: BooleanArray,
-    /// The columns that were read. They have the rows of `pages`.
-    arrays: HashMap<usize, ArrayRef>,
+    /// How many of its pages have been read with all wanted columns.
+    pages_read: usize,
 }
 
-impl<R: Read + Seek> Selection<'_, R> {
+impl<R: Read + Seek> Stripe<R> {
+    fn pages(&self) -> usize {
+        self.rows.div_ceil(self.page_rows)
+    }
+
     fn rows_of(&self, page: usize) -> Range<usize> {
         let start = page * self.page_rows;
         start..self.rows.min(start + self.page_rows)
     }
 
-    /// The values of some columns in all rows of `pages`. If a column has not been read yet,
-    /// the pages without a match are dropped first.
-    fn columns(&mut self, columns: &[usize]) -> DfResult<Vec<ArrayRef>> {
+    fn read(&mut self, column: usize, pages: &[usize]) -> DfResult<ArrayRef> {
+        let ranges: Vec<_> = pages.iter().map(|&page| self.rows_of(page)).collect();
+        let values = self.reader.read_ranges(column, self.number, &ranges);
+        let logical_type = &self.reader.schema().columns[column].logical_type;
+        let target = self.table.field(column).data_type();
+        values
+            .and_then(|values| file_column_to_arrow(values, logical_type, target))
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+}
+
+/// Some pages of a stripe.
+#[derive(Clone)]
+struct Pages {
+    numbers: Vec<usize>,
+    /// Which rows of these pages meet the conditions that were checked.
+    matches: BooleanArray,
+    /// The columns that were read. They have the rows of these pages.
+    arrays: HashMap<usize, ArrayRef>,
+    /// What it said when the rows were checked the last time.
+    dynamic_filter: Watch,
+}
+
+impl Pages {
+    fn has(&self, columns: &[usize]) -> bool {
+        columns.iter().all(|c| self.arrays.contains_key(c))
+    }
+
+    /// Where the rows of every page are in the arrays, and how many of them match.
+    fn places<R: Read + Seek>(&self, stripe: &Stripe<R>) -> Vec<(Range<usize>, usize)> {
+        let mut end = 0;
+        let place = |&page: &usize| {
+            let (start, rows) = (end, stripe.rows_of(page).len());
+            end += rows;
+            (start..end, self.matches.slice(start, rows).true_count())
+        };
+        self.numbers.iter().map(place).collect()
+    }
+
+    /// The values of some columns in all rows. If a column has not been read yet, the pages
+    /// without a match are dropped first.
+    fn columns<R: Read + Seek>(
+        &mut self,
+        stripe: &mut Stripe<R>,
+        columns: &[usize],
+    ) -> DfResult<Vec<ArrayRef>> {
         for &column in columns {
             if !self.arrays.contains_key(&column) {
-                self.drop_pages()?;
-                let array = self.read(column)?;
+                self.drop_without_match(stripe)?;
+                let array = stripe.read(column, &self.numbers)?;
                 self.arrays.insert(column, array);
             }
         }
@@ -144,37 +190,254 @@ impl<R: Read + Seek> Selection<'_, R> {
         Ok(arrays.collect())
     }
 
-    fn read(&mut self, column: usize) -> DfResult<ArrayRef> {
-        let ranges: Vec<_> = self.pages.iter().map(|&page| self.rows_of(page)).collect();
-        let values = self.reader.read_ranges(column, self.stripe, &ranges);
-        let logical_type = &self.reader.schema().columns[column].logical_type;
-        let target = self.table.field(column).data_type();
-        values
-            .and_then(|values| file_column_to_arrow(values, logical_type, target))
-            .map_err(|e| DataFusionError::External(Box::new(e)))
-    }
-
-    fn drop_pages(&mut self) -> DfResult<()> {
+    fn drop_without_match<R: Read + Seek>(&mut self, stripe: &Stripe<R>) -> DfResult<()> {
         let mut kept = Vec::new();
         let mut keep = BooleanBufferBuilder::new(self.matches.len());
-        for &page in &self.pages {
-            let rows = self.rows_of(page).len();
-            let matches = self.matches.slice(keep.len(), rows).true_count();
-            keep.append_n(rows, matches > 0);
+        for (&page, (rows, matches)) in self.numbers.iter().zip(self.places(stripe)) {
+            keep.append_n(rows.len(), matches > 0);
             if matches > 0 {
                 kept.push(page);
             }
         }
-        if kept.len() < self.pages.len() {
+        if kept.len() < self.numbers.len() {
             let keep = BooleanArray::new(keep.finish(), None);
             let keep = FilterBuilder::new(&keep).optimize().build();
             for array in self.arrays.values_mut() {
                 *array = keep.filter(array)?;
             }
             self.matches = keep.filter(&self.matches)?.as_boolean().clone();
-            self.pages = kept;
+            self.numbers = kept;
         }
         Ok(())
+    }
+
+    /// Look for the rows that also meet `condition`, if that can save reading some pages.
+    fn check<R: Read + Seek>(
+        &mut self,
+        stripe: &mut Stripe<R>,
+        condition: &Condition,
+    ) -> DfResult<()> {
+        let arrays = self.columns(stripe, &condition.columns)?;
+        // Rows that cannot be checked here may match.
+        if let Ok(true) = self.is_met_by_few(stripe, condition, &arrays)
+            && let Ok(matches) = condition.check(arrays, self.matches.len())
+        {
+            self.matches = and(&self.matches, &matches)?;
+        }
+        Ok(())
+    }
+
+    /// Whether some page has only few rows that meet a condition, as far as one row in 16
+    /// tells. Pages with a match have to be read. If a quarter of the rows match everywhere,
+    /// further conditions will not rule out whole pages either.
+    fn is_met_by_few<R: Read + Seek>(
+        &self,
+        stripe: &Stripe<R>,
+        condition: &Condition,
+        arrays: &[ArrayRef],
+    ) -> DfResult<bool> {
+        const EVERY: usize = 16;
+        let rows: UInt32Array = (0..self.matches.len() as u32)
+            .step_by(EVERY)
+            .map(Some)
+            .collect();
+        let some = arrays.iter().map(|array| take(array, &rows, None));
+        let matches = condition.check(some.collect::<Result<_, _>>()?, rows.len())?;
+        Ok(self.places(stripe).iter().any(|(rows, _)| {
+            let (start, end) = (rows.start.div_ceil(EVERY), rows.end.div_ceil(EVERY));
+            matches.slice(start, end - start).true_count() * 4 <= end - start
+        }))
+    }
+
+    /// Look for the rows that are still needed, if the dynamic filter has changed, and if that
+    /// can save reading some pages of `columns`.
+    fn check_again<R: Read + Seek>(
+        &mut self,
+        stripe: &mut Stripe<R>,
+        columns: &[usize],
+    ) -> DfResult<()> {
+        if !self.dynamic_filter.update()? {
+            return Ok(());
+        }
+        let needed = Arc::clone(&self.dynamic_filter.needed);
+        let Some(condition) = &needed.condition else {
+            return Ok(());
+        };
+        let is_other = |c: &usize| !condition.columns.contains(c) && !self.arrays.contains_key(c);
+        // The operator checks the rows itself.
+        if columns.iter().any(is_other) {
+            self.check(stripe, condition)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of `count` pages with matches: those with the best values, or the first ones.
+    fn choose<R: Read + Seek>(
+        &self,
+        stripe: &Stripe<R>,
+        best: Option<Best>,
+        count: usize,
+    ) -> DfResult<BooleanArray> {
+        let mut pages = Vec::new();
+        for (rows, matches) in self.places(stripe) {
+            if matches == 0 {
+                continue;
+            }
+            let value = match best {
+                Some(best) => {
+                    let values = self.arrays[&best.column].slice(rows.start, rows.len());
+                    let matches = self.matches.slice(rows.start, rows.len());
+                    best.among(arrow::compute::filter(&values, &matches)?)
+                }
+                None => None,
+            };
+            pages.push((rows, value));
+        }
+        if let Some(best) = best {
+            pages.sort_by(|(_, a), (_, b)| best.compare(a.as_ref(), b.as_ref()));
+        }
+        pages.truncate(count);
+        pages.sort_by_key(|(rows, _)| rows.start);
+        let mut chosen = BooleanBufferBuilder::new(self.matches.len());
+        for (rows, _) in pages {
+            chosen.append_n(rows.start - chosen.len(), false);
+            chosen.append_n(rows.len(), true);
+        }
+        chosen.append_n(self.matches.len() - chosen.len(), false);
+        Ok(BooleanArray::new(chosen.finish(), None))
+    }
+
+    /// The matching rows with `columns`, whose fields are in `schema`. The dynamic filter is
+    /// asked again before every column that is read.
+    fn read<R: Read + Seek>(
+        mut self,
+        stripe: &mut Stripe<R>,
+        columns: &[usize],
+        schema: &SchemaRef,
+    ) -> DfResult<RecordBatch> {
+        for i in 0..columns.len() {
+            if !self.has(&columns[i..]) {
+                self.check_again(stripe, &columns[i..])?;
+            }
+            if self.matches.true_count() == 0 {
+                return Ok(RecordBatch::new_empty(Arc::clone(schema)));
+            }
+            self.columns(stripe, &columns[i..=i])?;
+        }
+        stripe.pages_read += self.numbers.len();
+        let mut arrays = self.columns(stripe, columns)?;
+        let count = self.matches.true_count();
+        if count < self.matches.len() {
+            let matches = FilterBuilder::new(&self.matches).optimize().build();
+            for array in &mut arrays {
+                *array = matches.filter(array)?;
+            }
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(count));
+        let schema = Arc::clone(schema);
+        Ok(RecordBatch::try_new_with_options(schema, arrays, &options)?)
+    }
+}
+
+/// The rows of a stripe that a query wants and that have not been read yet, and maybe others.
+pub(super) struct WantedRows<R: Read + Seek> {
+    stripe: Stripe<R>,
+    pages: Pages,
+}
+
+impl<R: Read + Seek> WantedRows<R> {
+    /// The first `rows` rows of a stripe. `table` has the types that the columns of the file
+    /// should have.
+    pub(super) fn new(
+        reader: ProtiumReader<R>,
+        stripe: usize,
+        rows: usize,
+        table: &SchemaRef,
+        dynamic_filter: Watch,
+    ) -> Self {
+        let stripe = Stripe {
+            page_rows: reader.metadata().page_rows(),
+            reader,
+            table: Arc::clone(table),
+            number: stripe,
+            rows,
+            pages_read: 0,
+        };
+        Self {
+            pages: Pages {
+                numbers: (0..stripe.pages()).collect(),
+                matches: vec![true; rows].into(),
+                arrays: HashMap::new(),
+                dynamic_filter,
+            },
+            stripe,
+        }
+    }
+
+    /// Leave out rows that do not meet the conditions. They are checked in this order, and only
+    /// if that can save reading some pages of `columns` afterwards.
+    pub(super) fn check(&mut self, conditions: &[Condition], columns: &[usize]) -> DfResult<()> {
+        for (i, condition) in conditions.iter().enumerate() {
+            self.pages.columns(&mut self.stripe, &condition.columns)?;
+            // If nothing is left to read, checking twice would only take time.
+            let is_last = conditions[i + 1..]
+                .iter()
+                .all(|c| self.pages.has(&c.columns));
+            if is_last && self.pages.has(columns) {
+                break;
+            }
+            self.pages.check(&mut self.stripe, condition)?;
+            if self.pages.matches.true_count() == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nothing at all has been read.
+    pub(super) fn is_untouched(&self) -> bool {
+        self.pages.arrays.is_empty() && self.stripe.pages_read == 0
+    }
+
+    /// How many pages have been read with all wanted columns.
+    pub(super) fn pages_read(&self) -> usize {
+        self.stripe.pages_read
+    }
+
+    pub(super) fn unread_pages(&self) -> usize {
+        self.stripe.pages() - self.stripe.pages_read
+    }
+
+    /// Whether no rows are wanted any more.
+    pub(super) fn is_empty(&self) -> bool {
+        self.pages.matches.true_count() == 0
+    }
+
+    /// The wanted rows of up to `count` pages: those with the best values if `best` says which
+    /// values are, and otherwise the first ones.
+    pub(super) fn read(
+        &mut self,
+        best: Option<Best>,
+        count: usize,
+        columns: &[usize],
+        schema: &SchemaRef,
+    ) -> DfResult<RecordBatch> {
+        let is_divided = |pages: &Pages| !pages.has(columns) && count < pages.numbers.len();
+        if is_divided(&self.pages) {
+            self.pages.check_again(&mut self.stripe, columns)?;
+            if let Some(best) = best {
+                self.pages.columns(&mut self.stripe, &[best.column])?;
+            }
+        }
+        let mut pages = self.pages.clone();
+        let mut chosen = vec![true; pages.matches.len()].into();
+        // If all columns have been read now, nothing is saved by leaving pages for later.
+        if is_divided(&pages) {
+            chosen = pages.choose(&self.stripe, best, count)?;
+            pages.matches = and(&pages.matches, &chosen)?;
+        }
+        self.pages.matches = and_not(&self.pages.matches, &chosen)?;
+        pages.read(&mut self.stripe, columns, schema)
     }
 }
 
@@ -182,59 +445,4 @@ impl fmt::Display for Condition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.expression.fmt(f)
     }
-}
-
-/// Read those of the first `rows` rows of a stripe that meet `conditions`, and maybe others.
-///
-/// `table` has the types that the columns of the file should have, `columns` says which of
-/// them are wanted, and `schema` has their fields. Also returns how many pages were left out.
-pub(super) fn read_matches<R: Read + Seek>(
-    reader: &mut ProtiumReader<R>,
-    (stripe, rows): (usize, usize),
-    conditions: &[Condition],
-    table: &SchemaRef,
-    columns: &[usize],
-    schema: &SchemaRef,
-) -> DfResult<(RecordBatch, usize)> {
-    let page_rows = reader.metadata().page_rows();
-    let pages = rows.div_ceil(page_rows);
-    let mut selection = Selection {
-        reader,
-        table,
-        stripe,
-        rows,
-        page_rows,
-        pages: (0..pages).collect(),
-        matches: vec![true; rows].into(),
-        arrays: HashMap::new(),
-    };
-    for (i, condition) in conditions.iter().enumerate() {
-        let arrays = selection.columns(&condition.columns)?;
-        let later = conditions[i + 1..].iter().flat_map(|c| &c.columns);
-        if later
-            .chain(columns)
-            .all(|c| selection.arrays.contains_key(c))
-        {
-            // Nothing is left to read, so checking twice would only take time.
-            break;
-        }
-        let Ok(matches) = condition.check(arrays, selection.matches.len()) else {
-            continue;
-        };
-        selection.matches = and(&selection.matches, &matches)?;
-        if selection.matches.true_count() == 0 {
-            return Ok((RecordBatch::new_empty(Arc::clone(schema)), pages));
-        }
-    }
-    let mut arrays = selection.columns(columns)?;
-    let count = selection.matches.true_count();
-    if count < selection.matches.len() {
-        let matches = FilterBuilder::new(&selection.matches).optimize().build();
-        for array in &mut arrays {
-            *array = matches.filter(array)?;
-        }
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(count));
-    let batch = RecordBatch::try_new_with_options(Arc::clone(schema), arrays, &options)?;
-    Ok((batch, pages - selection.pages.len()))
 }

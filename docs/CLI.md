@@ -507,6 +507,10 @@ A query reads only the columns that it names, and leaves out what it does not ne
   `IN` skip stripes.
 - In the other stripes, the columns in `WHERE` are read first. Of the rest, only the parts with rows
   that match are read, in pages of 16,384 rows.
+- For `ORDER BY ts DESC LIMIT 10`, the stripes with the latest times are read first, and then only what
+  can have later ones than the ten so far. `min` and `max` with a condition do the same. If several
+  rows have the same `ts`, any of them can be in the result. Add a column to the order to always get
+  the same ones.
 
 `EXPLAIN` shows how many stripes a query reads:
 
