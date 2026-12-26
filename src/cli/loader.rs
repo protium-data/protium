@@ -308,11 +308,7 @@ pub fn load_data_chunked(
         });
         on_chunk(columns.collect::<anyhow::Result<_>>()?)
     };
-    match fmt {
-        Format::Ber => load_ber_data_chunked(input, schema, chunk_rows, opts.ber()?, on_chunk)
-            .map(|()| Vec::new()),
-        _ => read_chunks(input, fmt, schema, chunk_rows, opts, &mut convert),
-    }
+    read_chunks(input, fmt, schema, chunk_rows, opts, &mut convert)
 }
 
 /// Rows of an input before they get the types of a schema.
@@ -453,7 +449,7 @@ pub fn read_chunks(
         Format::Parquet => read_parquet_chunks(input, schema, chunk_rows, on_chunk),
         Format::Json => read_json_chunks(input, schema, chunk_rows, on_chunk),
         Format::Avro => read_avro_chunks(input, schema, chunk_rows, on_chunk),
-        Format::Ber => bail!("the types of BER records come from their ASN.1 modules"),
+        Format::Ber => read_ber_chunks(input, schema, chunk_rows, opts.ber()?, on_chunk),
         Format::AvroSchema => bail!(
             "Avro schema files (.avsc) contain no row data; use a CSV/JSON/Parquet/Avro input"
         ),
@@ -587,6 +583,11 @@ fn fields_left_out(from: &Schema, to: &Schema) -> Vec<String> {
             (T::List { inner: from }, T::List { inner: to })
             | (T::Map { value: from, .. }, T::Map { value: to, .. }) => {
                 compare(from, to, path, left_out);
+            }
+            (T::Union { variants: from }, T::Union { variants: to }) => {
+                for ((name, from), (_, to)) in from.iter().zip(to) {
+                    compare(from, to, &format!("{path}.{name}"), left_out);
+                }
             }
             (T::Struct { fields: from }, T::Struct { fields: to }) => {
                 for field in from {
@@ -778,6 +779,21 @@ fn convert_column(
                 })
                 .collect::<anyhow::Result<_>>()?;
             LogicalColumn::Struct { fields }
+        }
+
+        (
+            LogicalColumn::Union { tags, variants },
+            T::Union { variants: from },
+            T::Union { variants: to },
+        ) if from.iter().map(|v| &v.0).eq(to.iter().map(|v| &v.0)) => {
+            let variants = variants.into_iter().zip(from.iter().zip(to));
+            let variants = variants.map(|((name, column), (from, to))| {
+                Ok((name, convert_column(column, &from.1, &to.1)?))
+            });
+            LogicalColumn::Union {
+                tags,
+                variants: variants.collect::<anyhow::Result<_>>()?,
+            }
         }
 
         (column @ LogicalColumn::Primitive(_), _, T::Date { unit }) => {
@@ -1147,37 +1163,37 @@ fn read_avro_chunks(
 // BER chunked loader
 // ---------------------------------------------------------------------------
 
-fn load_ber_data_chunked(
+fn read_ber_chunks(
     path: &Path,
     schema: &Schema,
     chunk_rows: usize,
     decoder: &BerDecoder,
-    on_chunk: &mut dyn FnMut(LoadedData) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+    on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening BER file '{}'", path.display()))?;
     let mut reader = decoder.reader(file);
+    let from = decoder.schema();
+    let mut first_row = 0;
     while let Some(columns) = reader.next_chunk(chunk_rows)? {
-        let mut columns: HashMap<&str, LogicalColumn> = decoder
-            .schema()
-            .columns
-            .iter()
-            .map(|spec| spec.name.as_str())
-            .zip(columns)
-            .collect();
-        let mut data = Vec::with_capacity(schema.columns.len());
-        for spec in &schema.columns {
-            let column = columns
-                .remove(spec.name.as_str())
+        let rows = columns.first().map_or(0, LogicalColumn::row_count);
+        let names = from.columns.iter().map(|spec| spec.name.as_str());
+        let mut columns: HashMap<&str, LogicalColumn> = names.zip(columns).collect();
+        let columns = schema.columns.iter().map(|spec| {
+            let from = from.column(&spec.name);
+            let (from, column) = from
+                .zip(columns.remove(spec.name.as_str()))
                 .with_context(|| format!("the ASN.1 type has no component '{}'", spec.name))?;
-            // An optimized schema may store the column as a dictionary.
-            let column = reshape_to_schema_type(column, &spec.logical_type)?;
-            data.push((spec.name.clone(), spec.logical_type.clone(), column));
-        }
-        on_chunk(data)?;
+            Ok(Values::Typed(from.logical_type.clone(), column))
+        });
+        on_chunk(RawChunk {
+            first_row,
+            columns: columns.collect::<anyhow::Result<_>>()?,
+        })?;
+        first_row += rows;
     }
     print_ber_warnings(&reader);
-    Ok(())
+    Ok(fields_left_out(from, schema))
 }
 
 /// What a reader found to be missing or left out.

@@ -96,6 +96,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Columns of bytes in CSV files did not come back from an export: `convert --schema` stored
   the hexadecimal digits instead of the bytes they stand for. It reads them now, as in JSON
   files, where other characters could stop the program with a crash.
+- `convert --schema` treated BER records differently from other inputs: components that the
+  schema does not have were dropped without a warning, or without an error with
+  `--strict-schema`, and times were wrong if the schema had them in milliseconds. Now the
+  values are converted to the types of the schema, and an error says which one does not fit.
 
 ## [0.1.0] - 2026-12-25
 

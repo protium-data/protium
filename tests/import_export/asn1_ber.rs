@@ -424,6 +424,8 @@ mod cli {
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
+    use protium::{DataType, LogicalType, Schema, TimeUnit};
+    use serde_json::Value;
 
     fn protium(dir: &tempfile::TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
         Command::cargo_bin("protium")
@@ -481,6 +483,101 @@ mod cli {
         let empty = ["convert", "empty.der", "-o", "e.protium", "--asn1", "m.asn"];
         protium(&dir, &empty).success();
         assert_eq!(lines("e.protium"), "");
+    }
+
+    /// As with other formats, at every depth.
+    #[test]
+    fn components_that_the_schema_does_not_have_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let infer = |name: &str, id: &str, a: &str, p: &str| {
+            let text = format!(
+                "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+                 T ::= SEQUENCE {{ {id} who [1] SEQUENCE {{ {a} b [1] INTEGER }},
+                     items [2] SEQUENCE OF Item, pick [3] CHOICE {{ x [0] Item, y [1] NULL }} }}
+                 Item ::= SEQUENCE {{ {p} q [1] INTEGER }}
+                 END"
+            );
+            let asn1 = format!("{name}.asn");
+            std::fs::write(dir.path().join(&asn1), text).unwrap();
+            let schema = format!("{name}.json");
+            protium(&dir, &["infer-schema", &asn1, "--out", &schema]).success();
+        };
+        let (a, p) = ("a [0] INTEGER,", "p [0] INTEGER,");
+        infer("all", "id [0] INTEGER,", a, p);
+        infer("columns", "", a, p);
+        infer("fields", "", "", "");
+        let item = "80(03) 81(04)";
+        let record = format!("30(80(05) A1(80(01) 81(02)) A2(30({item})) A3(A0({item})))");
+        std::fs::write(dir.path().join("in.ber"), hex(&record)).unwrap();
+
+        for (schema, names, row) in [
+            (
+                "columns.json",
+                "id",
+                r#"{"who":{"a":1,"b":2},"items":[{"p":3,"q":4}],"pick":{"x":{"p":3,"q":4}}}"#,
+            ),
+            (
+                "fields.json",
+                "id, who.a, items.p, pick.x.p",
+                r#"{"who":{"b":2},"items":[{"q":4}],"pick":{"x":{"q":4}}}"#,
+            ),
+        ] {
+            let args = ["convert", "in.ber", "-o", "o.protium", "--asn1", "all.asn"];
+            let args = [&args[..], &["--schema", schema]].concat();
+            let left_out = format!("because the schema does not have them: {names}\n");
+            protium(&dir, &args).success().stderr(contains(left_out));
+            protium(&dir, &["convert", "o.protium", "-o", "o.json"]).success();
+            let json = std::fs::read_to_string(dir.path().join("o.json")).unwrap();
+            let [json, row] = [&json, row].map(|v| serde_json::from_str::<Value>(v).unwrap());
+            assert_eq!(json, row);
+
+            std::fs::remove_file(dir.path().join("o.protium")).unwrap();
+            let left_out = format!("columns that the schema does not have: {names}\n");
+            protium(&dir, &[&args[..], &["--strict-schema"]].concat())
+                .failure()
+                .stderr(contains(left_out));
+            assert!(!dir.path().join("o.protium").exists());
+        }
+    }
+
+    /// The modules say I64 and seconds.
+    #[test]
+    fn values_get_the_types_of_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+            T ::= SEQUENCE { start [0] TimeStamp, n [1] INTEGER }
+            TimeStamp ::= OCTET STRING (SIZE(9))
+            END";
+        std::fs::write(dir.path().join("m.asn"), text).unwrap();
+        let record = "30(80(240501123456 2B0200) 81(7F))";
+        std::fs::write(dir.path().join("in.ber"), hex(record)).unwrap();
+        let more = format!("{record} 30(80(240501123456 2B0200) 81(0080))");
+        std::fs::write(dir.path().join("large.ber"), hex(&more)).unwrap();
+        protium(&dir, &["infer-schema", "m.asn", "--out", "s.json"]).success();
+        let schema = std::fs::read_to_string(dir.path().join("s.json")).unwrap();
+        let mut schema: Schema = serde_json::from_str(&schema).unwrap();
+        let read = |input, schema: &Schema| {
+            let schema = serde_json::to_string(schema).unwrap();
+            std::fs::write(dir.path().join("s.json"), schema).unwrap();
+            let args = ["convert", input, "-o", "o.protium", "--asn1", "m.asn"];
+            protium(&dir, &[&args[..], &["--schema", "s.json"]].concat())
+        };
+
+        let unit = TimeUnit::Millis;
+        let timezone = Some("UTC".into());
+        schema.columns[0].logical_type = LogicalType::Datetime { unit, timezone };
+        read("in.ber", &schema).success();
+        protium(&dir, &["convert", "o.protium", "-o", "o.csv"]).success();
+        let csv = std::fs::read_to_string(dir.path().join("o.csv")).unwrap();
+        let expected = "start,start_offset,n\n2024-05-01T10:34:56Z,120,127\n";
+        assert_eq!(csv, expected);
+
+        let data_type = DataType::I8;
+        schema.columns[2].logical_type = LogicalType::Primitive { data_type };
+        read("in.ber", &schema).success();
+        read("large.ber", &schema).failure().stderr(contains(
+            "column 'n' does not fit its type I8: row 2 has 128",
+        ));
     }
 
     #[test]
