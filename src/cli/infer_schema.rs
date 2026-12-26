@@ -25,7 +25,9 @@ pub fn run(
             bail!("--null-value is only for CSV inputs");
         }
         let paths = std::iter::once(input).chain(imports.iter().map(PathBuf::as_path));
-        super::asn1::load(paths, type_name).and_then(|(modules, name)| Ok(modules.schema(&name)?))
+        super::asn1::load(paths, type_name)
+            .and_then(|(modules, name)| Ok(modules.schema(&name)?))
+            .with_context(|| format!("inferring schema from '{}'", input.display()))?
     } else if type_name.is_some() || !imports.is_empty() {
         bail!("--type and --import are only for .asn and .asn1 files");
     } else {
@@ -39,9 +41,8 @@ pub fn run(
         if fmt == super::loader::Format::Parquet {
             super::loader::check_reads_again(input, super::loader::SAVE_INPUT)?;
         }
-        super::loader::infer_schema_for_fmt(input, fmt, &opts)
-    }
-    .with_context(|| format!("inferring schema from '{}'", input.display()))?;
+        super::loader::infer_schema_for_fmt(input, fmt, &opts)?
+    };
 
     // Serialise to pretty JSON.
     let json = serde_json::to_string_pretty(&schema).context("serialising schema to JSON")?;
