@@ -345,91 +345,36 @@ fn write_markdown(
     writeln!(out)?;
 
     let total_body = meta.body_bytes();
+    let header = ["Column", "Type", "Bytes", "%", "Min", "Max"];
+    let row = |c: &ColumnStats| {
+        [
+            cell(&c.name),
+            cell(&c.type_str),
+            fmt_bytes(c.bytes),
+            fmt_pct(c.bytes, total_body),
+            cell(&stat_display(&c.values.min)),
+            cell(&stat_display(&c.values.max)),
+        ]
+    };
+    let rows: Vec<[String; 6]> = col_stats.iter().map(row).collect();
 
-    // Compute column widths.
-    let name_w = col_stats
-        .iter()
-        .map(|c| c.name.len())
-        .max()
-        .unwrap_or(6)
-        .max(6);
-    let type_w = col_stats
-        .iter()
-        .map(|c| c.type_str.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
-
-    let bytes_header = "Bytes";
-    let pct_header = "%";
-    let min_header = "Min";
-    let max_header = "Max";
-
-    let bytes_w = col_stats
-        .iter()
-        .map(|c| fmt_bytes(c.bytes).len())
-        .max()
-        .unwrap_or(5)
-        .max(bytes_header.len());
-    let pct_w = col_stats
-        .iter()
-        .map(|c| fmt_pct(c.bytes, total_body).len())
-        .max()
-        .unwrap_or(5)
-        .max(pct_header.len());
-    let min_w = col_stats
-        .iter()
-        .map(|c| stat_display(&c.values.min).len())
-        .max()
-        .unwrap_or(3)
-        .max(min_header.len());
-    let max_w = col_stats
-        .iter()
-        .map(|c| stat_display(&c.values.max).len())
-        .max()
-        .unwrap_or(3)
-        .max(max_header.len());
-
-    // Header row.
-    writeln!(
-        out,
-        "| {name:<name_w$} | {type_:<type_w$} | {bytes:>bytes_w$} | {pct:>pct_w$} | {min:<min_w$} | {max:<max_w$} |",
-        name = "Column",
-        type_ = "Type",
-        bytes = bytes_header,
-        pct = pct_header,
-        min = min_header,
-        max = max_header,
-    )?;
-    // Separator row.
-    writeln!(
-        out,
-        "|{:-<nw$}|{:-<tw$}|{:-<bw$}|{:-<pw$}|{:-<mnw$}|{:-<mxw$}|",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        nw = name_w + 2,
-        tw = type_w + 2,
-        bw = bytes_w + 2,
-        pw = pct_w + 2,
-        mnw = min_w + 2,
-        mxw = max_w + 2,
-    )?;
-
-    for c in col_stats {
-        writeln!(
-            out,
-            "| {name:<name_w$} | {type_:<type_w$} | {bytes:>bytes_w$} | {pct:>pct_w$} | {min:<min_w$} | {max:<max_w$} |",
-            name = c.name,
-            type_ = c.type_str,
-            bytes = fmt_bytes(c.bytes),
-            pct = fmt_pct(c.bytes, total_body),
-            min = stat_display(&c.values.min),
-            max = stat_display(&c.values.max),
-        )?;
+    let mut widths = header.map(str::len);
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = cell.chars().count().max(*width);
+        }
+    }
+    let dashes = widths.map(|width| "-".repeat(width + 2));
+    let [w1, w2, w3, w4, w5, w6] = widths;
+    let line = |[name, type_, bytes, pct, min, max]: [&str; 6]| {
+        format!(
+            "| {name:<w1$} | {type_:<w2$} | {bytes:>w3$} | {pct:>w4$} | {min:<w5$} | {max:<w6$} |"
+        )
+    };
+    writeln!(out, "{}", line(header))?;
+    writeln!(out, "|{}|", dashes.join("|"))?;
+    for row in &rows {
+        writeln!(out, "{}", line(row.each_ref().map(String::as_str)))?;
     }
     Ok(())
 }
@@ -484,6 +429,19 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// A text on one line, without characters that end a cell or that a terminal obeys.
+fn cell(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '|' => out.push_str("\\|"),
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 /// Format a value for the table.
 fn stat_display(value: &Option<MinMaxValue>) -> String {

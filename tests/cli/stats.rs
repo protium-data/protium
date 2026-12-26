@@ -811,6 +811,29 @@ fn stats_shortens_texts_between_two_characters() {
     }
 }
 
+/// A line break or a bar would break the table, and a terminal would obey other control
+/// characters.
+#[test]
+fn stats_shows_control_characters_and_bars_as_escapes() {
+    let dir = TempDir::new().unwrap();
+    let texts = ["\tfirst\nline|\u{1b}[31m", "数据 é \\ \""];
+    let values = LogicalColumn::utf8(texts).unwrap();
+    for file in write_both(&dir, vec![("a|b\n", LogicalType::Utf8, vec![values])]) {
+        let out = protium_cmd().arg("stats").arg(&file).assert().success();
+        let out = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        let [header, dashes, row] = out.lines().skip(12).collect::<Vec<_>>()[..] else {
+            panic!("{out}");
+        };
+        assert!(header.starts_with("| Column | Type |"), "{header}");
+        assert!(dashes.starts_with("|--------|------|"), "{dashes}");
+        assert!(row.starts_with(r"| a\|b\n | Utf8 |"), "{row}");
+        let values = r#"| \tfirst\nline\|\u{1b}[31m | 数据 é \ " |"#;
+        assert!(row.ends_with(values), "{row}");
+        assert_eq!(header.chars().count(), row.chars().count());
+        assert_eq!(json_columns(&file, &[])["a|b\n"]["min"], texts[0]);
+    }
+}
+
 /// Columns whose values have several parts, some of them with nulls inside, and how many of
 /// their 3 rows are not null.
 fn nested_columns() -> Vec<(Column, u64)> {

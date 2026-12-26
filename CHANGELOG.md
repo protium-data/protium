@@ -140,6 +140,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   wrong for nested columns with nulls inside of their values.
 - `protium stats` showed the smallest and largest value of the first field of a struct as those
   of the whole column, and the same for lists, maps and unions. It shows none for them now.
+- Line breaks and `|` in texts and column names broke the table of `protium stats`, and escape
+  sequences in them reached the terminal. The table shows them as `\n`, `\|` and `\u{1b}`.
 - `protium verify` did not read the smallest and largest values and the null counts of the
   columns, and said OK if they were damaged. Queries use them to skip rows.
 - `protium sql` uses the name of a file as the table name as it is. `Events.protium` was only
