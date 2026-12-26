@@ -247,7 +247,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   a `Cursor`, because its position was at the end. The reader goes to the start now.
 - `Optimizer` failed for a dictionary of lists or structs if the values inside of them repeat.
 - The program could not write files whose name is about as long as the system allows.
-- `protium stats` showed 32-bit floats with the digits of 64-bit ones: 0.10000000149011612 for 0.1.
+- `protium stats` and exports to JSON showed 32-bit floats with the digits of 64-bit ones:
+  0.10000000149011612 for 0.1.
 - Exports to CSV and JSON wrote a `Z` at the end of every `Datetime`, which means UTC. Only
   those with a time zone have it now. The others are the time on a local clock.
 - The errors for an empty file, a file that is cut off and a pipe say so. For damaged data they

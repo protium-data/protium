@@ -893,7 +893,7 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// | Protium type | JSON form |
 /// |---|---|
 /// | `Primitive(int)` | JSON number |
-/// | `Primitive(float)` | JSON number (NaN and infinity → `null`) |
+/// | `Primitive(float)` | JSON number with the digits that the type needs (NaN and infinity → `null`) |
 /// | `Utf8` | JSON string |
 /// | `Binary` | JSON string (lowercase hex) |
 /// | `Decimal128`, `Decimal256` | JSON string with all the fractional digits of its scale |

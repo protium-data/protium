@@ -862,7 +862,7 @@ mod tests {
                 F16([-0.5, 65504.0].map(crate::f16::from_f32).into()),
                 "[-0.5,65504.0]",
             ),
-            (F32(vec![-0.5, 0.25]), "[-0.5,0.25]"),
+            (F32(vec![-0.5, 0.1]), "[-0.5,0.1]"),
             (F64(vec![0.1, -1.5]), "[0.1,-1.5]"),
             // JSON does not have these.
             (F64(vec![f64::NAN, f64::INFINITY]), "[null,null]"),
@@ -903,6 +903,48 @@ mod tests {
             variants: vec![("n".into(), u64s())],
         };
         assert_eq!(cells(union, values), [r#"{"n":18446744073709551615}"#]);
+    }
+
+    #[test]
+    fn keys_of_maps_are_the_text_of_the_value() {
+        let strings = LogicalColumn::utf8(["a \"b\"", "3"]).unwrap();
+        let entries: [(LogicalType, _, _); 4] = [
+            (LogicalType::Utf8, strings, r#"{"a \"b\"":true,"3":true}"#),
+            (
+                LogicalType::Primitive {
+                    data_type: DataType::F32,
+                },
+                LogicalColumn::Primitive(ColumnData::F32(vec![0.1, f32::NAN])),
+                r#"{"0.1":true,"null":true}"#,
+            ),
+            (
+                LogicalType::Bool,
+                LogicalColumn::Bool(vec![true, false]),
+                r#"{"true":true,"false":true}"#,
+            ),
+            (
+                LogicalType::List {
+                    inner: Box::new(LogicalType::Bool),
+                },
+                LogicalColumn::List {
+                    offsets: vec![0, 0, 2],
+                    values: Box::new(LogicalColumn::Bool(vec![true, false])),
+                },
+                r#"{"[]":true,"[true,false]":true}"#,
+            ),
+        ];
+        for (key, keys, want) in entries {
+            let map = LogicalType::Map {
+                key: Box::new(key),
+                value: Box::new(LogicalType::Bool),
+            };
+            let entries = LogicalColumn::Map {
+                offsets: vec![0, 2],
+                keys: Box::new(keys),
+                values: Box::new(LogicalColumn::Bool(vec![true; 2])),
+            };
+            assert_eq!(cells(map, entries), [want]);
+        }
     }
 
     /// Parquet files can have maps like that.

@@ -309,14 +309,18 @@ struct JsonKey<'a>(JsonValue<'a>);
 #[cfg(any(feature = "schema-csv", feature = "schema-json"))]
 impl Serialize for JsonKey<'_> {
     fn serialize<S: Serializer>(&self, json: S) -> std::result::Result<S::Ok, S::Error> {
-        match serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)? {
-            serde_json::Value::String(key) => json.serialize_str(&key),
-            key => json.collect_str(&key),
+        let error = serde::ser::Error::custom;
+        let key = serde_json::to_string(&self.0).map_err(error)?;
+        if key.starts_with('"') {
+            let text: String = serde_json::from_str(&key).map_err(error)?;
+            return json.serialize_str(&text);
         }
+        json.serialize_str(&key)
     }
 }
 
-/// A number for JSON, which has no NaN and no infinity: they become null.
+/// A number for JSON, which has no NaN and no infinity: they become null. Fractions have the
+/// digits that their type needs.
 #[cfg(any(feature = "schema-csv", feature = "schema-json"))]
 fn json_number<S: Serializer>(
     numbers: &crate::ColumnData,
@@ -333,8 +337,8 @@ fn json_number<S: Serializer>(
         ColumnData::U16(v) => v.get(row).serialize(json),
         ColumnData::U32(v) => v.get(row).serialize(json),
         ColumnData::U64(v) => v.get(row).serialize(json),
-        ColumnData::F16(v) => v.get(row).map(|x| x.to_f64()).serialize(json),
-        ColumnData::F32(v) => v.get(row).map(|&x| f64::from(x)).serialize(json),
+        ColumnData::F16(v) => v.get(row).map(|x| x.to_f32()).serialize(json),
+        ColumnData::F32(v) => v.get(row).serialize(json),
         ColumnData::F64(v) => v.get(row).serialize(json),
         ColumnData::Bytes(v) => super::text::hex_encode(v).serialize(json),
     }
