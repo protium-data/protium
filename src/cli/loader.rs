@@ -48,8 +48,8 @@ use protium::optimizer::reshape_to_schema_type;
 use protium::schema::asn1::{BerDecoder, BerReader};
 use protium::schema::csv::CsvInferOptions;
 use protium::{
-    ColumnData, DataType, FieldSpec, I256, LogicalColumn, LogicalType, Schema, StringColumn,
-    TimeUnit, f16,
+    ColumnData, DataType, DateUnit, FieldSpec, I256, LogicalColumn, LogicalType, Schema,
+    StringColumn, TimeUnit, f16,
 };
 
 use super::stats::fmt_logical_type;
@@ -760,6 +760,12 @@ fn convert_column(
             LogicalColumn::Struct { fields }
         }
 
+        (column @ LogicalColumn::Primitive(_), _, T::Date { unit }) => {
+            let numbers = numbers_or_text(&column).context("not numbers")?;
+            let days = numbers.iter().map(|number| days_since_1970(number, *unit));
+            let days: Option<_> = days.collect();
+            dates(days.context("the numbers are not dates")?, *unit)
+        }
         (LogicalColumn::Utf8(strings), _, T::Binary) => LogicalColumn::Binary(strings.into()),
         (LogicalColumn::Decimal128 { values }, T::Decimal128 { scale, .. }, to)
             if !matches!(to, T::Utf8) =>
@@ -1678,42 +1684,20 @@ pub fn strings_to_logical_column(
                 .collect::<anyhow::Result<_>>()?;
             Ok(LogicalColumn::Decimal128 { values: v })
         }
-        LogicalType::Date {
-            unit: protium::DateUnit::Days,
-        } => {
-            let v: Vec<i32> = values
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    parse_date_days(s).ok_or_else(|| {
-                        anyhow::anyhow!("row {i}: cannot parse {:?} as Date (Days)", s)
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Date32 { values: v })
-        }
-        LogicalType::Date {
-            unit: protium::DateUnit::Millis,
-        } => {
-            let v: Vec<i64> = values
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    parse_date_millis(s).ok_or_else(|| {
-                        anyhow::anyhow!("row {i}: cannot parse {:?} as Date (Millis)", s)
-                    })
-                })
-                .collect::<anyhow::Result<_>>()?;
-            Ok(LogicalColumn::Date64 { values: v })
+        LogicalType::Date { unit } => {
+            let days = values.iter().enumerate().map(|(i, s)| {
+                date_string_to_days(s.trim())
+                    .with_context(|| format!("row {i}: cannot parse {s:?} as a date"))
+            });
+            Ok(dates(days.collect::<anyhow::Result<_>>()?, *unit))
         }
         LogicalType::Datetime { unit, .. } => {
             let v: Vec<i64> = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    s.parse::<i64>()
-                        .ok()
-                        .or_else(|| parse_datetime(s, *unit))
+                    parse_whole_number(s)
+                        .or_else(|| parse_datetime(s.trim(), *unit))
                         .ok_or_else(|| {
                             anyhow::anyhow!("row {i}: cannot parse {s:?} as Datetime ({unit:?})")
                         })
@@ -1723,13 +1707,14 @@ pub fn strings_to_logical_column(
         }
         LogicalType::Time { unit } | LogicalType::Duration { unit } => {
             let is_time = matches!(lt, LogicalType::Time { .. });
+            let day = ticks_per_day(*unit);
             let values = values
                 .iter()
                 .enumerate()
                 .map(|(i, s)| {
-                    s.parse::<i64>()
-                        .ok()
-                        .or_else(|| parse_time(s, *unit).filter(|v| !is_time || *v >= 0))
+                    parse_whole_number(s)
+                        .or_else(|| parse_time(s.trim(), *unit))
+                        .filter(|value| !is_time || (0..day).contains(value))
                         .with_context(|| format!("row {i}: cannot parse {s:?} as {lt:?}"))
                 })
                 .collect::<anyhow::Result<_>>()?;
@@ -1979,33 +1964,42 @@ fn parse_decimal256_str(s: &str, scale: u8) -> Option<I256> {
     digits.parse().ok()
 }
 
+/// A whole number that is written the way numbers are printed, where `-0` is 0. `0830` is
+/// not one, for example: it is a time of day, and not 830 seconds.
+fn parse_whole_number(s: &str) -> Option<i64> {
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    s.parse().ok().filter(|_| is_canonical(unsigned))
+}
+
+/// A number of at most `len` digits, without a sign.
+fn parse_digits(s: &str, len: usize) -> Option<i64> {
+    let digits = s.len() <= len && s.bytes().all(|b| b.is_ascii_digit());
+    s.parse().ok().filter(|_| digits)
+}
+
 /// Parse a time of day or a duration (`HH:MM:SS`, optionally with a fraction and,
 /// for durations, a minus sign and more hours) as a count of `unit`s.
 ///
 /// `None` if the text has another form, does not fit, or has fractional digits
-/// that `unit` cannot hold.
+/// that `unit` cannot hold. A leap second, `23:59:60`, does not fit either.
 fn parse_time(s: &str, unit: TimeUnit) -> Option<i64> {
-    let s = s.trim();
     let (sign, s) = match s.strip_prefix('-') {
         Some(rest) => (-1, rest),
         None => (1, s),
     };
-    let mut parts = s.split(':');
-    let mut number = |max: u64| {
-        let part = parts.next()?;
-        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        part.parse::<u64>().ok().filter(|&n| digits && n <= max)
-    };
-    let (hh, mm) = (number(u64::MAX)?, number(59)?);
-    let seconds = parts.next()?;
-    let (whole, _) = seconds.split_once('.').unwrap_or((seconds, ""));
-    if parts.next().is_some() || whole.len() != 2 || whole.parse::<u64>().ok()? > 60 {
+    let (clock, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let mut parts = clock.split(':');
+    let hours = parse_digits(parts.next()?, usize::MAX)?;
+    let mut below_60 = || parse_digits(parts.next()?, 2).filter(|&n| n < 60);
+    let (minutes, seconds) = (below_60()?, below_60()?);
+    if parts.next().is_some() {
         return None;
     }
-    let digits = unit_digits(unit);
-    let seconds = parse_decimal128_str(seconds, digits)?;
-    let minutes = i128::from(hh) * 60 + i128::from(mm);
-    let ticks = minutes * 60 * 10i128.pow(u32::from(digits)) + seconds;
+    let digits = usize::from(unit_digits(unit));
+    let fraction = fraction.trim_end_matches('0');
+    let fraction = parse_digits(&format!("0{fraction:0<digits$}"), 1 + digits)?;
+    let seconds = i128::from(hours) * 3600 + i128::from(minutes * 60 + seconds);
+    let ticks = seconds * i128::from(ticks_per_second(unit)) + i128::from(fraction);
     i64::try_from(sign * ticks).ok()
 }
 
@@ -2019,22 +2013,40 @@ fn unit_digits(unit: TimeUnit) -> u8 {
     }
 }
 
-/// Parse a date string (ISO 8601 `YYYY-MM-DD`) as days since Unix epoch (i32).
-/// Also accepts plain integer strings.
-fn parse_date_days(s: &str) -> Option<i32> {
-    s.trim()
-        .parse::<i32>()
-        .ok()
-        .or_else(|| date_string_to_days(s.trim()).map(|d| d as i32))
+fn ticks_per_second(unit: TimeUnit) -> i64 {
+    10_i64.pow(u32::from(unit_digits(unit)))
 }
 
-/// Parse a date string (ISO 8601 `YYYY-MM-DD`) as milliseconds since Unix epoch.
-/// Also accepts plain integer strings.
-fn parse_date_millis(s: &str) -> Option<i64> {
-    s.trim()
-        .parse::<i64>()
-        .ok()
-        .or_else(|| date_string_to_days(s.trim()).map(|d| d * 86_400_000))
+fn ticks_per_day(unit: TimeUnit) -> i64 {
+    86_400 * ticks_per_second(unit)
+}
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+/// Days since 1970-01-01 as a column of dates.
+fn dates(days: Vec<i64>, unit: DateUnit) -> LogicalColumn {
+    let days = days.into_iter();
+    match unit {
+        DateUnit::Days => LogicalColumn::Date32 {
+            values: days.map(|day| day as i32).collect(),
+        },
+        DateUnit::Millis => LogicalColumn::Date64 {
+            values: days.map(|day| day * MILLIS_PER_DAY).collect(),
+        },
+    }
+}
+
+/// The days since 1970-01-01 for a number of `unit`s. `None` outside of the years 0 to
+/// 9999, because such numbers mean something else: `20240501` is a date, but not a number
+/// of days.
+fn days_since_1970(number: &str, unit: DateUnit) -> Option<i64> {
+    let number: i64 = number.parse().ok()?;
+    let days = match unit {
+        DateUnit::Days => number,
+        DateUnit::Millis if number % MILLIS_PER_DAY != 0 => return None,
+        DateUnit::Millis => number / MILLIS_PER_DAY,
+    };
+    (-719_528..=2_932_896).contains(&days).then_some(days)
 }
 
 /// Parse a UTC datetime (ISO 8601 `YYYY-MM-DDTHH:MM:SS`, optionally with a
@@ -2043,32 +2055,37 @@ fn parse_date_millis(s: &str) -> Option<i64> {
 /// `None` if the text has another form, does not fit, or has fractional digits
 /// that `unit` cannot hold.
 fn parse_datetime(s: &str, unit: TimeUnit) -> Option<i64> {
-    let digits = unit_digits(unit);
-    let (date, time) = s.trim().split_once('T')?;
-    let time = time.strip_suffix('Z').unwrap_or(time);
-    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut parts = time.split(':').map(|p| p.parse::<i64>().ok());
-    let (hh, mm, ss) = (parts.next()??, parts.next()??, parts.next()??);
-    let in_range = (0..24).contains(&hh) && (0..60).contains(&mm) && (0..=60).contains(&ss);
-    if parts.next().is_some() || !in_range {
+    let (date, time) = s.split_once('T')?;
+    let day = ticks_per_day(unit);
+    let time = parse_time(time.strip_suffix('Z').unwrap_or(time), unit)?;
+    if !(0..day).contains(&time) {
         return None;
     }
-    let seconds = i128::from(date_string_to_days(date)? * 86_400 + hh * 3600 + mm * 60 + ss);
-    let fraction = parse_decimal128_str(&format!("0.{fraction}"), digits)?;
-    // In i128, because the seconds of the earliest nanosecond time do not fit.
-    i64::try_from(seconds * 10i128.pow(u32::from(digits)) + fraction).ok()
+    // In i128, because the start of the earliest day in nanoseconds does not fit.
+    let ticks = i128::from(date_string_to_days(date)?) * i128::from(day) + i128::from(time);
+    i64::try_from(ticks).ok()
 }
 
 /// Convert an ISO 8601 `YYYY-MM-DD` date string to days since Unix epoch.
 /// Uses the proleptic Gregorian calendar (inverse of `days_to_date_string`).
+///
+/// `None` for days that do not exist, and for years with fewer than four characters:
+/// `24-05-01` is not in the year 24.
 fn date_string_to_days(s: &str) -> Option<i64> {
     // From the right, because a year before 0 starts with a minus sign.
-    let mut parts = s.rsplitn(3, '-').map(|p| p.parse::<i64>().ok());
-    let (day, month, year) = (parts.next()??, parts.next()??, parts.next()??);
-    if !(1..=31).contains(&day)
-        || !(1..=12).contains(&month)
-        || !(-1_000_000..=1_000_000).contains(&year)
-    {
+    let mut parts = s.rsplitn(3, '-');
+    let day = parse_digits(parts.next()?, 2)?;
+    let month = parse_digits(parts.next()?, 2)?;
+    let year: i64 = parts.next().filter(|y| y.len() >= 4)?.parse().ok()?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=days).contains(&day) || !(-1_000_000..=1_000_000).contains(&year) {
         return None;
     }
     // Days since 0000-03-01, with the leap day at the end of each year.
@@ -2108,6 +2125,63 @@ mod text_tests {
     }
 
     #[test]
+    fn dates_must_exist() {
+        for (text, want) in [
+            ("1970-01-01", Some(0)),
+            ("1969-12-31", Some(-1)),
+            ("2024-02-29", Some(19_782)),
+            ("2000-02-29", Some(11_016)),
+            ("2024-12-31", Some(20_088)),
+            ("2024-5-1", Some(19_844)),
+            ("0000-01-01", Some(-719_528)),
+            // As the exports write them.
+            ("-001-12-31", Some(-719_529)),
+            ("10000-01-01", Some(2_932_897)),
+            ("2023-02-29", None),
+            ("1900-02-29", None),
+            ("2024-02-30", None),
+            ("2024-04-31", None),
+            ("2024-01-32", None),
+            ("2024-01-00", None),
+            ("2024-13-01", None),
+            ("2024-00-01", None),
+            // The year is missing, or its century.
+            ("05-01", None),
+            ("24-05-01", None),
+            ("5-1-24", None),
+            ("2024-+5-01", None),
+            ("2024-005-01", None),
+            ("2024--5-01", None),
+            ("20240501", None),
+            ("", None),
+        ] {
+            assert_eq!(date_string_to_days(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn times_and_durations_are_read_in_their_unit() {
+        for (text, unit, want) in [
+            ("23:59:59", TimeUnit::Seconds, Some(86_399)),
+            ("1:2:3", TimeUnit::Seconds, Some(3_723)),
+            ("1:02:03.5", TimeUnit::Millis, Some(3_723_500)),
+            ("-100:00:00", TimeUnit::Seconds, Some(-360_000)),
+            ("-2562047788015:12:55.808", TimeUnit::Millis, Some(i64::MIN)),
+            ("00:00:00.5", TimeUnit::Seconds, None),
+            // No number is a leap second.
+            ("23:59:60", TimeUnit::Seconds, None),
+            ("23:60:00", TimeUnit::Seconds, None),
+            ("12:30:005", TimeUnit::Seconds, None),
+            ("12:30:05.5e1", TimeUnit::Seconds, None),
+            ("12:30:+5", TimeUnit::Seconds, None),
+            ("12:30", TimeUnit::Seconds, None),
+            ("1:12:30:05", TimeUnit::Seconds, None),
+        ] {
+            assert_eq!(parse_time(text, unit), want, "{text:?}");
+        }
+    }
+
+    #[test]
     fn datetimes_are_read_in_their_unit() {
         let day = 1_714_521_600;
         for (text, unit, want) in [
@@ -2132,7 +2206,14 @@ mod text_tests {
             ("2024-05-01T00:00:00+02:00", TimeUnit::Millis, None),
             ("2024-05-01T25:00:00Z", TimeUnit::Millis, None),
             ("9999-01-01T00:00:00Z", TimeUnit::Nanos, None),
+            ("2024-05-01T1:2:3Z", TimeUnit::Seconds, Some(day + 3_723)),
             ("2024-13-01T00:00:00Z", TimeUnit::Millis, None),
+            ("2024-02-30T00:00:00Z", TimeUnit::Millis, None),
+            ("2024-05-01T24:00:00Z", TimeUnit::Millis, None),
+            ("2024-05-01T-1:00:00Z", TimeUnit::Millis, None),
+            ("2024-05-01T 1:00:00Z", TimeUnit::Millis, None),
+            ("2016-12-31T23:59:60Z", TimeUnit::Millis, None),
+            ("2024-05-01T00:00:00.5e1Z", TimeUnit::Millis, None),
             ("日期日期日期日期T00:00:00Z", TimeUnit::Millis, None),
         ] {
             assert_eq!(parse_datetime(text, unit), want, "{text:?}");

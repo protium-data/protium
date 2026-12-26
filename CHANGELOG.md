@@ -84,6 +84,11 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   which names the row. Only empty fields are ignored, because some programs end every row
   with a delimiter.
 - A blank line in a CSV file made all columns nullable, although it is not read as a row.
+- `convert --schema` changed dates and times that do not exist: 2024-02-31 became 2024-03-02,
+  the leap second 23:59:60 became midnight, and 25:00:00 was a time of day. In CSV and JSON
+  files, dates such as 20240501 were read as so many days after 1970. All of these do not fit
+  their column now, which gives a warning, or an error with `--strict-schema`. Whole numbers in
+  Parquet and Avro files can still be dates, in the years 0 to 9999.
 
 ## [0.1.0] - 2026-12-25
 
