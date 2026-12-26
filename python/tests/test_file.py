@@ -142,6 +142,17 @@ def test_overwrite(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Order of the columns
+# ---------------------------------------------------------------------------
+
+def test_columns_come_back_in_the_order_of_the_file(tmp_path):
+    path = str(tmp_path / "order.protium")
+    data = {f"column {i * 7 % 30}": np.arange(3) for i in range(30)}
+    pyprotium.write_protium(path, data)
+    assert list(pyprotium.read_protium(path)) == list(data)
+
+
+# ---------------------------------------------------------------------------
 # Creating and replacing files
 # ---------------------------------------------------------------------------
 

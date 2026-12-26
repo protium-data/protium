@@ -176,6 +176,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   the file that was there before was lost. Now it is replaced only when the new one is
   complete, so other programs never read half a file either. The directory must allow new
   files for that.
+- Python: `read_protium` returned the columns in a random order. It is the order of the file.
 
 ## [0.1.0] - 2026-12-25
 

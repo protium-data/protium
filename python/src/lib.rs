@@ -483,7 +483,7 @@ fn write_protium(py: Python<'_>, path: &str, data: &Bound<'_, PyDict>) -> PyResu
 /// Read a flat-column ``.protium`` file as a dict of numpy arrays / Python lists.
 ///
 /// Primitive and boolean columns are returned as numpy ndarrays; ``Utf8`` columns as
-/// ``list[str]``; ``Binary`` columns as ``list[bytes]``.
+/// ``list[str]``; ``Binary`` columns as ``list[bytes]``. They are in the order of the file.
 ///
 /// Raises ``NotImplementedError`` for nullable / nested / dict / semantic
 /// columns — use :func:`read_table` for those (returns a pyarrow Table).
@@ -494,12 +494,11 @@ fn read_protium(py: Python<'_>, path: &str) -> PyResult<PyObject> {
     let registry = CoderRegistry::with_builtins();
     let mut protium_reader = ProtiumReader::new(reader, &registry).map_err(protium_err)?;
 
-    let all = protium_reader.read_all().map_err(protium_err)?;
-
     let dict = PyDict::new(py);
-    for (name, col) in all {
-        let value = logical_column_to_python(py, col)?;
-        dict.set_item(name, value)?;
+    for spec in protium_reader.schema().columns.clone() {
+        let column = protium_reader.read_column(&spec.name);
+        let value = logical_column_to_python(py, column.map_err(protium_err)?)?;
+        dict.set_item(spec.name, value)?;
     }
 
     Ok(dict.into())
