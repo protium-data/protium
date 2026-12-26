@@ -205,6 +205,8 @@ impl<R: Read + Seek> ProtiumReader<R> {
         resolver: Option<SchemaResolver<'_>>,
     ) -> Result<Self> {
         let mut header = [0u8; HEADER_LEN];
+        // What a writer has given back is at the end of the file.
+        inner.seek(SeekFrom::Start(0))?;
         inner
             .read_exact(&mut header)
             .map_err(|e| ProtiumError::Format(format!("cannot read file header: {e}")))?;

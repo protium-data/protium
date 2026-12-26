@@ -1850,3 +1850,17 @@ fn verify_column_reads_the_value_sets_of_columns_with_bloom_filters() {
         assert!(verify(&changed).is_err(), "byte {at} of {}", file.len());
     }
 }
+
+/// What a writer gives back is at its end.
+#[test]
+fn a_reader_goes_to_the_start_of_the_file() {
+    let registry = CoderRegistry::default();
+    let schema = Schema::new(vec![value_column()]);
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    let values = LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 3]));
+    writer.write_column("value", values.clone()).unwrap();
+    let file = writer.finish().unwrap();
+    assert!(file.position() > 0);
+    let mut reader = ProtiumReader::new(file, &registry).unwrap();
+    assert_eq!(reader.read_column("value").unwrap(), values);
+}
