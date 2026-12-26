@@ -153,7 +153,7 @@ impl JsonInferrer {
     /// is read completely.
     pub fn add_reader(&mut self, json: impl BufRead) -> Result<()> {
         let left = self.opts.max_records - self.acc.total_records;
-        for record in records(json)?.take(left) {
+        for record in records(json, None)?.take(left) {
             self.acc.observe(&record?, 0);
         }
         Ok(())
@@ -180,11 +180,22 @@ impl JsonInferrer {
 /// The objects of a JSON array, or of NDJSON, which has one on every line. The first line
 /// that is not blank shows which of them `input` is.
 ///
-/// `input` is read once. An array is read completely, NDJSON one line at a time. Integers
-/// that are too large for 64 bits are strings, unless a float has all of their digits.
+/// `input` is read once. An array is read completely, NDJSON one line at a time.
+///
+/// Integers that are too large for 64 bits are strings if a float does not have all of their
+/// digits. So are fractions, but only where `schema` has decimals.
 pub fn records(
     mut input: impl BufRead,
+    schema: Option<&Schema>,
 ) -> Result<impl Iterator<Item = Result<Map<String, Value>>>> {
+    // The type of a record, as far as it has decimals.
+    let columns = schema.into_iter().flat_map(|schema| &schema.columns);
+    let decimals = columns.filter(|c| has_decimals(&c.logical_type));
+    let fields = decimals.map(|c| FieldSpec::new(&c.name, c.logical_type.clone(), Vec::new()));
+    let lt = LogicalType::Struct {
+        fields: fields.collect(),
+    };
+
     let mut line = String::new();
     let mut number = 0;
     next_line(&mut input, &mut line, &mut number)?;
@@ -192,7 +203,8 @@ pub fn records(
     let mut array = Vec::new();
     if line.trim_start().starts_with('[') {
         input.read_to_string(&mut line)?;
-        array = match parse(&line) {
+        let inner = Box::new(lt.clone());
+        array = match parse(&line, &LogicalType::List { inner }) {
             Ok(Value::Array(items)) => items,
             Ok(value) => vec![value],
             Err(e) => return Err(ProtiumError::Format(format!("JSON parse error: {e}"))),
@@ -215,7 +227,7 @@ pub fn records(
         if line.is_empty() {
             return Ok(None);
         }
-        let value = parse(&line);
+        let value = parse(&line, &lt);
         line.clear();
         match value {
             Ok(Value::Object(record)) => Ok(Some(record)),
@@ -246,15 +258,80 @@ fn next_line(input: &mut impl BufRead, line: &mut String, number: &mut usize) ->
     }
 }
 
-/// Parse JSON. serde_json makes floats of integers that are too large for 64 bits. Those that
-/// lose digits become strings here.
-fn parse(json: &str) -> serde_json::Result<Value> {
+/// Parse JSON. serde_json makes floats of fractions, and of integers that are too large for
+/// 64 bits. Here, integers that lose digits by that become strings, and so do fractions where
+/// type `lt` has decimals.
+fn parse(json: &str, lt: &LogicalType) -> serde_json::Result<Value> {
     let json = json.trim();
-    let value = serde_json::from_str(json)?;
-    if has_large_float(&value) {
-        return serde_json::from_str(&quote_large_integers(json));
+    let mut value = serde_json::from_str(json)?;
+    if has_large_float(&value)
+        && let Some(quoted) = quote_numbers(json, is_large_integer)
+    {
+        value = serde_json::from_str(&quoted)?;
+    }
+    // Short fractions keep their digits, unless they have an exponent that is too small.
+    let is_long = |number: &str| {
+        let fraction = number.len() > 15 && number.contains('.');
+        fraction || number.contains(['e', 'E']) || is_large_integer(number)
+    };
+    if has_decimals(lt)
+        && let Some(quoted) = quote_numbers(json, is_long)
+    {
+        take_decimals(lt, &mut value, &mut serde_json::from_str(&quoted)?);
     }
     Ok(value)
+}
+
+/// Take the decimals in `value`, which has type `lt`, from `quoted`, the same value with
+/// strings for the numbers that lose digits.
+fn take_decimals(lt: &LogicalType, value: &mut Value, quoted: &mut Value) {
+    use LogicalType as T;
+    match (lt, &mut *value, &mut *quoted) {
+        (T::Decimal128 { .. } | T::Decimal256 { .. }, _, Value::String(_)) => {
+            *value = quoted.take();
+        }
+        (T::Nullable { inner } | T::Dictionary { inner }, _, _) => {
+            take_decimals(inner, value, quoted);
+        }
+        (T::List { inner }, Value::Array(values), Value::Array(quoted)) => {
+            for (value, quoted) in values.iter_mut().zip(quoted) {
+                take_decimals(inner, value, quoted);
+            }
+        }
+        (T::Map { value: lt, .. }, Value::Object(values), Value::Object(quoted)) => {
+            for (value, quoted) in values.values_mut().zip(quoted.values_mut()) {
+                take_decimals(lt, value, quoted);
+            }
+        }
+        (T::Struct { fields }, Value::Object(values), Value::Object(quoted)) => {
+            for field in fields {
+                let both = values.get_mut(&field.name).zip(quoted.get_mut(&field.name));
+                if let Some((value, quoted)) = both {
+                    take_decimals(&field.logical_type, value, quoted);
+                }
+            }
+        }
+        // Only objects and lists in a union can have decimals.
+        (T::Union { variants }, Value::Object(_) | Value::Array(_), _) => {
+            for (_, lt) in variants {
+                take_decimals(lt, value, quoted);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a type is a decimal, or has one inside.
+fn has_decimals(lt: &LogicalType) -> bool {
+    use LogicalType as T;
+    match lt {
+        T::Decimal128 { .. } | T::Decimal256 { .. } => true,
+        T::Nullable { inner } | T::List { inner } | T::Dictionary { inner } => has_decimals(inner),
+        T::Map { value, .. } => has_decimals(value),
+        T::Struct { fields } => fields.iter().any(|f| has_decimals(&f.logical_type)),
+        T::Union { variants } => variants.iter().any(|(_, lt)| has_decimals(lt)),
+        _ => false,
+    }
 }
 
 fn has_large_float(value: &Value) -> bool {
@@ -279,34 +356,52 @@ fn is_large_integer(text: &str) -> bool {
     is_integer && text.parse::<i64>().is_err() && text.parse::<u64>().is_err()
 }
 
-/// Put quotes around the integers in `json` that only a float can hold, with fewer digits.
-fn quote_large_integers(json: &str) -> String {
-    let of_number = |c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E');
+/// Put quotes around the numbers in `json` for which `is_long` is true, and which lose digits
+/// as a float. `None` if there are none.
+fn quote_numbers(json: &str, is_long: impl Fn(&str) -> bool) -> Option<String> {
+    let of_number = |b: u8| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E');
     let loses_digits = |number: &str| {
-        let float = number.parse::<f64>();
-        is_large_integer(number) && float.is_ok_and(|float| float.to_string() != number)
+        let float = || Number::from_f64(number.parse().ok()?);
+        is_long(number) && float().is_some_and(|f| digits(&f.to_string()).ne(digits(number)))
     };
-    let mut quoted = String::with_capacity(json.len() + 2);
-    let mut in_string = false;
-    for part in json.split_inclusive('"') {
-        if in_string {
-            quoted.push_str(part);
-            // After an odd number of backslashes, the quote belongs to the string.
-            let text = part.trim_end_matches('"');
-            in_string = (text.len() - text.trim_end_matches('\\').len()) % 2 == 1;
-            continue;
-        }
-        for token in part.split_inclusive(|c| !of_number(c)) {
-            let number = token.trim_end_matches(|c| !of_number(c));
-            if loses_digits(number) {
-                quoted.extend(["\"", number, "\"", &token[number.len()..]]);
-            } else {
-                quoted.push_str(token);
+    let mut quoted = String::new();
+    // Where the part of `json` starts that is not in `quoted`.
+    let mut rest = 0;
+    let mut position = 0;
+    while let Some(byte) = json.as_bytes().get(position) {
+        match byte {
+            b'"' => position += 1 + string_len(&json[position + 1..]),
+            b'-' | b'0'..=b'9' => {
+                let number = &json[position..];
+                let len = number.bytes().take_while(|&b| of_number(b)).count();
+                if loses_digits(&number[..len]) {
+                    quoted.extend([&json[rest..position], "\"", &number[..len], "\""]);
+                    rest = position + len;
+                }
+                position += len;
             }
+            _ => position += 1,
         }
-        in_string = true;
     }
-    quoted
+    (rest > 0).then(|| quoted + &json[rest..])
+}
+
+/// The length of a JSON string with its last quote. `json` starts after the first one.
+fn string_len(json: &str) -> usize {
+    let mut escaped = false;
+    let end = json.bytes().position(|byte| {
+        let end = byte == b'"' && !escaped;
+        escaped = byte == b'\\' && !escaped;
+        end
+    });
+    end.map_or(json.len(), |end| end + 1)
+}
+
+/// The digits of a number, without the zeros at both ends.
+fn digits(number: &str) -> impl Iterator<Item = char> {
+    let (mantissa, _) = number.split_once(['e', 'E']).unwrap_or((number, ""));
+    let digits = mantissa.trim_matches(['-', '0', '.']);
+    digits.chars().filter(|&c| c != '.')
 }
 
 // ---------------------------------------------------------------------------

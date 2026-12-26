@@ -131,6 +131,13 @@ fn check_values(extension: &str, cases: &[Case]) -> String {
     let texts = |file: &str| file.replace('"', "");
     let got = read(&dir, back);
     assert_eq!(texts(&got), texts(&want), "{extension}: {warnings}");
+    if extension == "json" {
+        write(&dir, &file, &format!("[{input}]"));
+        assert_eq!(ok(&dir, &convert), warnings, "array");
+        ok(&dir, &["convert", "x.protium", "-o", back]);
+        assert_eq!(read(&dir, back), got, "array");
+        write(&dir, &file, &input);
+    }
 
     for (i, (lt, value, want)) in cases.iter().enumerate() {
         let case = format!("{extension}: {value} as {lt:?}");
@@ -664,6 +671,79 @@ fn json_integers_that_are_too_large_for_64_bits_keep_their_digits() {
     ];
     check_values("json", &cases);
     check_nested_values(&cases);
+}
+
+/// Decimals have more digits than floats, which JSON numbers are elsewhere.
+#[test]
+fn json_numbers_keep_their_digits_in_decimal_columns() {
+    let decimal = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let wide = LogicalType::Decimal256 {
+        precision: 76,
+        scale: 2,
+    };
+    let float = primitive(DataType::F64);
+    let union = |name: &str, lt| LogicalType::Union {
+        variants: vec![("int".into(), primitive(DataType::I64)), (name.into(), lt)],
+    };
+    let list = |inner| LogicalType::List {
+        inner: Box::new(inner),
+    };
+    let object = |fields: &[(&str, &LogicalType)]| LogicalType::Struct {
+        fields: fields
+            .iter()
+            .map(|(name, lt)| FieldSpec::new(*name, (*lt).clone(), default_encodings(lt)))
+            .collect(),
+    };
+    let long = decimal(38, 20);
+    let map = LogicalType::Map {
+        key: Box::new(LogicalType::Utf8),
+        value: Box::new(nullable(long.clone())),
+    };
+    let fields = object(&[
+        ("d", &long),
+        ("f", &float),
+        ("l", &list(long.clone())),
+        ("m", &map),
+        ("n", &union("float", float.clone())),
+        ("u", &union("o", object(&[("d", &long)]))),
+    ]);
+
+    let digits = "0.12345678901234567891";
+    let rounded = "0.12345678901234568";
+    let variant = format!("{{\"float\":{rounded}}}");
+    let nested = |float: &str, n: &str, u: &str| {
+        format!(
+            "{{\"d\":{digits},\"f\":{float},\"l\":[{digits}],\"m\":{{\"k\":{digits}}},\
+             \"n\":{n},\"u\":{u}}}"
+        )
+    };
+    let u = format!("{{\"d\":{digits}}}");
+    let value = nested(digits, digits, &u);
+    let want = nested(rounded, &variant, &format!("{{\"o\":{u}}}"));
+    let mut cases = vec![
+        (long.clone(), digits, Some(digits)),
+        (nullable(long), digits, Some(digits)),
+        (float.clone(), digits, Some(rounded)),
+        (union("float", float), digits, Some(&variant)),
+        (fields, &value, Some(&want)),
+    ];
+    for (lt, value) in [
+        (wide, "-12345678901234567.25"),
+        (decimal(38, 15), "48.208174000000003"),
+        // The nearest float ends with 1.25, and is printed with 1.2.
+        (decimal(38, 1), "604356472508551.3"),
+    ] {
+        cases.push((lt, value, Some(value)));
+    }
+    let exponent = "1234567890.12345678901e11";
+    cases.push((decimal(38, 0), exponent, Some("123456789012345678901")));
+    check_nested_values(&cases);
+
+    cases.push((decimal(5, 2), "12345678901234567.25", None));
+    cases.push((decimal(5, 2), "1e-7", None));
+    let warnings = check_values("json", &cases);
+    let wider = "is stored as Decimal128(38,2) instead of Decimal128(5,2)";
+    assert!(warnings.contains(wider), "{warnings}");
 }
 
 /// As in exported files.

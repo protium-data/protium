@@ -993,7 +993,7 @@ fn read_json_chunks(
 
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening JSON file '{}'", path.display()))?;
-    let records = protium::schema::json::records(std::io::BufReader::new(file))?;
+    let records = protium::schema::json::records(std::io::BufReader::new(file), Some(schema))?;
     let mut records = records.fuse().peekable();
     let mut chunk = Vec::new();
     // An empty input is one empty chunk.

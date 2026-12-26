@@ -110,6 +110,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - JSON integers that are too large for 64 bits, such as the 20 digits of a SIM card number,
   were rounded: 89860012345678901234 became 89860012345678900000. They are read as text now,
   with all of their digits, so they also fit a decimal column.
+- JSON numbers with more digits than a 64-bit float has were rounded in decimal columns, too:
+  12345678901234567.25 became 12345678901234568.00. They keep all of their digits there now.
 - `convert --schema` took the last of several CSV columns with the same name, and dropped the
   others without a warning. This is an error now, as it is without a schema.
 - Input from a pipe, such as `/dev/stdin` or `<(command)`, could give a file without rows, or
