@@ -16,6 +16,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   of 2 MB. The process needs no more memory than before, and gives nearly all of it back.
 - Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
   that is needed, not to the end of the page.
+- What a file says about its columns and stripes is decoded in about half the time, and only once
+  if several threads read the file.
 - Exports to JSON take 45 to 60 % less CPU time, and JSON input 15 to 45 % (three tables). JSON
   input also needs only half as much memory, and an array of objects a quarter.
 - `infer-schema`, `optimize-schema` and `convert` find the types of CSV and NDJSON files while
