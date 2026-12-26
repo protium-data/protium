@@ -103,6 +103,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Numbers in CSV files that are too large or too small for a 64-bit float, such as `1e400` and
   `1e-400`, became infinite or 0. Their columns are text now, and a schema with floats gives a
   warning, or an error with `--strict-schema`.
+- JSON integers that are too large for 64 bits, such as the 20 digits of a SIM card number,
+  were rounded: 89860012345678901234 became 89860012345678900000. They are read as text now,
+  with all of their digits, so they also fit a decimal column.
 - `convert --schema` took the last of several CSV columns with the same name, and dropped the
   others without a warning. This is an error now, as it is without a schema.
 - Input from a pipe, such as `/dev/stdin` or `<(command)`, could give a file without rows, or

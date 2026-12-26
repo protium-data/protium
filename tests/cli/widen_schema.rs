@@ -140,10 +140,8 @@ fn check_values(extension: &str, cases: &[Case]) -> String {
         if want.is_none() {
             write_schema(i..i + 1);
             let error = fails(&dir, &[&convert[..], &["--strict-schema"]].concat());
-            let text = format!("{:?}", value.trim_matches('"'));
-            let value = if csv { &text } else { *value };
             for part in [format!("'c{i}' does not fit"), format!("row 1 has {value}")] {
-                assert!(error.contains(&part), "{case}: {error}");
+                assert!(texts(&error).contains(&texts(&part)), "{case}: {error}");
             }
         }
     }
@@ -398,6 +396,21 @@ fn json_numbers_do_not_change() {
         (["1.5", "\"x\""], [r#"{"float":1.5}"#, r#"{"string":"x"}"#]),
         (["18446744073709551615", "1"], ["18446744073709551615", "1"]),
         (["2", "1.5"], ["2.0", "1.5"]),
+        // Too large for 64 bits.
+        (
+            ["89860012345678901234", "89860012345678901235"],
+            ["\"89860012345678901234\"", "\"89860012345678901235\""],
+        ),
+        (
+            ["-89860012345678901234", "1"],
+            [r#"{"string":"-89860012345678901234"}"#, r#"{"int":1}"#],
+        ),
+        (
+            [r#"{"b":[-89860012345678901234],"c":"\" 89860012345678901234 \\"}"#; 2],
+            [r#"{"b":["-89860012345678901234"],"c":"\" 89860012345678901234 \\"}"#; 2],
+        ),
+        // A float has all of the digits.
+        (["100000000000000000000", "1e300"], ["1e+20", "1e+300"]),
     ] {
         let lines = |values: [&str; 2]| values.map(|v| format!("{{\"a\":{v}}}\n")).concat();
         write(&dir, "d.json", &lines(values));
@@ -621,6 +634,26 @@ fn numbers_must_be_in_the_range_of_their_type() {
         "csv",
         &[(primitive(DataType::F64), "\"-inf\"", Some("-inf"))],
     );
+}
+
+#[test]
+fn json_integers_that_are_too_large_for_64_bits_keep_their_digits() {
+    let decimal = LogicalType::Decimal128 {
+        precision: 38,
+        scale: 0,
+    };
+    let large = "89860012345678901234";
+    let float = "100000000000000000000";
+    let cases = [
+        (LogicalType::Utf8, large, Some(large)),
+        (decimal, large, Some(large)),
+        (primitive(DataType::I64), large, None),
+        (primitive(DataType::F64), large, None),
+        // A float has all of its digits.
+        (primitive(DataType::F64), float, Some("1e+20")),
+    ];
+    check_values("json", &cases);
+    check_nested_values(&cases);
 }
 
 /// As in exported files.

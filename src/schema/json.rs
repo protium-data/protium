@@ -34,6 +34,9 @@
 //!
 //! If a field is **absent** in some records it is considered nullable.
 //!
+//! Integers that are too large for 64 bits count as strings, unless a float has all of
+//! their digits.
+//!
 //! # Limitations
 //!
 //! * Nested types are inferred recursively but depth is capped at
@@ -170,7 +173,8 @@ impl JsonInferrer {
 /// The objects of a JSON array, or of NDJSON, which has one on every line. The first line
 /// that is not blank shows which of them `input` is.
 ///
-/// `input` is read once. An array is read completely, NDJSON one line at a time.
+/// `input` is read once. An array is read completely, NDJSON one line at a time. Integers
+/// that are too large for 64 bits are strings, unless a float has all of their digits.
 pub fn records(
     mut input: impl BufRead,
 ) -> Result<impl Iterator<Item = Result<Map<String, Value>>>> {
@@ -178,11 +182,14 @@ pub fn records(
     let mut number = 0;
     next_line(&mut input, &mut line, &mut number)?;
 
-    let mut array: Vec<Value> = Vec::new();
+    let mut array = Vec::new();
     if line.trim_start().starts_with('[') {
         input.read_to_string(&mut line)?;
-        array = serde_json::from_str(line.trim())
-            .map_err(|e| ProtiumError::Format(format!("JSON parse error: {e}")))?;
+        array = match parse(&line) {
+            Ok(Value::Array(items)) => items,
+            Ok(value) => vec![value],
+            Err(e) => return Err(ProtiumError::Format(format!("JSON parse error: {e}"))),
+        };
         line = String::new();
     }
     let array = array.into_iter().map(|item| match item {
@@ -201,7 +208,7 @@ pub fn records(
         if line.is_empty() {
             return Ok(None);
         }
-        let value = serde_json::from_str(line.trim());
+        let value = parse(&line);
         line.clear();
         match value {
             Ok(Value::Object(record)) => Ok(Some(record)),
@@ -230,6 +237,58 @@ fn next_line(input: &mut impl BufRead, line: &mut String, number: &mut usize) ->
             return Ok(());
         }
     }
+}
+
+/// Parse JSON. serde_json makes floats of integers that are too large for 64 bits. Those that
+/// lose digits become strings here.
+fn parse(json: &str) -> serde_json::Result<Value> {
+    let json = json.trim();
+    let value = serde_json::from_str(json)?;
+    if has_large_float(&value) {
+        return serde_json::from_str(&quote_large_integers(json));
+    }
+    Ok(value)
+}
+
+fn has_large_float(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.is_f64() && n.as_f64().is_some_and(|f| f.abs() >= 2f64.powi(63)),
+        Value::Array(items) => items.iter().any(has_large_float),
+        Value::Object(fields) => fields.values().any(has_large_float),
+        _ => false,
+    }
+}
+
+/// Put quotes around the integers in `json` that only a float can hold, with fewer digits.
+fn quote_large_integers(json: &str) -> String {
+    let of_number = |c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E');
+    let loses_digits = |number: &str| {
+        let is_integer = !number.contains(['.', 'e', 'E']);
+        let fits = number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok();
+        let float = number.parse::<f64>();
+        is_integer && !fits && float.is_ok_and(|float| float.to_string() != number)
+    };
+    let mut quoted = String::with_capacity(json.len() + 2);
+    let mut in_string = false;
+    for part in json.split_inclusive('"') {
+        if in_string {
+            quoted.push_str(part);
+            // After an odd number of backslashes, the quote belongs to the string.
+            let text = part.trim_end_matches('"');
+            in_string = (text.len() - text.trim_end_matches('\\').len()) % 2 == 1;
+            continue;
+        }
+        for token in part.split_inclusive(|c| !of_number(c)) {
+            let number = token.trim_end_matches(|c| !of_number(c));
+            if loses_digits(number) {
+                quoted.extend(["\"", number, "\"", &token[number.len()..]]);
+            } else {
+                quoted.push_str(token);
+            }
+        }
+        in_string = true;
+    }
+    quoted
 }
 
 // ---------------------------------------------------------------------------
