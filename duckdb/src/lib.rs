@@ -177,6 +177,7 @@ impl VTab for ProtiumVTab {
 
         let mut columns = Vec::with_capacity(schema.columns.len());
         for col_spec in &schema.columns {
+            check_name(&col_spec.name)?;
             let ltype = logical_type_to_duckdb(&col_spec.logical_type)
                 .map_err(|e| format!("read_protium: column '{}': {e}", col_spec.name))?;
             bind.add_result_column(col_spec.name.as_str(), ltype);
@@ -325,6 +326,14 @@ impl VTab for ProtiumVTab {
 // Type mapping: Protium LogicalType → DuckDB LogicalTypeHandle
 // ---------------------------------------------------------------------------
 
+/// Names go to DuckDB as C strings, and duckdb-rs would end the process for a zero byte.
+fn check_name(name: &str) -> Result<(), BoxErr> {
+    if name.contains('\0') {
+        return Err(format!("read_protium: the name {name:?} has a zero byte").into());
+    }
+    Ok(())
+}
+
 /// The DuckDB type for `lt`. DuckDB would leave out a column of a type that it does not know,
 /// and all columns after it would get the values of the one before.
 pub(crate) fn logical_type_to_duckdb(lt: &LogicalType) -> Result<LogicalTypeHandle, BoxErr> {
@@ -362,6 +371,7 @@ fn new_duckdb_type(lt: &LogicalType) -> Result<LogicalTypeHandle, BoxErr> {
             let mut names: Vec<String> = Vec::with_capacity(fields.len());
             let mut handles: Vec<LogicalTypeHandle> = Vec::with_capacity(fields.len());
             for f in fields {
+                check_name(&f.name)?;
                 names.push(f.name.clone());
                 handles.push(logical_type_to_duckdb(&f.logical_type)?);
             }

@@ -410,5 +410,20 @@ else
     echo "    [SKIP] OLD_DUCKDB is not set"
 fi
 
+# ---- 13. Names that DuckDB cannot have ----------------------------------------
+echo ""
+echo "--- Query 10: names with a zero byte ---"
+for row in '{"v":1,"a\u0000b":2}' '{"v":1,"s":{"a\u0000b":2}}'; do
+    echo "${row}" > "${TMPDIR_SMOKE}/name.json"
+    "${PROTIUM_CLI}" convert "${TMPDIR_SMOKE}/name.json" -o "${TMPDIR_SMOKE}/name.protium" 2>/dev/null
+    NAME_OUT="$(duckdb -unsigned :memory: -c "LOAD '${EXT}'; SELECT v FROM read_protium('${TMPDIR_SMOKE}/name.protium');" 2>&1 || true)"
+    if echo "${NAME_OUT}" | grep -q 'the name .* has a zero byte'; then
+        echo "    [PASS] an error, and DuckDB goes on"
+    else
+        echo "    [FAIL] expected an error about the name, got: ${NAME_OUT}"
+        exit 1
+    fi
+done
+
 echo ""
 echo "=== All smoke tests passed ==="

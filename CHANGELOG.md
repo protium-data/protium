@@ -187,6 +187,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - DuckDB: with DuckDB 1.4 and older, columns of times in nanoseconds were left out, and all
   columns after them showed the values of the column before. Now it is an error, which asks for
   DuckDB 2.0 or later.
+- DuckDB: a column with a zero byte in its name ended the whole process. Now it is an error.
 
 ## [0.1.0] - 2026-12-25
 
