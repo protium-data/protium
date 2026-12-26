@@ -1,0 +1,69 @@
+[package]
+name = "protium-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = "1"
+crc32c = "0.6"
+csv = "1"
+libfuzzer-sys = "0.4"
+serde_json = "1"
+protium = { path = "..", features = ["arrow", "schema-asn1", "schema-avro", "schema-csv", "schema-json", "schema-parquet"] }
+zstd = "0.13"
+
+# Not a part of the crate around it.
+[workspace]
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "columns"
+path = "fuzz_targets/columns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "coders"
+path = "fuzz_targets/coders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exports"
+path = "fuzz_targets/exports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "optimize"
+path = "fuzz_targets/optimize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "texts"
+path = "fuzz_targets/texts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asn1"
+path = "fuzz_targets/asn1.rs"
+test = false
+doc = false
+bench = false

@@ -414,7 +414,9 @@ pub trait NonBlockCoder: Coder {
 /// The most values that may be stored without spending any bits on them, such as a long
 /// run of one value. Without a limit, a few damaged bytes could ask for more memory than
 /// there is.
-pub(crate) const MAX_RUN: usize = 1 << 24;
+///
+/// It is smaller in a build for fuzzing, where many runs may follow each other.
+pub(crate) const MAX_RUN: usize = if cfg!(fuzzing) { 1 << 14 } else { 1 << 24 };
 
 /// Whole-buffer coder (compressor / decompressor).
 ///

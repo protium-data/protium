@@ -9,6 +9,12 @@ __pycache__/
 .ruff_cache/
 .venv/
 
+# What cargo-fuzz writes
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/Cargo.lock
+
 # Data, except the files for tests and benchmarks
 *.protium
 *.parquet
