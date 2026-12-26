@@ -51,6 +51,10 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - A struct whose fields have different numbers of rows is an error that names the field. If a
   field had more rows than the first one, the rest of its values were lost. In a JSON file with
   only objects like `{"a": {"b": {}, "c": 1}}`, all rows were lost for this reason.
+- A schema cannot have decimals with impossible digits: the precision must be 1 to 38, or 1 to
+  76 for `Decimal256`, and the scale at most the precision. Such a column could be written, but
+  not be read as a table of Arrow. Files that have one can still be opened. Decimals like this
+  in Avro files are imported as bytes, as the specification of Avro demands.
 
 ## [0.1.0] - 2026-12-25
 

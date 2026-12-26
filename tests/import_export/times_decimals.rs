@@ -405,3 +405,70 @@ fn parquet_and_avro_keep_the_values() {
         }
     }
 }
+
+/// Nothing checks the digits of the values. Decimals with more digits than the precision are
+/// kept by every format that has the type, and have statistics and a text.
+#[test]
+fn decimals_with_more_digits_than_the_precision_are_kept() {
+    let small = LogicalType::Decimal128 {
+        precision: 2,
+        scale: 1,
+    };
+    let large = LogicalType::Decimal256 {
+        precision: 40,
+        scale: 40,
+    };
+    let (lowest, highest) = (i128::MIN, i128::MAX);
+    let columns = HashMap::from([
+        (
+            "small".to_owned(),
+            LogicalColumn::Decimal128 {
+                values: vec![123_456, lowest, -5, highest],
+            },
+        ),
+        (
+            "large".to_owned(),
+            LogicalColumn::Decimal256 {
+                values: vec![
+                    I256::from(123_456),
+                    I256::from_parts(lowest, 0),
+                    I256::from(-5),
+                    I256::from_parts(highest, u128::MAX),
+                ],
+            },
+        ),
+    ]);
+    let specs = [("small", small), ("large", large)];
+    let schema = Schema::new(
+        specs
+            .map(|(name, lt)| ColumnSpec::new(name, lt.clone(), default_encodings(&lt)))
+            .into(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let protium = dir.path().join("in.protium");
+    write_protium(&protium, &schema, &columns);
+    assert_eq!(read_protium(&protium).1, columns);
+
+    let file = std::fs::File::open(&protium).unwrap();
+    let mut reader = ProtiumReader::new(file, &CoderRegistry::default()).unwrap();
+    for spec in &schema.columns {
+        let stats = reader.stripe_column_stats(0, &spec.name).unwrap();
+        assert!(stats[0].exact_min().is_some() && stats[0].exact_max().is_some());
+    }
+    for extension in ["parquet", "avro"] {
+        let external = dir.path().join("out").with_extension(extension);
+        let back = dir.path().join("back.protium");
+        convert(&protium, &external, None);
+        convert(&external, &back, None);
+        assert_eq!(read_protium(&back).1, columns, "{extension}");
+    }
+    let text = rows(&schema, &columns, "small");
+    assert_eq!(text[..1], ["12345.6"]);
+    #[cfg(feature = "arrow")]
+    for spec in &schema.columns {
+        let (lt, column) = (&spec.logical_type, &columns[&spec.name]);
+        let array = protium::arrow::to_arrow_array(column.clone(), lt).unwrap();
+        let back = protium::arrow::from_arrow_array(&array, lt).unwrap();
+        assert_eq!(&back, column);
+    }
+}

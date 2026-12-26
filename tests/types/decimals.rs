@@ -8,12 +8,14 @@
 //! - Multi-stripe round-trip.
 //! - Edge cases: zero, `i128::MIN`, `i128::MAX`, negative values.
 //! - Scale=0 and non-zero scale are both preserved (scale is metadata only).
+//! - Which precisions and scales a schema can have, also for `Decimal256`.
 
 use std::io::Cursor;
 
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter,
-    Schema,
+    CoderRegistry, CoderSpec, ColumnSpec, DataType, FieldSpec, LogicalColumn, LogicalType,
+    ProtiumReader, ProtiumWriter, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -87,7 +89,6 @@ fn schema_json_roundtrip_decimal128() {
 
 #[test]
 fn physical_fields_are_two_i64_leaves() {
-    use protium::DataType;
     let lt = LogicalType::Decimal128 {
         precision: 10,
         scale: 3,
@@ -102,6 +103,95 @@ fn physical_fields_are_two_i64_leaves() {
     assert_eq!(fields[0].data_type, DataType::I64);
     assert_eq!(fields[1].role, "low");
     assert_eq!(fields[1].data_type, DataType::I64);
+}
+
+// ---------------------------------------------------------------------------
+// Precision and scale
+// ---------------------------------------------------------------------------
+
+/// `lt`, and types that contain it in every way.
+fn alone_and_nested(lt: LogicalType) -> Vec<LogicalType> {
+    use LogicalType as T;
+    let inner = || Box::new(lt.clone());
+    let number = T::Primitive {
+        data_type: DataType::I64,
+    };
+    vec![
+        T::Nullable { inner: inner() },
+        T::List { inner: inner() },
+        T::Dictionary { inner: inner() },
+        T::Nullable {
+            inner: Box::new(T::Dictionary { inner: inner() }),
+        },
+        T::Struct {
+            fields: vec![FieldSpec::new("f", lt.clone(), default_encodings(&lt))],
+        },
+        T::Map {
+            key: inner(),
+            value: Box::new(number.clone()),
+        },
+        T::Map {
+            key: Box::new(number.clone()),
+            value: inner(),
+        },
+        T::Union {
+            variants: vec![("n".into(), number), ("d".into(), lt.clone())],
+        },
+        lt,
+    ]
+}
+
+/// A decimal has 1 to 38 or 76 digits, of which at most all are after the point.
+#[test]
+fn impossible_precision_or_scale_is_an_error_in_every_type() {
+    let small = |precision, scale| LogicalType::Decimal128 { precision, scale };
+    let large = |precision, scale| LogicalType::Decimal256 { precision, scale };
+    let validate = |lt: LogicalType| {
+        let encodings = default_encodings(&lt);
+        Schema::new(vec![ColumnSpec::new("amount", lt, encodings)]).validate()
+    };
+    for (precision, scale) in [(1, 0), (1, 1), (10, 3), (38, 0), (38, 38)] {
+        for lt in [small(precision, scale), large(precision, scale)] {
+            for lt in alone_and_nested(lt) {
+                validate(lt).unwrap();
+            }
+        }
+    }
+    for lt in alone_and_nested(large(76, 76)) {
+        validate(lt).unwrap();
+    }
+    for (lt, reason) in [
+        (
+            small(0, 0),
+            "the precision of a Decimal128 must be 1 to 38, not 0",
+        ),
+        (
+            small(39, 0),
+            "the precision of a Decimal128 must be 1 to 38, not 39",
+        ),
+        (
+            small(10, 11),
+            "the scale of a Decimal128 must be at most its precision of 10, not 11",
+        ),
+        (
+            large(0, 0),
+            "the precision of a Decimal256 must be 1 to 76, not 0",
+        ),
+        (
+            large(77, 0),
+            "the precision of a Decimal256 must be 1 to 76, not 77",
+        ),
+        (
+            large(50, 255),
+            "the scale of a Decimal256 must be at most its precision of 50, not 255",
+        ),
+    ] {
+        for lt in alone_and_nested(lt) {
+            let error = validate(lt).unwrap_err().to_string();
+            assert!(error.contains("'amount'"), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

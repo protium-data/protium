@@ -605,14 +605,16 @@ fn parse_fixed_type(
 // Union parser
 // ---------------------------------------------------------------------------
 
-/// The type for decimals with `precision` digits, `Binary` if there is none.
+/// The type for decimals with `precision` digits, `Binary` if there is none. Avro demands
+/// it also for a scale that is not possible.
 fn decimal_type(precision: u64, scale: u64) -> LogicalType {
-    let digits = |n: u64| u8::try_from(n).ok().filter(|&n| n <= 76);
-    match (digits(precision), digits(scale)) {
-        (Some(precision), Some(scale)) if precision <= 38 => {
+    match (u8::try_from(precision), u8::try_from(scale)) {
+        (Ok(precision @ 1..=38), Ok(scale)) if scale <= precision => {
             LogicalType::Decimal128 { precision, scale }
         }
-        (Some(precision), Some(scale)) => LogicalType::Decimal256 { precision, scale },
+        (Ok(precision @ 39..=76), Ok(scale)) if scale <= precision => {
+            LogicalType::Decimal256 { precision, scale }
+        }
         _ => LogicalType::Binary,
     }
 }

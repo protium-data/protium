@@ -1050,6 +1050,44 @@ fn validate_nested_type(lt: &LogicalType, column_name: &str, depth: usize) -> Re
     Ok(())
 }
 
+/// Check the precision and scale of all decimals in a type.
+///
+/// [`ColumnSpec::validate`] does not do this, because it also decides which columns of a file
+/// can be read. How decimals are stored does not depend on their digits.
+fn validate_decimals(lt: &LogicalType, column_name: &str) -> Result<()> {
+    let (kind, most, precision, scale) = match lt {
+        LogicalType::Decimal128 { precision, scale } => ("Decimal128", 38, *precision, *scale),
+        LogicalType::Decimal256 { precision, scale } => ("Decimal256", 76, *precision, *scale),
+        LogicalType::Nullable { inner }
+        | LogicalType::List { inner }
+        | LogicalType::Dictionary { inner } => return validate_decimals(inner, column_name),
+        LogicalType::Map { key, value } => {
+            validate_decimals(key, column_name)?;
+            return validate_decimals(value, column_name);
+        }
+        LogicalType::Struct { fields } => {
+            let mut types = fields.iter().map(|field| &field.logical_type);
+            return types.try_for_each(|lt| validate_decimals(lt, column_name));
+        }
+        LogicalType::Union { variants } => {
+            let mut types = variants.iter().map(|(_, lt)| lt);
+            return types.try_for_each(|lt| validate_decimals(lt, column_name));
+        }
+        _ => return Ok(()),
+    };
+    let reason = if precision == 0 || precision > most {
+        format!("the precision of a {kind} must be 1 to {most}, not {precision}")
+    } else if scale > precision {
+        format!("the scale of a {kind} must be at most its precision of {precision}, not {scale}")
+    } else {
+        return Ok(());
+    };
+    Err(ProtiumError::Schema {
+        column: column_name.into(),
+        reason,
+    })
+}
+
 fn depth_error(column_name: &str) -> Result<()> {
     Err(ProtiumError::Schema {
         column: column_name.into(),
@@ -1145,7 +1183,8 @@ impl Schema {
 
     /// Read the schema of a file. Columns that this version does not understand, because a
     /// later one wrote them, get the type [`LogicalType::Unknown`] instead of an error, so
-    /// that the others can be read.
+    /// that the others can be read. Decimals may have digits that [`validate`](Self::validate)
+    /// refuses.
     pub(crate) fn from_file(json: &[u8]) -> Result<Self> {
         let error = match Self::from_json(json) {
             Ok(schema) => return Ok(schema),
@@ -1156,8 +1195,7 @@ impl Schema {
         let Some(columns) = columns.map(std::mem::take) else {
             return Err(error);
         };
-        let mut unknown = false;
-        let mut read = |column: Value| {
+        let read = |column: Value| {
             let name = column.get("name").and_then(Value::as_str);
             let name = name.unwrap_or_default().to_owned();
             let spec = serde_json::from_value::<ColumnSpec>(column).map_err(|e| e.to_string());
@@ -1166,20 +1204,17 @@ impl Schema {
                 Err(ProtiumError::Schema { reason, .. }) => Err(reason),
                 Err(e) => Err(e.to_string()),
             });
-            valid.unwrap_or_else(|reason| {
-                unknown = true;
-                ColumnSpec {
-                    name,
-                    logical_type: LogicalType::Unknown { reason },
-                    encodings: Vec::new(),
-                }
+            valid.unwrap_or_else(|reason| ColumnSpec {
+                name,
+                logical_type: LogicalType::Unknown { reason },
+                encodings: Vec::new(),
             })
         };
-        let columns: Vec<_> = columns.into_iter().map(&mut read).collect();
+        let columns: Vec<_> = columns.into_iter().map(read).collect();
         let mut schema: Schema = serde_json::from_value(rest)?;
         schema.columns = columns;
         // What is wrong is not a column.
-        if !unknown || schema.version != CURRENT_SCHEMA_VERSION {
+        if schema.version != CURRENT_SCHEMA_VERSION {
             return Err(error);
         }
         schema.validate_names()?;
@@ -1190,6 +1225,7 @@ impl Schema {
     pub fn validate(&self) -> Result<()> {
         for col in &self.columns {
             col.validate()?;
+            validate_decimals(&col.logical_type, &col.name)?;
         }
         self.validate_names()
     }
