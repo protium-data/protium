@@ -582,6 +582,27 @@ fn decimals_of_typed_files_fit_or_stay() {
     }
 }
 
+/// They become neither infinite nor 0.
+#[test]
+fn numbers_must_be_in_the_range_of_their_type() {
+    let cases = [
+        (primitive(DataType::F64), "\"1e400\"", None),
+        (primitive(DataType::F64), "\"-1e400\"", None),
+        (primitive(DataType::F64), "\"1e-400\"", None),
+        (primitive(DataType::F32), "\"1e400\"", None),
+        (primitive(DataType::F32), "\"1e39\"", None),
+        (primitive(DataType::F32), "\"1e-46\"", None),
+    ];
+    check_values("csv", &cases[..4]);
+    check_values("json", &cases);
+    check_nested_values(&cases);
+    check_values("parquet", &cases);
+    check_values(
+        "csv",
+        &[(primitive(DataType::F64), "\"-inf\"", Some("-inf"))],
+    );
+}
+
 /// As in exported files.
 #[test]
 fn bytes_are_hexadecimal_digits_in_text_files() {

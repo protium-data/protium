@@ -303,6 +303,33 @@ fn csv_integers_that_a_number_would_change_are_text() {
     assert_eq!(infer(&["-1.5", "1e5"]), number(DataType::F64));
 }
 
+/// As floats, they would become infinite or 0.
+#[test]
+fn csv_numbers_that_are_out_of_range_are_text() {
+    let infer = |value: &str| {
+        let schema = schema_from_csv_str(&format!("a\n1.5\n{value}\n")).unwrap();
+        schema.columns[0].logical_type.clone()
+    };
+    for value in ["1e400", "-1.5E999", "1e-400", "-0.3E-999"] {
+        assert_eq!(infer(value), LogicalType::Utf8, "{value}");
+    }
+    let float = LogicalType::Primitive {
+        data_type: DataType::F64,
+    };
+    for value in [
+        "1e308",
+        "5e-324",
+        "0e999",
+        "-0.0",
+        "0",
+        "inf",
+        "-Infinity",
+        "NaN",
+    ] {
+        assert_eq!(infer(value), float, "{value}");
+    }
+}
+
 #[test]
 fn csv_columns_without_a_name_get_one() {
     let names = |header: &str| {

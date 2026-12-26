@@ -1762,13 +1762,16 @@ fn is_canonical(integer: &str) -> bool {
 }
 
 /// Whether a float is the number that `text` says. Text with fewer digits than the type
-/// has is, such as `0.1`; integers must be exact. `printed` gives the digits of types
-/// with fewer than an `f64`.
+/// has is, such as `0.1`; integers must be exact, and other numbers in the range of the
+/// type. `printed` gives the digits of types with fewer than an `f64`.
 fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> bool {
     if is_integer(text) {
         // Below 2^63, where the cast does not saturate.
         let same = |n: i64| value.abs() < i64::MAX as f64 && value as i64 == n;
         return is_canonical(text) && text.parse().is_ok_and(same);
+    }
+    if !protium::schema::csv::is_in_range(text, value) {
+        return false;
     }
     let Some(printed) = printed else {
         return true;

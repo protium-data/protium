@@ -19,7 +19,8 @@
 //!
 //! Integers that a number type would change make the column `Utf8`: those with leading
 //! zeros or a plus sign (`007`, `+49`), those too long for an `i64`, and those beyond
-//! 2^53 in a column that also has fractions.
+//! 2^53 in a column that also has fractions. So do numbers that are out of the range of
+//! an `f64`, such as `1e400`.
 //!
 //! A column without a name in the header is called `col_0`, `col_1`, … after its
 //! position; see [`crate::schema::csv::column_names`].
@@ -216,7 +217,7 @@ impl ColState {
                 }
                 _ => ScalarKind::Utf8,
             }
-        } else if value.parse::<f64>().is_ok() {
+        } else if value.parse().is_ok_and(|float| is_in_range(value, float)) {
             ScalarKind::Float
         } else if is_uuid(value) {
             ScalarKind::Uuid
@@ -269,6 +270,21 @@ fn is_integer(value: &str) -> bool {
 fn is_canonical(integer: &str) -> bool {
     let digits = integer.strip_prefix('-').unwrap_or(integer);
     integer == "0" || !digits.starts_with(['0', '+'])
+}
+
+/// Whether `float` is the number in `text`, apart from its last digits. It is not if the
+/// number is so large that the float is infinite, or so small that the float is 0.
+#[inline]
+pub fn is_in_range(text: &str, float: f64) -> bool {
+    let has = |digits: std::ops::RangeInclusive<u8>| {
+        let mut number = text.bytes().take_while(|c| !matches!(c, b'e' | b'E'));
+        number.any(|c| digits.contains(&c))
+    };
+    match float {
+        f64::INFINITY | f64::NEG_INFINITY => !has(b'0'..=b'9'),
+        0.0 => !has(b'1'..=b'9'),
+        _ => true,
+    }
 }
 
 /// Infers one [`Schema`] for the rows of several CSV files.
