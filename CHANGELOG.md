@@ -66,6 +66,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - SQL: columns that are not unique are not taken for unique any more. After a join, a second
   `GROUP BY` lost groups, and `count(*) OVER (ORDER BY …)` was too small. `ORDER BY n, k` did not
   sort by `k` in some queries whose rows were in the order of `n` before.
+- SQL: `(x, y) IN (SELECT a.k, b.k …)` compares both columns. It found no rows.
 - Python: `write_table` with a `schema` whose units of time or decimal scales differ from those
   of the table wrote wrong values: 5 seconds became 5 milliseconds. They are converted now,
   and it is an error if that would change a value.

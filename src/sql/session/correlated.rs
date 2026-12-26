@@ -23,7 +23,8 @@ use super::totals::has_subqueries;
 /// that they compare. It avoids these errors of the rule:
 ///
 /// - It finds the column `t.x` by its name only, and takes another one with the same name. See
-///   <https://github.com/apache/datafusion/issues/28751>.
+///   <https://github.com/apache/datafusion/issues/28751>. For `(x, y) IN (SELECT a.k, b.k …)` it
+///   compares both with `a.k`.
 /// - It does not find columns above a join of the subquery.
 /// - It groups by the columns of a condition such as `t.x + 1 = outer.y` and not by `t.x + 1`.
 /// - An aggregate without `GROUP BY` disturbs it also where nothing comes from outside: it gives up
@@ -58,7 +59,11 @@ impl OptimizerRule for Decorrelate {
             LogicalPlan::Join(join) if lateral.is_some() => {
                 LogicalPlan::Join(with_keys_as_filter(join))
             }
-            plan if has_subqueries(&plan)? => plan,
+            plan if has_subqueries(&plan)? => {
+                let rename = |part: LogicalPlan| part.map_expressions(with_unique_names);
+                let plan = plan.map_subqueries(|it| it.transform_down_with_subqueries(rename))?;
+                rename(plan.data)?.data
+            }
             plan => return self.0.rewrite(plan, config),
         };
         let mut has_wrong_rows = false;
@@ -75,42 +80,63 @@ impl OptimizerRule for Decorrelate {
         if !is_misleading {
             first = self.0.rewrite(as_written.data, config);
         }
-        if !is_done(&first)? {
+        if !self.is_done(&first)? {
             let names = config.alias_generator();
             let raised =
                 map_subqueries(plan.clone(), |subquery| raise_conditions(subquery, names))?;
             let second = self.0.rewrite(raised.data, config);
-            if is_done(&second)? {
+            if self.is_done(&second)? {
                 first = second;
             }
         }
-        match first? {
-            result if result.transformed => show(result.data),
+        match first {
+            Ok(result) if result.transformed => show(result.data),
+            // After an error too: the plan can become simpler before the rule gets it again.
             _ => Ok(Transformed::no(plan)),
         }
     }
 }
 
-/// Whether joins have replaced all subqueries. The rule says so also if it changed nothing, or if a
-/// join compares a column that its inputs do not have.
-fn is_done(result: &DfResult<Transformed<LogicalPlan>>) -> DfResult<bool> {
-    let plan = match result {
-        Ok(result) if result.transformed => &result.data,
-        _ => return Ok(false),
-    };
-    let mut is_done = !has_subqueries(plan)?;
+impl Decorrelate {
+    /// Whether joins have replaced the subqueries. The rule says so also if it changed nothing, or if
+    /// a join compares a column that its inputs do not have.
+    fn is_done(&self, result: &DfResult<Transformed<LogicalPlan>>) -> DfResult<bool> {
+        let plan = match result {
+            Ok(result) if result.transformed => &result.data,
+            _ => return Ok(false),
+        };
+        // The values are for another rule. DataFusion computes those that use nothing from outside.
+        let is_for_values = self.0.name() == "scalar_subquery_to_join";
+        let mut is_done = true;
+        plan.apply_expressions(|expr| {
+            expr.apply(|part| {
+                is_done &= match part {
+                    Expr::ScalarSubquery(value) => {
+                        !is_for_values || value.outer_ref_columns.is_empty()
+                    }
+                    Expr::Exists(_) | Expr::InSubquery(_) => is_for_values,
+                    _ => true,
+                };
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(is_done && has_all_columns(plan)?)
+    }
+}
+
+/// Whether the inputs of all joins have the columns that they compare.
+fn has_all_columns(plan: &LogicalPlan) -> DfResult<bool> {
+    let mut has_all = true;
     plan.apply(|part| {
         if let LogicalPlan::Join(join) = part {
             let schemas = [join.left.schema(), join.right.schema()];
             let has_column = |column: &&Column| schemas.iter().any(|it| it.has_column(column));
-            let conditions = join.filter.iter();
-            is_done &= conditions
-                .flat_map(Expr::column_refs)
-                .all(|it| has_column(&it));
+            let mut columns = join.filter.iter().flat_map(Expr::column_refs);
+            has_all &= columns.all(|it| has_column(&it));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(is_done)
+    Ok(has_all)
 }
 
 fn is_lateral(input: &LogicalPlan) -> bool {
@@ -237,6 +263,29 @@ fn map_subqueries(
     }
 }
 
+/// Gives names to the columns of `(x, y) IN (SELECT a.k, b.k …)` that are all different.
+fn with_unique_names(expr: Expr) -> DfResult<Transformed<Expr>> {
+    expr.transform_down(|part| {
+        let Expr::InSubquery(mut part) = part else {
+            return Ok(Transformed::no(part));
+        };
+        let columns = part.subquery.subquery.schema().columns();
+        let names: BTreeSet<_> = columns.iter().map(Column::name).collect();
+        let has_twins = names.len() < columns.len();
+        if has_twins {
+            let columns = columns.into_iter().enumerate();
+            let columns = columns.map(|(i, it)| Expr::Column(it).alias(format!("column{i}")));
+            let input = Arc::clone(&part.subquery.subquery);
+            let plan = Projection::try_new(columns.collect(), input)?;
+            part.subquery.subquery = Arc::new(LogicalPlan::Projection(plan));
+        }
+        Ok(Transformed::new_transformed(
+            Expr::InSubquery(part),
+            has_twins,
+        ))
+    })
+}
+
 /// Hides the parts of a subquery that use nothing from outside.
 fn hide_independent(subquery: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
     let subquery = subquery.map_children(|plan| {
@@ -266,19 +315,36 @@ fn has_misleading_names(subquery: &LogicalPlan) -> DfResult<bool> {
     let mut compared = BTreeSet::new();
     let mut compares_computed = false;
     let mut has_groups = false;
+    let mut unseen = Vec::new();
     subquery.apply_children(|plan| {
         plan.apply(|part| {
-            columns.extend(part.schema().columns());
-            if part.all_out_ref_exprs().is_empty() {
+            let is_independent = part.all_out_ref_exprs().is_empty();
+            let is_seen = !unseen.iter().any(|it| std::ptr::eq(*it, part));
+            if is_seen || !is_independent {
+                columns.extend(part.schema().columns());
+            }
+            if is_independent {
                 return Ok(TreeNodeRecursion::Jump);
             }
             has_groups |= matches!(part, LogicalPlan::Aggregate(_) | LogicalPlan::Distinct(_));
-            if let LogicalPlan::Filter(filter) = part {
-                name_compared(filter.predicate.clone(), |part| {
-                    compared.extend(part.column_refs().into_iter().cloned());
-                    compares_computed |= !matches!(part, Expr::Column(_));
-                    part
-                })?;
+            match part {
+                LogicalPlan::Filter(filter) => {
+                    let conditions = split_conjunction(&filter.predicate).into_iter();
+                    for condition in conditions.filter(|it| it.contains_outer()) {
+                        name_compared(condition.clone(), |part| {
+                            compared.extend(part.column_refs().into_iter().cloned());
+                            compares_computed |= !matches!(part, Expr::Column(_));
+                            part
+                        })?;
+                    }
+                }
+                // No condition above can use the other side of `INTERSECT` or `EXCEPT`.
+                LogicalPlan::Join(join)
+                    if matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti) =>
+                {
+                    unseen.push(join.right.as_ref());
+                }
+                _ => {}
             }
             Ok(TreeNodeRecursion::Continue)
         })

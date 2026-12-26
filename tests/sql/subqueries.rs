@@ -109,6 +109,37 @@ async fn columns_with_the_same_name_are_told_apart() {
 }
 
 #[tokio::test]
+async fn in_compares_every_column_with_its_own() {
+    let tables = [
+        "CREATE TABLE a(k BIGINT) AS VALUES (1), (2), (3)",
+        "CREATE TABLE b(k BIGINT) AS VALUES (2), (3), (9)",
+    ];
+    let pairs = "(SELECT a.k, b.k FROM a JOIN b ON a.k = b.k - 1)";
+    super::session::check(
+        &tables,
+        &[
+            (
+                &format!("SELECT k FROM a WHERE (k, k + 1) IN {pairs} ORDER BY k"),
+                &["1", "2"],
+            ),
+            (
+                &format!("SELECT k FROM a WHERE (k, k + 1) NOT IN {pairs}"),
+                &["3"],
+            ),
+            (
+                &format!("SELECT k FROM a WHERE k IN (SELECT k FROM b WHERE (k, k + 1) IN {pairs})"),
+                &["2"],
+            ),
+            (
+                &format!("SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE (1, b.k) IN {pairs}) AND k > 2"),
+                &["3"],
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_subquery_has_one_result_if_its_condition_converts_a_column() {
     check(&[
         (
@@ -302,6 +333,68 @@ async fn conditions_on_a_partition_can_come_after_its_window_functions() {
         ),
     ])
     .await;
+}
+
+/// DataFusion leaves one of them for another rule.
+#[tokio::test]
+async fn a_query_can_have_several_subqueries() {
+    let queries: [(&str, &[&str]); 6] = [
+        (
+            "SELECT x, y, 100.0 * (SELECT sum(b) FROM u WHERE u.a = t.x AND u.b > 10)
+                / (SELECT sum(b) FROM u) AS share FROM t ORDER BY x, y",
+            &[
+                "1 4 null",
+                "2 2 70.0",
+                "2 3 70.0",
+                "3 2 null",
+                "4 1 null",
+                "null 5 null",
+            ],
+        ),
+        (
+            "SELECT x, coalesce((SELECT max(b) FROM u WHERE a = t.x AND b < 40),
+                (SELECT max(b) FROM u)) FROM t ORDER BY x, y",
+            &["1 10", "2 30", "2 30", "3 40", "4 40", "null 40"],
+        ),
+        (
+            "SELECT x, y FROM t WHERE EXISTS (SELECT 1 FROM u WHERE a = t.x)
+                AND y < (SELECT max(b) / 10 FROM u WHERE a = t.x AND b < 40)",
+            &["2 2"],
+        ),
+        (
+            "SELECT x, y FROM t WHERE y > (SELECT min(a) FROM u)
+                AND EXISTS (SELECT 1 FROM u v JOIN u w ON v.a = w.a WHERE v.a = t.x) ORDER BY x, y",
+            &["1 4", "2 2", "2 3"],
+        ),
+        (
+            "SELECT x FROM t WHERE x NOT IN (SELECT a FROM u WHERE b > 10)
+                AND y > (SELECT count(*) FROM u WHERE a = t.x AND b > 10) ORDER BY x",
+            &["1", "3", "4"],
+        ),
+        (
+            "SELECT x, y IN (SELECT a FROM u WHERE b > t.x * 10),
+                y > (SELECT avg(a) FROM u WHERE a = t.x AND b < 40) FROM t WHERE x < 4 ORDER BY x, y",
+            &["1 false true", "2 true false", "2 false true", "3 true null"],
+        ),
+    ];
+    let [ours, _] = sessions().await;
+    for (query, expected) in queries {
+        assert_eq!(rows(&ours, query).await, *expected, "{query}");
+    }
+}
+
+/// The rule fails until the condition that is always false is gone.
+#[tokio::test]
+async fn a_rule_gets_a_subquery_again_when_it_is_simpler() {
+    let subquery = "FROM (SELECT count(*) AS n, count(DISTINCT b) AS m FROM u) q
+        CROSS JOIN (SELECT a FROM u WHERE t.x >= b AND a BETWEEN 3 AND 2 GROUP BY a) r
+        WHERE q.m = t.x AND q.m <> 3";
+    let values = format!("SELECT x, (SELECT sum(q.n) {subquery}) FROM t WHERE x < 3 ORDER BY x");
+    let rest =
+        format!("SELECT x FROM t WHERE NOT EXISTS (SELECT 1 {subquery}) AND x > 2 ORDER BY x");
+    let [ours, _] = sessions().await;
+    assert_eq!(rows(&ours, &values).await, ["1 null", "2 null", "2 null"]);
+    assert_eq!(rows(&ours, &rest).await, ["3", "4"]);
 }
 
 /// The other types of errors must not cost queries that DataFusion answers.
