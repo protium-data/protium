@@ -112,6 +112,24 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 [profile.release]
 codegen-units = 1
 strip = true
+# After a panic the program ends, so it needs no code that cleans up: 11 MB less with SQL. `main`
+# deletes the temporary files. Tests need that code, so `cargo test --release` compiles all crates
+# twice.
+panic = "abort"
+
+# These crates plan a query and never see its rows. With small instead of fast code the program has
+# 10 MB less, and queries take as long as before.
+[profile.release.package]
+datafusion.opt-level = "s"
+datafusion-catalog.opt-level = "s"
+datafusion-catalog-listing.opt-level = "s"
+datafusion-datasource.opt-level = "s"
+datafusion-expr.opt-level = "s"
+datafusion-optimizer.opt-level = "s"
+datafusion-physical-optimizer.opt-level = "s"
+datafusion-pruning.opt-level = "s"
+datafusion-sql.opt-level = "s"
+sqlparser.opt-level = "s"
 
 # The unit tests do not know the options of criterion, so `cargo bench` leaves them out.
 [lib]

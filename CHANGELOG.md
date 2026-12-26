@@ -24,7 +24,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   they read them, instead of loading the whole file first. For a CSV file of 455 MB,
   `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
   still loaded as a whole. In Rust, use `CsvInferrer::add_reader` and `JsonInferrer::add_reader`.
-- The CLI is smaller: 92 instead of 114 MB with SQL, and 8 MB without.
+- The CLI is smaller: 71 instead of 114 MB with SQL, and 8 MB without.
 - The crate uses Arrow 60 and DataFusion 56 instead of 55 and 47. A program that uses these
   crates too needs the same main versions. SQL has `FILTER (WHERE …)` and `QUALIFY` now, UUIDs
   can be written as `X'…'`, and conditions such as `cell > 9.5` can skip stripes too. `0.0` and
