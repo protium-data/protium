@@ -785,6 +785,26 @@ impl<R: Read + Seek> ProtiumReader<R> {
         self.join_pieces(idx, pieces)
     }
 
+    /// Read everything that the file has about a column, the values and the metadata, and
+    /// compare all checksums.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column does not exist, or if anything is damaged.
+    pub fn verify_column(&mut self, name: &str) -> Result<()> {
+        let column = self.locate(name, 0)?;
+        let meta = Arc::clone(&self.meta);
+        meta.footer.statistics(&mut self.inner, column)?;
+        meta.footer.value_sets(&mut self.inner, column)?;
+        for stripe in 0..self.stripe_count() {
+            self.read_column_piece(column, stripe)?;
+            for leaf in 0..self.leaf_count(column) {
+                self.leaf_filter(stripe, column, leaf)?;
+            }
+        }
+        Ok(())
+    }
+
     fn join_pieces(&self, column: usize, mut pieces: Vec<LogicalColumn>) -> Result<LogicalColumn> {
         if pieces.len() == 1
             && let Some(piece) = pieces.pop()

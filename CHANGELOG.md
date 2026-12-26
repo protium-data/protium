@@ -39,6 +39,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium::schema::write_avro` writes Avro to any writer, not only to a path.
 - `ProtiumReader::compute_stripe_column_stats` for files that were written without statistics,
   and `MinMaxValue::total_cmp`.
+- `ProtiumReader::verify_column`, which reads everything that a file has about a column.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
@@ -138,6 +139,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   wrong for nested columns with nulls inside of their values.
 - `protium stats` showed the smallest and largest value of the first field of a struct as those
   of the whole column, and the same for lists, maps and unions. It shows none for them now.
+- `protium verify` did not read the smallest and largest values and the null counts of the
+  columns, and said OK if they were damaged. Queries use them to skip rows.
 
 ## [0.1.0] - 2026-12-25
 

@@ -4,12 +4,13 @@
 //! All tests use deterministic synthetic data written to temporary files.
 
 use std::fs;
-use std::io::{Write, pipe};
+use std::io::{Cursor, Write, pipe};
 use std::path::PathBuf;
 use std::process::Stdio;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use protium::{CoderRegistry, ProtiumReader};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -473,4 +474,32 @@ fn files_are_written_when_nobody_reads_the_notes() {
     let mut verify = protium_in(&dir, "verify texts.csv");
     let status = verify.stderr(closed_pipe()).status().unwrap();
     assert_eq!(status.code(), Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// verify
+// ---------------------------------------------------------------------------
+
+/// Also the statistics, which nothing needs to read the columns.
+#[test]
+fn verify_notices_every_changed_byte_of_the_metadata() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("x.csv"), "id,name\n1,a\n2,b\n").unwrap();
+    let convert = protium_in(&dir, "convert x.csv -o x.protium")
+        .output()
+        .unwrap();
+    assert!(convert.status.success());
+    let path = dir.path().join("x.protium");
+    let file = fs::read(&path).unwrap();
+    let reader = ProtiumReader::new(Cursor::new(&file), &CoderRegistry::default()).unwrap();
+    let (header, body, _) = reader.region_sizes();
+    for at in (header + body) as usize..file.len() {
+        let mut changed = file.clone();
+        changed[at] ^= 1 << (at % 8);
+        fs::write(&path, changed).unwrap();
+        let out = protium_in(&dir, "verify x.protium").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "byte {at}: {out:?}");
+        assert!(out.stdout.is_empty(), "byte {at}: {out:?}");
+        assert!(!out.stderr.is_empty(), "byte {at}: {out:?}");
+    }
 }

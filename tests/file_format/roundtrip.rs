@@ -1,8 +1,10 @@
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
+use protium::catalog::Catalog;
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, MAGIC,
-    ProtiumError, ProtiumReader, ProtiumWriter, Schema,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, LogicalColumn,
+    LogicalType, MAGIC, ProtiumError, ProtiumReader, ProtiumWriter, Schema,
 };
 
 fn timestamps_column() -> ColumnSpec {
@@ -1701,5 +1703,112 @@ fn every_flipped_bit_in_the_header_is_an_error() {
             }
         }
         assert_eq!(by_checksum, (header - 13) * 8, "every bit of the schema");
+    }
+}
+
+/// Two stripes with several pages, a column group, a Bloom filter, sets of distinct values
+/// and statistics.
+fn file_with_everything(catalog: Option<&Catalog>) -> Vec<u8> {
+    let number = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let nullable = LogicalType::Nullable {
+        inner: Box::new(number.clone()),
+    };
+    let columns = [
+        ("id", number.clone()),
+        ("signal", nullable),
+        ("cell", LogicalType::Utf8),
+        ("operator", LogicalType::Utf8),
+        ("frequency", number),
+    ];
+    let specs = columns.map(|(name, lt)| {
+        let encodings = default_encodings(&lt);
+        ColumnSpec::new(name, lt, encodings)
+    });
+    let group = ["cell", "operator", "frequency"].map(str::to_owned);
+    let schema = Schema::new(specs.to_vec()).with_column_groups(vec![group.to_vec()]);
+    let registry = CoderRegistry::default();
+    let writer = match catalog {
+        Some(catalog) => catalog.open_writer(Vec::new(), schema, &registry),
+        None => ProtiumWriter::new(Vec::new(), schema, &registry),
+    };
+    let writer = writer.unwrap().with_page_rows(100);
+    let mut writer = writer.with_bloom_filters(&["id"]).unwrap();
+    let numbers = |values: Vec<i64>| LogicalColumn::Primitive(ColumnData::I64(values));
+    for stripe in 0..2 {
+        let rows = || (0..300i64).map(|row| row + stripe * 1000);
+        let cells = || rows().map(|row| row * row % 13);
+        let signal = LogicalColumn::Nullable {
+            present: rows().map(|row| row % 3 > 0).collect(),
+            value: Box::new(numbers((0..200).map(|row| -70 - row % 7).collect())),
+        };
+        let columns = [
+            (
+                "id",
+                numbers(rows().map(|row| row * 7919 % 100_003).collect()),
+            ),
+            ("signal", signal),
+            (
+                "cell",
+                LogicalColumn::utf8(cells().map(|c| format!("cell-{c}"))).unwrap(),
+            ),
+            (
+                "operator",
+                LogicalColumn::utf8(cells().map(|c| format!("mno-{}", c % 4))).unwrap(),
+            ),
+            (
+                "frequency",
+                numbers(cells().map(|c| 800 + c % 5 * 100).collect()),
+            ),
+        ];
+        for (name, column) in columns {
+            writer.write_column(name, column).unwrap();
+        }
+        writer.finish_stripe().unwrap();
+    }
+    let file = writer.finish().unwrap();
+
+    let resolver = |hash: &_| catalog.unwrap().lookup_by_hash(hash);
+    let reader = ProtiumReader::new_with_resolver(Cursor::new(&file), &registry, resolver);
+    let mut reader = reader.unwrap();
+    assert!(reader.bloom_filter_bytes().unwrap() > 0);
+    for stripe in 0..2 {
+        assert_eq!(reader.stripe_column_groups(stripe).len(), 1);
+        let filters = reader.stripe_column_filter(stripe, "signal").unwrap();
+        assert!(matches!(
+            filters[1],
+            Some(ContainmentFilter::DistinctSet(_))
+        ));
+        assert!(
+            reader.stripe_column_stats(stripe, "signal").unwrap()[1]
+                .min
+                .is_some()
+        );
+    }
+    file
+}
+
+/// Files from this library have no byte that a reader ignores.
+#[test]
+fn verify_column_notices_every_changed_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let registry = CoderRegistry::default();
+    let verify = |file: &[u8]| {
+        let file = Cursor::new(file);
+        let mut reader = ProtiumReader::new_with_resolver(file, &registry, catalog.resolver())?;
+        let names: Vec<String> = reader.column_names().map(str::to_owned).collect();
+        names.iter().try_for_each(|name| reader.verify_column(name))
+    };
+    for file in [None, Some(&catalog)].map(file_with_everything) {
+        verify(&file).unwrap();
+        let unnoticed = (0..file.len()).filter(|&at| {
+            let mut changed = file.clone();
+            changed[at] ^= 1 << (at % 8);
+            verify(&changed).is_ok()
+        });
+        let unnoticed: Vec<usize> = unnoticed.collect();
+        assert_eq!(unnoticed, [0; 0], "of {} bytes", file.len());
     }
 }
