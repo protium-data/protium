@@ -21,7 +21,7 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayData, RecordBatch, RecordBatchOptions, make_array};
@@ -437,7 +437,7 @@ fn decompress(py: Python<'_>, buf: &[u8]) -> PyResult<PyObject> {
 ///
 /// Parameters
 /// ----------
-/// path : str
+/// path : str | os.PathLike
 ///     Destination file. If it exists, it is replaced when the new one is complete.
 /// data : dict[str, numpy.ndarray | list]
 ///     Column name → column values.  Values may be:
@@ -450,7 +450,7 @@ fn decompress(py: Python<'_>, buf: &[u8]) -> PyResult<PyObject> {
 /// For nullable / nested / semantic columns use :func:`write_table` with a
 /// pyarrow Table or a pandas DataFrame instead.
 #[pyfunction]
-fn write_protium(py: Python<'_>, path: &str, data: &Bound<'_, PyDict>) -> PyResult<()> {
+fn write_protium(py: Python<'_>, path: PathBuf, data: &Bound<'_, PyDict>) -> PyResult<()> {
     // Build schema + collect columns.
     let mut specs: Vec<ColumnSpec> = Vec::new();
     let mut columns: Vec<(String, LogicalColumn)> = Vec::new();
@@ -470,7 +470,7 @@ fn write_protium(py: Python<'_>, path: &str, data: &Bound<'_, PyDict>) -> PyResu
     let schema = Schema::new(specs);
     let registry = CoderRegistry::with_builtins();
 
-    let (file, output) = Output::create(Path::new(path))?;
+    let (file, output) = Output::create(&path)?;
     let mut writer = ProtiumWriter::new(file, schema, &registry).map_err(protium_err)?;
 
     for (name, col) in columns {
@@ -488,11 +488,8 @@ fn write_protium(py: Python<'_>, path: &str, data: &Bound<'_, PyDict>) -> PyResu
 /// Raises ``NotImplementedError`` for nullable / nested / dict / semantic
 /// columns — use :func:`read_table` for those (returns a pyarrow Table).
 #[pyfunction]
-fn read_protium(py: Python<'_>, path: &str) -> PyResult<PyObject> {
-    let file = File::open(path).map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    let reader = BufReader::new(file);
-    let registry = CoderRegistry::with_builtins();
-    let mut protium_reader = ProtiumReader::new(reader, &registry).map_err(protium_err)?;
+fn read_protium(py: Python<'_>, path: PathBuf) -> PyResult<PyObject> {
+    let mut protium_reader = open_reader(&path)?;
 
     let dict = PyDict::new(py);
     for spec in protium_reader.schema().columns.clone() {
@@ -502,6 +499,22 @@ fn read_protium(py: Python<'_>, path: &str) -> PyResult<PyObject> {
     }
 
     Ok(dict.into())
+}
+
+fn open_reader(path: &Path) -> PyResult<ProtiumReader<BufReader<File>>> {
+    let error = |e: &dyn std::fmt::Display| {
+        PyValueError::new_err(format!("cannot read '{}': {e}", path.display()))
+    };
+    let file = BufReader::new(File::open(path).map_err(|e| error(&e))?);
+    let schema_from_catalog = |_: &_| {
+        Err(protium::ProtiumError::Format(
+            "the schema is in a catalog, which pyprotium cannot read. `protium slice --columns \
+             <names> --catalog <directory>` makes a copy that contains it"
+                .into(),
+        ))
+    };
+    let registry = CoderRegistry::with_builtins();
+    ProtiumReader::new_with_resolver(file, &registry, schema_from_catalog).map_err(|e| error(&e))
 }
 
 /// Convert a `LogicalColumn` to a Python object suitable for the `read_protium` return dict.
@@ -940,7 +953,7 @@ const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 ///
 /// Parameters
 /// ----------
-/// path : str
+/// path : str | os.PathLike
 ///     Destination file. If it exists, it is replaced when the new one is complete.
 /// table : pyarrow.Table | pyarrow.RecordBatch | pandas.DataFrame
 ///     Tabular data. Nullable, nested (Struct/List/Map) and semantic
@@ -980,7 +993,7 @@ const DEFAULT_SAMPLE_ROWS: usize = 100_000;
 #[allow(clippy::too_many_arguments)] // Keyword arguments in Python.
 fn write_table(
     py: Python<'_>,
-    path: &str,
+    path: PathBuf,
     table: &Bound<'_, PyAny>,
     optimize: bool,
     stripe_rows: Option<usize>,
@@ -1008,7 +1021,7 @@ fn write_table(
             None => source.clone(),
         };
         let registry = CoderRegistry::with_builtins();
-        let (file, output) = Output::create(Path::new(path))?;
+        let (file, output) = Output::create(&path)?;
         let mut writer = ProtiumWriter::new(file, schema, &registry)
             .and_then(|w| w.with_bloom_filters(&bloom_filters))
             .map_err(protium_err)?;
@@ -1085,8 +1098,8 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
 ///
 /// Parameters
 /// ----------
-/// path : str
-///     Path to a ``.protium`` file.
+/// path : str | os.PathLike
+///     A ``.protium`` file. Its schema must be inside, not in a catalog.
 /// columns : list[str], optional
 ///     When given, only these columns are decoded (column pruning — Protium
 ///     reads only the bytes for the requested columns). Order is preserved.
@@ -1109,16 +1122,13 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
 #[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None, threads=1))]
 fn read_table(
     py: Python<'_>,
-    path: &str,
+    path: PathBuf,
     columns: Option<Vec<String>>,
     stripe_range: Option<(usize, usize)>,
     row_range: Option<(u64, u64)>,
     threads: usize,
 ) -> PyResult<PyObject> {
-    let open = || File::open(path).map(BufReader::new);
-    let reader = open().map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    let registry = CoderRegistry::with_builtins();
-    let protium_reader = ProtiumReader::new(reader, &registry).map_err(protium_err)?;
+    let protium_reader = open_reader(&path)?;
     let full_schema = protium_reader.schema();
 
     // The projected columns, in the requested order.
@@ -1152,7 +1162,7 @@ fn read_table(
         .allow_threads(|| {
             read_batches(
                 &metadata,
-                open,
+                || File::open(&path).map(BufReader::new),
                 &projected,
                 &batch_rows,
                 &arrow_schema,

@@ -159,6 +159,15 @@ def test_columns_come_back_in_the_order_of_the_file(tmp_path):
 DATA = {"x": np.arange(1000)}
 
 
+def test_paths_can_be_path_objects(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    path = tmp_path / "x.protium"
+    pyprotium.write_protium(path, DATA)
+    assert list(pyprotium.read_protium(path)) == ["x"]
+    pyprotium.write_table(path, pa.table({"y": [1]}))
+    assert pyprotium.read_table(path).column_names == ["y"]
+
+
 def fail_in_write_protium(path):
     # The first column is written before the second is found to be longer.
     pyprotium.write_protium(path, {"x": np.arange(3), "y": np.arange(4)})

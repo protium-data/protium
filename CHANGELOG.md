@@ -177,6 +177,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   complete, so other programs never read half a file either. The directory must allow new
   files for that.
 - Python: `read_protium` returned the columns in a random order. It is the order of the file.
+- Python: a path had to be a `str`. `pathlib.Path` and other `os.PathLike` objects work too.
+- Python: for a file that has its schema in a catalog, the error asked for a "schema resolver".
+  It says that Python cannot read such a file, and what to do.
 
 ## [0.1.0] - 2026-12-25
 

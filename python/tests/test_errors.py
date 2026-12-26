@@ -1,4 +1,6 @@
 """Tests for error paths in pyprotium."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -82,13 +84,24 @@ def test_write_protium_list_with_wrong_element_type_raises(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# read_protium() error paths
+# read_protium() and read_table() error paths
 # ---------------------------------------------------------------------------
 
-def test_read_protium_missing_file_raises():
-    """Reading a file that does not exist raises ValueError."""
-    with pytest.raises(ValueError):
-        pyprotium.read_protium("/nonexistent_file_xyz.protium")
+READERS = [pyprotium.read_protium, pyprotium.read_table]
+
+
+@pytest.mark.parametrize("read", READERS)
+def test_read_missing_file_raises(read):
+    """Reading a file that does not exist raises ValueError, which names the file."""
+    with pytest.raises(ValueError, match="'/nonexistent_file_xyz.protium': No such file"):
+        read("/nonexistent_file_xyz.protium")
+
+
+@pytest.mark.parametrize("read", READERS)
+def test_read_file_with_its_schema_in_a_catalog_raises(read):
+    path = Path(__file__).parents[2] / "tests" / "fixtures" / "archive" / "catalog.protium"
+    with pytest.raises(ValueError, match="schema is in a catalog, which pyprotium cannot read"):
+        read(str(path))
 
 
 def test_read_protium_corrupt_file_raises(tmp_path):
