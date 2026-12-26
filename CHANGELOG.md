@@ -183,6 +183,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Python, and `schema_from_arrow` in Rust: the error for a type that cannot be stored did not name
   the column. The usual case is a column without any value, such as a pandas column with only
   `None`.
+- Python: the text of the license was missing in the wheels.
 
 ## [0.1.0] - 2026-12-25
 
