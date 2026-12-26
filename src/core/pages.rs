@@ -77,7 +77,12 @@ pub(crate) fn encode_column(
         reason,
     };
     let pages = count_pages(&data, lt, page_rows);
-    let data = if pages == 0 { data.slice(0, 1)? } else { data };
+    let data = if pages == 0 {
+        data.check_nulls()?;
+        data.slice(0, 1)?
+    } else {
+        data
+    };
     let ends = page_ends(data.row_count(), pages, page_rows);
     let parts = data.decompose(lt)?;
     if parts.len() != pipelines.len() {

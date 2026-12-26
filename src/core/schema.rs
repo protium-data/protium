@@ -1611,14 +1611,23 @@ impl LogicalColumn {
         BytesColumn::from_values(values).map(Self::Binary)
     }
 
-    /// Return the number of logical rows this column holds.
+    /// Return the number of logical rows this column holds. A struct without fields does not
+    /// know it and has 0.
     pub fn row_count(&self) -> usize {
-        match self {
+        self.known_row_count().unwrap_or(0)
+    }
+
+    /// The number of rows, or `None` for a struct without fields, or with only such structs
+    /// as fields.
+    fn known_row_count(&self) -> Option<usize> {
+        Some(match self {
             Self::Primitive(d) => d.len(),
             Self::Utf8(v) => v.len(),
             Self::Binary(v) => v.len(),
             Self::Dictionary { indices, .. } => indices.len(),
-            Self::Struct { fields } => fields.first().map_or(0, |(_, col)| col.row_count()),
+            Self::Struct { fields } => {
+                return fields.iter().find_map(|(_, col)| col.known_row_count());
+            }
             Self::List { offsets, .. } | Self::Map { offsets, .. } => {
                 offsets.len().saturating_sub(1)
             }
@@ -1634,7 +1643,7 @@ impl LogicalColumn {
             }
             Self::Decimal256 { values } => values.len(),
             Self::Uuid(v) => v.len(),
-        }
+        })
     }
 
     /// Dictionary-encode texts into a `Dictionary { inner: Utf8 }` column.
@@ -1771,6 +1780,16 @@ impl LogicalColumn {
                 if col_fields.len() != spec_fields.len() {
                     return Err(schema_error("Struct field count mismatch"));
                 }
+                let mut counts = col_fields
+                    .iter()
+                    .filter_map(|(name, col)| Some((name, col.known_row_count()?)));
+                if let Some((first, rows)) = counts.next()
+                    && let Some((name, other)) = counts.find(|&(_, other)| other != rows)
+                {
+                    return Err(schema_error(&format!(
+                        "struct field '{name}' has {other} rows, but field '{first}' has {rows}"
+                    )));
+                }
                 let mut result = Vec::new();
                 for ((name, col), spec_field) in col_fields.into_iter().zip(spec_fields.iter()) {
                     if name != spec_field.name {
@@ -1833,13 +1852,7 @@ impl LogicalColumn {
                 Ok(result)
             }
             (Self::Nullable { present, value }, LogicalType::Nullable { inner }) => {
-                let present_count = present.iter().filter(|&&p| p).count();
-                if present_count != value.row_count() {
-                    return Err(schema_error(&format!(
-                        "Nullable present count ({present_count}) != value row count ({})",
-                        value.row_count()
-                    )));
-                }
+                check_present(&present, &value)?;
                 let mut result = vec![ColumnData::U8(bools_to_bytes(&present))];
                 result.extend(value.decompose(inner).map_err(|e| match e {
                     ProtiumError::Schema { reason, .. } => {
@@ -1964,6 +1977,20 @@ impl LogicalColumn {
                 Ok(result)
             }
             (_, _) => Err(schema_error("logical column shape does not match schema")),
+        }
+    }
+
+    /// Fail if a nullable column does not have a value for every row that is not null.
+    ///
+    /// [`decompose`](Self::decompose) checks it too, but some rows of a column can fit
+    /// together although the whole column does not.
+    pub(super) fn check_nulls(&self) -> Result<()> {
+        match self {
+            Self::Nullable { present, value } => {
+                check_present(present, value)?;
+                value.check_nulls()
+            }
+            _ => Ok(()),
         }
     }
 
@@ -2302,9 +2329,8 @@ impl LogicalColumn {
 /// count of the outer column, and must be reconstructed from the inner leaves.
 fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usize> {
     if parts.is_empty() {
-        return Err(schema_error(
-            "parts_logical_row_count: empty parts for non-empty type",
-        ));
+        // A struct without fields.
+        return Ok(0);
     }
     match lt {
         LogicalType::Unknown { reason } => Err(schema_error(reason)),
@@ -2326,14 +2352,14 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
         | LogicalType::Map { .. } => Ok(parts[0].len()),
         // Nullable: first leaf is the U8 present bitmap; one entry per row.
         LogicalType::Nullable { .. } => Ok(parts[0].len()),
-        // Struct: recurse on the first field's first leaf (all fields share row count).
+        // Struct: recurse on the first field that has leaves (all fields share row count).
         LogicalType::Struct { fields } => {
-            if fields.is_empty() {
+            let leaves = |field: &FieldSpec| field.logical_type.physical_fields().len();
+            let Some(field) = fields.iter().find(|&field| leaves(field) > 0) else {
                 return Ok(0);
-            }
-            let first_field_leaf_count = fields[0].logical_type.physical_fields().len();
-            let field_parts = &parts[..first_field_leaf_count.min(parts.len())];
-            parts_logical_row_count(field_parts, &fields[0].logical_type)
+            };
+            let field_parts = &parts[..leaves(field).min(parts.len())];
+            parts_logical_row_count(field_parts, &field.logical_type)
         }
         // Union: first leaf is the U8 tag; one entry per row.
         LogicalType::Union { .. } => Ok(parts[0].len()),
@@ -2448,6 +2474,17 @@ pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()>
         if w[1] < w[0] {
             return Err(schema_error("offsets must be non-decreasing"));
         }
+    }
+    Ok(())
+}
+
+fn check_present(present: &[bool], value: &LogicalColumn) -> Result<()> {
+    let rows = present.iter().filter(|&&p| p).count();
+    let values = value.row_count();
+    if values != rows {
+        return Err(schema_error(&format!(
+            "{values} values for {rows} rows that are not null"
+        )));
     }
     Ok(())
 }
@@ -2580,10 +2617,12 @@ impl LogicalColumn {
     /// **compact** storage is sliced correctly — only the values that actually
     /// exist in the requested row range are copied.
     ///
-    /// Returns a `Format` error if `start + len > self.row_count()`.
+    /// Returns a `Format` error if `start + len > self.row_count()`. A struct without fields
+    /// has every range of rows, because it does not know how many there are.
     pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
-        let total = self.row_count();
-        if start.saturating_add(len) > total {
+        if let Some(total) = self.known_row_count()
+            && start.saturating_add(len) > total
+        {
             return Err(ProtiumError::Format(format!(
                 "LogicalColumn::slice: start={start} + len={len} > row_count={total}"
             )));

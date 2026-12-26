@@ -45,6 +45,12 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium slice` and `ProtiumReader::project_to` did not say which column of a damaged file
   they could not copy. The error names the column and the stripe now, like errors of reading.
   Errors about the Bloom filter of a column do so too.
+- A nullable column with too few or too many values is an error in every case. If all its rows
+  were equal, `write_column` wrote it: three rows with the one value 7 came back as 7, 7, 7.
+  Values that are too many were also dropped from columns in a column group.
+- A struct whose fields have different numbers of rows is an error that names the field. If a
+  field had more rows than the first one, the rest of its values were lost. In a JSON file with
+  only objects like `{"a": {"b": {}, "c": 1}}`, all rows were lost for this reason.
 
 ## [0.1.0] - 2026-12-25
 
