@@ -1,38 +1,19 @@
 //! `protium verify` — read everything in a `.protium` file and verify integrity.
 
-use std::fs::File;
 use std::path::Path;
-
-use anyhow::Context;
-use protium::catalog::Catalog;
-use protium::{CoderRegistry, ProtiumReader};
 
 /// Run the `verify` subcommand.
 ///
 /// Opens the `.protium` file, and reads the values and the metadata of every column, see
-/// [`ProtiumReader::verify_column`].
-///
-/// When `catalog_dir` is `Some`, uses [`ProtiumReader::new_with_resolver`] so
-/// catalog-mode files are readable.
+/// [`ProtiumReader::verify_column`](protium::ProtiumReader::verify_column). `catalog_dir` is
+/// only needed for files in catalog mode.
 ///
 /// On success, prints a summary:
 /// ```text
-/// OK: 42 columns × 100000 rows (3 stripes)
+/// OK: 42 column(s) × 100000 rows (3 stripe(s)) — 'events.protium'
 /// ```
 pub fn run(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<()> {
-    let registry = CoderRegistry::default();
-    let file = File::open(path).with_context(|| format!("opening '{}'", path.display()))?;
-
-    let mut reader = if let Some(cat_dir) = catalog_dir {
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        ProtiumReader::new_with_resolver(file, &registry, catalog.resolver())
-            .with_context(|| format!("reading '{}' with catalog resolver", path.display()))?
-    } else {
-        ProtiumReader::new(file, &registry)
-            .with_context(|| format!("reading '{}'", path.display()))?
-    };
-
+    let mut reader = super::reader::open(path, catalog_dir)?;
     let columns: Vec<String> = reader.column_names().map(str::to_owned).collect();
     let mut failed = 0usize;
     for name in &columns {

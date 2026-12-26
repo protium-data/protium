@@ -131,7 +131,7 @@ fn open_reader(
     let file = File::open(path).map_err(|e| format!("read_protium: cannot open '{path}': {e}"))?;
     match catalog_dir {
         Some(dir) => {
-            let catalog = Catalog::open(dir)
+            let catalog = Catalog::open_existing(dir)
                 .map_err(|e| format!("read_protium: cannot open catalog '{dir}': {e}"))?;
             let resolver = catalog.resolver();
             ProtiumReader::new_with_resolver(file, registry, resolver).map_err(|e| {

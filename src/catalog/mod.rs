@@ -62,15 +62,20 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Open a catalog at `dir`. Creates the directory if it doesn't exist.
+    /// Open a catalog at `dir` to add schemas. Creates the directory if it doesn't exist.
     /// The directory is treated as the catalog's root — every file directly
     /// inside it whose name matches `<64-hex-chars>.json` is a schema file.
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        if !dir.exists() {
-            fs::create_dir_all(&dir).map_err(ProtiumError::from)?;
+        if !dir.as_ref().exists() {
+            fs::create_dir_all(&dir)?;
         }
-        if !dir.is_dir() {
+        Self::open_existing(dir)
+    }
+
+    /// Open a catalog at `dir` to read schemas. An error if the directory doesn't exist.
+    pub fn open_existing<P: AsRef<Path>>(dir: P) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        if !fs::metadata(&dir)?.is_dir() {
             return Err(ProtiumError::Format(format!(
                 "catalog path is not a directory: {}",
                 dir.display()

@@ -8,9 +8,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
-use anyhow::Context;
-use protium::catalog::Catalog;
-use protium::{CoderRegistry, ColumnSpec, LogicalType, MinMaxValue, ProtiumReader};
+use protium::{ColumnSpec, LogicalType, MinMaxValue, ProtiumReader};
 
 use super::stdout::print;
 use super::widen::is_flat;
@@ -22,28 +20,15 @@ use super::widen::is_flat;
 /// Run the `stats` subcommand.
 ///
 /// Reads `path` and prints either a markdown table (default) or JSON to stdout.
-/// With `no_values`, the smallest and largest values are left out.
-/// When `catalog_dir` is `Some`, uses
-/// [`ProtiumReader::new_with_resolver`] so catalog-mode files are
-/// readable.
+/// With `no_values`, the smallest and largest values are left out. `catalog_dir` is only
+/// needed for files in catalog mode.
 pub fn run(
     path: &Path,
     no_values: bool,
     as_json: bool,
     catalog_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let registry = CoderRegistry::default();
-    let file = File::open(path).with_context(|| format!("opening '{}'", path.display()))?;
-
-    let mut reader = if let Some(cat_dir) = catalog_dir {
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        ProtiumReader::new_with_resolver(file, &registry, catalog.resolver())
-            .with_context(|| format!("reading '{}' with catalog resolver", path.display()))?
-    } else {
-        ProtiumReader::new(file, &registry)
-            .with_context(|| format!("reading '{}'", path.display()))?
-    };
+    let mut reader = super::reader::open(path, catalog_dir)?;
 
     // Gather structural metadata. This does not read any column data.
     let bloom_filter_bytes = reader.bloom_filter_bytes()?;

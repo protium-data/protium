@@ -442,6 +442,30 @@ fn add_schema_replaces_a_damaged_file() {
     assert_eq!(catalog.lookup_by_hash(&hash).unwrap(), simple_schema());
 }
 
+#[test]
+fn open_existing_does_not_create_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let err = Catalog::open_existing(&missing).unwrap_err();
+    let expected = std::io::ErrorKind::NotFound;
+    assert!(
+        matches!(&err, ProtiumError::Io(e) if e.kind() == expected),
+        "{err}"
+    );
+    assert!(!missing.exists());
+
+    let hash = Catalog::open(&missing)
+        .unwrap()
+        .add_schema(&simple_schema())
+        .unwrap();
+    let catalog = Catalog::open_existing(&missing).unwrap();
+    assert_eq!(catalog.list_schemas().unwrap(), [hash]);
+
+    let file = catalog.path_for(&hash);
+    let err = Catalog::open_existing(file).unwrap_err();
+    assert!(err.to_string().contains("not a directory"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // 9. Catalog::verify_consistency returns Ok(()) on clean / Err on mismatch
 // ---------------------------------------------------------------------------

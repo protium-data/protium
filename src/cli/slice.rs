@@ -1,12 +1,10 @@
 //! `protium slice` — project a subset of columns from a `.protium` file into a new
 //! `.protium` file (a column "slice").
 
-use std::fs::File;
 use std::path::Path;
 
 use anyhow::Context;
-use protium::catalog::Catalog;
-use protium::{CoderRegistry, ProtiumReader};
+use protium::CoderRegistry;
 
 use super::convert::write_output;
 
@@ -28,23 +26,12 @@ pub fn run(
     if columns.is_empty() {
         anyhow::bail!("--columns must list at least one column");
     }
-    let registry = CoderRegistry::default();
-
-    let in_file = File::open(input).with_context(|| format!("opening '{}'", input.display()))?;
-    let mut reader = if let Some(cat_dir) = catalog_dir {
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        ProtiumReader::new_with_resolver(in_file, &registry, catalog.resolver())
-            .with_context(|| format!("reading '{}' with catalog resolver", input.display()))?
-    } else {
-        ProtiumReader::new(in_file, &registry)
-            .with_context(|| format!("reading '{}'", input.display()))?
-    };
+    let mut reader = super::reader::open(input, catalog_dir)?;
 
     let col_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
     write_output(output, |out| {
         reader
-            .project_to(&col_refs, out.create()?, &registry)
+            .project_to(&col_refs, out.create()?, &CoderRegistry::default())
             .with_context(|| format!("projecting {col_refs:?} into '{}'", output.display()))?;
         Ok(())
     })?;

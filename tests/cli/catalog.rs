@@ -31,6 +31,14 @@ fn protium_cmd() -> Command {
     Command::cargo_bin("protium").expect("protium binary not found")
 }
 
+/// Commands that read `x.protium`.
+const READING_COMMANDS: [&str; 4] = [
+    "stats x.protium",
+    "verify x.protium",
+    "slice x.protium -o out.protium --columns id",
+    "convert x.protium -o out.csv",
+];
+
 /// Run the program in the directory `dir`, with arguments that have no spaces.
 fn run(dir: &TempDir, args: &str) -> Assert {
     let mut command = protium_cmd();
@@ -130,6 +138,29 @@ fn verify_without_catalog_fails_with_resolver_error() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("requires a schema resolver"));
+}
+
+/// A directory that does not exist is a typing error.
+#[test]
+fn commands_that_only_read_do_not_create_a_catalog() {
+    let dir = TempDir::new().unwrap();
+    write_csv_fixture(&dir);
+    let commands = ["catalog list catalgo", "catalog verify catalgo"].map(str::to_owned);
+    let reading = READING_COMMANDS.map(|command| format!("{command} --catalog catalgo"));
+    // Also if the file does not need a catalog.
+    for file in [
+        "convert data.csv -o x.protium --catalog catalog",
+        "convert data.csv -o x.protium",
+    ] {
+        run(&dir, file).success();
+        for command in commands.iter().chain(&reading) {
+            run(&dir, command)
+                .code(1)
+                .stdout("")
+                .stderr(contains("'catalgo'").and(contains("No such file or directory")));
+            assert!(!dir.path().join("catalgo").exists(), "{command}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

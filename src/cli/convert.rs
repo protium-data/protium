@@ -32,8 +32,7 @@ use anyhow::{Context, bail};
 use protium::catalog::Catalog;
 use protium::schema::asn1::BerDecoder;
 use protium::{
-    CoderRegistry, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumReader, ProtiumWriter,
-    Schema,
+    CoderRegistry, DEFAULT_STRIPE_ROWS, LogicalColumn, LogicalType, ProtiumWriter, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -162,8 +161,7 @@ impl ConvertOptions<'_> {
 /// When `opts.catalog_dir` is `Some`:
 /// - If converting external → `.protium`, uses [`Catalog::open_writer`] to emit a
 ///   catalog-mode file and register the schema as a side-effect.
-/// - If converting `.protium` → external, uses [`ProtiumReader::new_with_resolver`]
-///   so catalog-mode inputs are readable.
+/// - If converting `.protium` → external, looks for the schemas of catalog-mode inputs there.
 /// - If neither side is `.protium`, prints a warning and continues without using the
 ///   catalog.
 ///
@@ -615,26 +613,7 @@ fn export_protium(
     csv_strict: bool,
     delimiter: u8,
 ) -> anyhow::Result<()> {
-    // Open the .protium file.
-    let file = File::open(input)
-        .with_context(|| format!("opening .protium file '{}'", input.display()))?;
-    let registry = CoderRegistry::default();
-    let mut reader = if let Some(cat_dir) = catalog_dir {
-        // Catalog mode: use resolver so catalog-mode inputs are readable.
-        let catalog = Catalog::open(cat_dir)
-            .with_context(|| format!("opening catalog at '{}'", cat_dir.display()))?;
-        ProtiumReader::new_with_resolver(file, &registry, catalog.resolver()).with_context(
-            || {
-                format!(
-                    "reading .protium file '{}' with catalog resolver",
-                    input.display()
-                )
-            },
-        )?
-    } else {
-        ProtiumReader::new(file, &registry)
-            .with_context(|| format!("reading .protium file '{}'", input.display()))?
-    };
+    let mut reader = super::reader::open(input, catalog_dir)?;
 
     let schema = reader.schema().clone();
     let columns: HashMap<String, protium::LogicalColumn> = reader

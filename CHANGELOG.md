@@ -40,6 +40,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `ProtiumReader::compute_stripe_column_stats` for files that were written without statistics,
   and `MinMaxValue::total_cmp`.
 - `ProtiumReader::verify_column`, which reads everything that a file has about a column.
+- `Catalog::open_existing`, which does not create the directory.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
@@ -158,6 +159,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   file or directory".
 - If a schema in the catalog was damaged, `protium convert --catalog` wrote files that nobody
   could read. It replaces the damaged schema now.
+- Commands that only read created the directory of `--catalog` if it did not exist, and
+  `protium catalog verify` with a typing error in the name said OK. They fail now, and so does
+  `read_protium` in DuckDB.
 
 ## [0.1.0] - 2026-12-25
 

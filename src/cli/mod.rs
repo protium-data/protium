@@ -10,6 +10,7 @@ pub mod infer_schema;
 pub mod joint_schema;
 pub mod loader;
 pub mod optimize_schema;
+pub mod reader;
 pub mod slice;
 pub mod split;
 #[cfg(feature = "datafusion")]
