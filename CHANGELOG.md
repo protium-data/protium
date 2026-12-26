@@ -150,6 +150,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium compare --codecs` took any name, and showed a size for it if all columns were
   numbers. Now only `zstd`, `lz4` and `snappy` are possible, and `Optimizer::with_terminal`
   leads to an error for unknown names.
+- `protium optimize-schema --zstd-level` took any number, such as 1000. It must be 1 to 22.
 
 ## [0.1.0] - 2026-12-25
 

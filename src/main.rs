@@ -192,7 +192,7 @@ enum Commands {
         /// The level where zstd is used, 1 to 22. Without this option it is 3, or 7 for
         /// columns that get more than 3 % smaller with it. Higher levels take longer to
         /// write, but not to read.
-        #[arg(long, value_name = "LEVEL")]
+        #[arg(long, value_name = "LEVEL", value_parser = clap::value_parser!(i32).range(1..=22))]
         zstd_level: Option<i32>,
     },
 
