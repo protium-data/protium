@@ -23,17 +23,23 @@ pub(super) async fn rows(context: &SessionContext, query: &str) -> Vec<String> {
     rows
 }
 
+/// A session of `session_context`, and one of DataFusion, with these tables.
+pub(super) async fn sessions(tables: &[&str]) -> [SessionContext; 2] {
+    let config = SessionConfig::new().with_target_partitions(4);
+    let ours = session_context(config.clone());
+    let sessions = [ours, SessionContext::new_with_config(config)];
+    for session in &sessions {
+        for table in tables {
+            rows(session, table).await;
+        }
+    }
+    sessions
+}
+
 /// Checks the answers of `session_context`, and that DataFusion alone gives others. If it does not
 /// any more, the code for this error in `src/sql/session.rs` can go.
 pub(super) async fn check(tables: &[&str], queries: &[(&str, &[&str])]) {
-    let config = SessionConfig::new().with_target_partitions(4);
-    let ours = session_context(config.clone());
-    let plain = SessionContext::new_with_config(config);
-    for context in [&ours, &plain] {
-        for table in tables {
-            rows(context, table).await;
-        }
-    }
+    let [ours, plain] = sessions(tables).await;
     for (query, expected) in queries {
         assert_eq!(rows(&ours, query).await, *expected, "{query}");
         // Some answers are wrong only if the threads run in a certain order.
@@ -97,6 +103,24 @@ async fn nulls_match_only_in_is_not_distinct_from() {
                 &["1"],
             ),
         ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn joins_with_a_constant_keep_their_condition() {
+    let tables = [
+        "CREATE TABLE a(d INT NOT NULL) AS VALUES (1), (2), (3)",
+        "CREATE TABLE b(flag BOOLEAN, v INT) AS VALUES (true, 1), (false, 2), (NULL, 3)",
+        "CREATE TABLE c(k INT NOT NULL, x INT NOT NULL) AS VALUES (1, 1), (2, 2), (9, 9)",
+    ];
+    check(
+        &tables,
+        &[(
+            "SELECT a.d, c.x, b.v FROM a LEFT JOIN c ON a.d = c.k JOIN b ON
+                    b.flag = (c.x IS NULL) WHERE c.x > 0 ORDER BY d",
+            &["1 1 2", "2 2 2"],
+        )],
     )
     .await;
 }

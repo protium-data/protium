@@ -8,6 +8,8 @@ mod functions;
 mod keys;
 mod order;
 mod refused;
+mod samples;
+mod set_operations;
 mod totals;
 mod values;
 
@@ -34,6 +36,8 @@ use self::correlated::Decorrelate;
 use self::keys::{LeaveOutAddedGroups, RightKeys, WithRightKeys};
 use self::order::RightOrders;
 use self::refused::{KeepOnError, SecondTry};
+use self::samples::Samples;
+use self::set_operations::{CountEqualRows, MarkOtherJoins};
 use self::totals::CompareTotals;
 use self::values::{RightConversions, RightValues};
 
@@ -59,6 +63,9 @@ use self::values::{RightConversions, RightValues};
 ///   <https://github.com/apache/datafusion/pull/27307>.
 /// - Subqueries that use columns from outside take another column with the same name, and forget
 ///   conditions after `HAVING`. See <https://github.com/apache/datafusion/issues/28751>.
+/// - `INTERSECT ALL` and `EXCEPT ALL` do not count equal rows, and `TABLESAMPLE` reads all rows.
+/// - A condition of a join is forgotten if one side of it becomes a constant, such as
+///   `b.flag = (c.x IS NULL)` with `WHERE c.x > 0`.
 /// - `ORDER BY` with `max`, `min` or `count` as a window function does not sort, and neither do some
 ///   joins of two sorted subqueries. See <https://github.com/apache/datafusion/issues/27422>
 ///   and <https://github.com/apache/datafusion/issues/25052>.
@@ -98,7 +105,7 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
-        .with_relation_planners(vec![Arc::new(RightKeys)])
+        .with_relation_planners(vec![Arc::new(RightKeys), Arc::new(Samples)])
         .with_analyzer_rules(analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())
@@ -135,7 +142,7 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 *rule = Arc::new(Decorrelate(Arc::clone(rule)));
                 continue;
             }
-            "eliminate_cross_join" => has_inner_join_with_equal_nulls,
+            "eliminate_cross_join" => has_inner_join_with_special_keys,
             "extract_equijoin_predicate" => is_join_with_equal_nulls,
             "push_down_filter" => is_condition_on_total,
             "eliminate_duplicated_expr"
@@ -145,7 +152,9 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 *rule = Arc::new(WithRightKeys(Arc::clone(rule)));
                 continue;
             }
-            "single_distinct_aggregation_to_group_by" => {
+            "common_sub_expression_eliminate"
+            | "optimize_unions"
+            | "single_distinct_aggregation_to_group_by" => {
                 *rule = Arc::new(KeepOnError(Arc::clone(rule)));
                 continue;
             }
@@ -156,6 +165,8 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             is_wrong_for,
         });
     }
+    rules.insert(0, Arc::new(CountEqualRows));
+    rules.push(Arc::new(MarkOtherJoins));
     rules
 }
 
@@ -194,12 +205,16 @@ fn is_join_with_equal_nulls(plan: &LogicalPlan) -> DfResult<bool> {
     )
 }
 
-/// The rule compares nulls in all joins of a query as in the last one.
-fn has_inner_join_with_equal_nulls(plan: &LogicalPlan) -> DfResult<bool> {
+/// The rule compares nulls in all joins of a query as in the last one, and forgets a key such as
+/// `true = t.x`, which has a column on one side only.
+fn has_inner_join_with_special_keys(plan: &LogicalPlan) -> DfResult<bool> {
+    let is_special =
+        |(left, right): &(Expr, Expr)| !left.any_column_refs() || !right.any_column_refs();
     any_part(plan, |part| {
         matches!(part, LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner
-                && join.null_equality == NullEquality::NullEqualsNull)
+                && (join.null_equality == NullEquality::NullEqualsNull
+                    || join.on.iter().any(is_special)))
     })
 }
 

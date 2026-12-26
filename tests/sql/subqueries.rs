@@ -397,6 +397,37 @@ async fn a_rule_gets_a_subquery_again_when_it_is_simpler() {
     assert_eq!(rows(&ours, &rest).await, ["3", "4"]);
 }
 
+#[tokio::test]
+async fn a_subquery_can_have_set_operations() {
+    let queries: [(&str, &[&str]); 4] = [
+        (
+            "SELECT x, y FROM t WHERE EXISTS
+                (SELECT a, b FROM u v WHERE v.a > t.x EXCEPT SELECT a, b FROM u WHERE a = 5)",
+            &["1 4"],
+        ),
+        (
+            "SELECT x, y FROM t WHERE x IN
+                (SELECT a FROM u v WHERE v.a >= t.y INTERSECT SELECT a FROM u WHERE b > 10)",
+            &["2 2"],
+        ),
+        (
+            "SELECT x, y FROM t WHERE NOT EXISTS
+                (SELECT a FROM u v WHERE v.a <> t.x EXCEPT SELECT a FROM u WHERE b > 30)
+                ORDER BY x, y",
+            &["null 5"],
+        ),
+        (
+            "SELECT x, y FROM t WHERE EXISTS
+                (SELECT a FROM u v WHERE v.a = t.x INTERSECT ALL SELECT a FROM u WHERE b = 10)",
+            &["1 4"],
+        ),
+    ];
+    let [ours, _] = sessions().await;
+    for (query, expected) in queries {
+        assert_eq!(rows(&ours, query).await, *expected, "{query}");
+    }
+}
+
 /// The other types of errors must not cost queries that DataFusion answers.
 #[tokio::test]
 async fn queries_with_equal_names_and_a_harmless_condition_have_an_answer() {

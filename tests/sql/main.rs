@@ -10,7 +10,9 @@ mod pushdown_equality;
 mod queries;
 mod random_queries;
 mod refused;
+mod samples;
 mod session;
+mod set_operations;
 mod statistics;
 mod subqueries;
 #[path = "../common/table.rs"]

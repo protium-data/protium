@@ -467,6 +467,8 @@ another name: `protium sql "SELECT count(*) FROM jan" jan=2026-01.protium`.
 - Binary columns are shown as hexadecimal digits. Some Parquet files have their texts in such
   columns; `CAST(url AS VARCHAR)` shows them.
 - Compare a UUID with `X'…'`, with its 32 digits between the quotes. A text is an error.
+- `FROM events TABLESAMPLE (10 PERCENT)` takes about 10 % of the rows, and
+  `TABLESAMPLE (100 ROWS)` takes 100 of them. Every row has the same chance.
 
 The SQL comes from [Apache DataFusion](https://datafusion.apache.org/user-guide/sql/), version 56:
 joins, subqueries, `WITH`, window functions and more than 200 functions. Its documentation can
@@ -535,8 +537,6 @@ DataFusion 56 has errors. It answers some queries wrongly, without a message:
 | `a FULL JOIN b USING (k)`, `a RIGHT JOIN b USING (k)` | `k` is null in the rows that only `b` has | `ON a.k = b.k`, and `coalesce(a.k, b.k)` for `k` |
 | `round(price * 1.005, 2)`, if `price` is a decimal | `price * 1.005` is a 64-bit float, so the result can be a cent too small | `round(price * 1.005::decimal(4, 3), 2)` |
 | `SELECT u.k, b.ts … GROUP BY u.k, b.ts \|> AGGREGATE … GROUP BY k, ts`, if `u` is the result of `GROUP BY k` and joined with `b` | Groups are missing | `SELECT * FROM (SELECT … GROUP BY u.k, b.ts) \|> AGGREGATE …` |
-| `INTERSECT ALL`, `EXCEPT ALL` | The number of equal rows | No `ALL`, and `row_number() OVER (PARTITION BY k)` as one more column |
-| `FROM a TABLESAMPLE (10 PERCENT)` | Reads all rows | `FROM a WHERE random() < 0.1` |
 
 DataFusion has [a list of further ones](https://github.com/apache/datafusion/issues/28354).
 

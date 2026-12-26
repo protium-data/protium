@@ -627,7 +627,6 @@ fn queries_of_the_guide_are_still_wrong() {
 ";
     convert_csv(&dir, "a", prices, "2");
     convert_csv(&dir, "b", events, "2");
-    let rows = "row_number() OVER (PARTITION BY k)";
     let grouped = "SELECT u.k, b.ts FROM (SELECT k FROM b GROUP BY k) u
         JOIN b ON u.k = b.k GROUP BY u.k, b.ts";
     let count = "|> AGGREGATE count(*) AS n GROUP BY k, ts |> AGGREGATE count(*) AS n";
@@ -651,16 +650,6 @@ fn queries_of_the_guide_are_still_wrong() {
             &format!("{grouped} {count}"),
             &format!("SELECT * FROM ({grouped}) {count}"),
             "3",
-        ),
-        (
-            "SELECT count(*) FROM (SELECT k FROM a EXCEPT ALL SELECT 2)",
-            &format!("SELECT count(*) FROM (SELECT k, {rows} FROM a EXCEPT SELECT 2, 1)"),
-            "2",
-        ),
-        (
-            "SELECT count(*) FROM a TABLESAMPLE (0 PERCENT)",
-            "SELECT count(*) FROM a WHERE random() < 0",
-            "0",
         ),
     ] {
         let answer = |query: &str| number_from(&dir, query, &["a.protium", "b.protium"]);
