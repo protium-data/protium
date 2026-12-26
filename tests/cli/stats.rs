@@ -681,6 +681,23 @@ fn stats_shows_a_float_as_an_integer_only_if_it_fits() {
     }
 }
 
+/// As a float with 64 bits, 0.1 with 32 bits is 0.10000000149011612.
+#[test]
+fn stats_shows_the_digits_of_short_floats() {
+    let dir = TempDir::new().unwrap();
+    let values = LogicalColumn::Primitive(ColumnData::F32(vec![0.1, 3.4e38, 1e-45]));
+    let column = ("x", primitive(DataType::F32), vec![values]);
+    for file in write_both(&dir, vec![column]) {
+        assert_eq!(table_values(&file, "x")[1], 3.4e38_f64.to_string());
+        assert_eq!(json_columns(&file, &[])["x"]["min"], json!(1e-45));
+    }
+    let values = LogicalColumn::Primitive(ColumnData::F16(vec![f16::from_f32(0.1)]));
+    let column = ("x", primitive(DataType::F16), vec![values]);
+    for file in write_both(&dir, vec![column]) {
+        assert_eq!(json_columns(&file, &[])["x"]["min"], json!(0.099975586));
+    }
+}
+
 /// The smallest value is in the last stripe, and the largest one in the first.
 #[test]
 fn stats_compares_the_values_of_all_stripes() {

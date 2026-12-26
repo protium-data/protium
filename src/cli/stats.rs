@@ -245,7 +245,10 @@ fn stat_value(value: &MinMaxValue) -> StatValue {
         | MinMaxValue::Time { value, .. }
         | MinMaxValue::Duration { value, .. } => StatValue::Integer(value.into()),
         MinMaxValue::Bool(x) => StatValue::Bool(x),
-        MinMaxValue::F16(x) | MinMaxValue::F32(x) => StatValue::Float(x.into()),
+        // As a float with 64 bits, 0.1 would be 0.10000000149011612.
+        MinMaxValue::F16(x) | MinMaxValue::F32(x) => {
+            StatValue::Float(x.to_string().parse().unwrap_or(x.into()))
+        }
         MinMaxValue::F64(x) => StatValue::Float(x),
         MinMaxValue::Utf8(ref s) => StatValue::Str(s.clone()),
         MinMaxValue::Binary(ref b) => {
