@@ -202,6 +202,40 @@ fn csv_no_header_generates_col_names() {
 }
 
 #[test]
+fn csv_rows_with_more_fields_than_columns_are_an_error() {
+    let infer = |csv: &str, has_header| {
+        let opts = CsvInferOptions {
+            has_header,
+            ..CsvInferOptions::default()
+        };
+        schema_from_csv_str_with_options(csv, &opts)
+    };
+    for (csv, has_header, want) in [
+        (
+            "a,b\n1,2\n3,4,x\n",
+            true,
+            "row 2 has 3 fields, but the first line has 2",
+        ),
+        (
+            "a\n1;5,2;5,,x\n",
+            true,
+            "row 1 has 4 fields, but the first line has 1",
+        ),
+        (
+            "1,2\n3,4\n5,6,x\n",
+            false,
+            "row 3 has 3 fields, but the first line has 2",
+        ),
+    ] {
+        let error = infer(csv, has_header).unwrap_err().to_string();
+        assert!(error.contains(want), "{csv:?}: {error}");
+    }
+    // Some programs end every row with a delimiter. Fields can also be missing.
+    let schema = infer("a,b\n1,2,\n3,4,,\"\"\n5\n", true).expect("infer");
+    assert_eq!(schema, infer("a,b\n1,2\n3,4\n5,\n", true).unwrap());
+}
+
+#[test]
 fn csv_types_fit_values_late_in_the_file() {
     let numbers: String = (0..5_000).map(|i| format!("{i}\n")).collect();
     let infer = |last: &str| {

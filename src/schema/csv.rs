@@ -135,6 +135,26 @@ pub fn column_names<'a>(header: impl IntoIterator<Item = &'a str>) -> Vec<String
         .collect()
 }
 
+/// Check that a row has no more fields than the first line, which has one for each of the
+/// `columns`. Additional fields may be empty: some programs end every row with a
+/// delimiter.
+///
+/// `row` is the number of the row, for the message.
+///
+/// # Errors
+///
+/// Returns [`ProtiumError::Format`] if there is a value without a column.
+pub fn check_fields(row: usize, record: &csv::StringRecord, columns: usize) -> Result<()> {
+    let fields = record.len();
+    if fields <= columns || record.iter().skip(columns).all(str::is_empty) {
+        return Ok(());
+    }
+    Err(ProtiumError::Format(format!(
+        "row {row} has {fields} fields, but the first line has {columns}. Check the \
+         delimiter, and put texts that contain it in quotes"
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -354,6 +374,7 @@ impl CsvInferrer {
             let record = record.map_err(|e| {
                 ProtiumError::Format(format!("CSV parse error at row {}: {e}", row + 1))
             })?;
+            check_fields(row + 1, &record, places.len())?;
             for (i, &place) in places.iter().enumerate() {
                 // Fields that a short row does not have are null.
                 let field = record.get(i).unwrap_or("");

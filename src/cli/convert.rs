@@ -377,7 +377,10 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
         && !strict_schema
         && from_fmt != Fmt::Ber
         && std::fs::metadata(input).is_ok_and(|m| m.is_file());
-    let widen = || super::widen::widen(input, loader_fmt, &load_opts, &schema);
+    let widen = || {
+        super::widen::widen(input, loader_fmt, &load_opts, &schema)
+            .with_context(|| format!("loading data from '{}'", input.display()))
+    };
     let left_out = if can_widen && !Output::new(output).replaceable() {
         // What is written to a pipe cannot be taken back.
         import(&widen()?.unwrap_or(schema.clone()))?

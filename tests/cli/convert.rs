@@ -877,3 +877,50 @@ fn csv_errors_name_the_reason() {
         .failure()
         .stderr(predicate::str::contains("duplicate column name"));
 }
+
+/// Such as the texts `Smith, John` without quotes. The values would be in the wrong columns.
+#[test]
+fn csv_rows_with_more_fields_than_the_header_are_an_error() {
+    let dir = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let output = protium_cmd().current_dir(&dir).args(args).output().unwrap();
+        let message = String::from_utf8(output.stderr).unwrap();
+        (output.status.success(), message)
+    };
+    fs::write(dir.path().join("good.csv"), "a,b\n1,2,\n3,4,,\n5\n").unwrap();
+    fs::write(dir.path().join("bad.csv"), "a,b\n1,2\n3,4,x\n5,6\n").unwrap();
+    assert!(run(&["infer-schema", "good.csv", "--out", "s.json"]).0);
+
+    let convert = ["convert", "bad.csv", "-o", "bad.protium"];
+    for args in [
+        &["infer-schema", "bad.csv"][..],
+        &["optimize-schema", "bad.csv"],
+        &["optimize-schema", "good.csv", "bad.csv"],
+        &["compare", "bad.csv"],
+        &convert,
+        &[&convert[..], &["--optimize"]].concat(),
+        &[&convert[..], &["--schema", "s.json"]].concat(),
+        &[&convert[..], &["--schema", "s.json", "--strict-schema"]].concat(),
+    ] {
+        let (success, message) = run(args);
+        assert!(!success, "{args:?}");
+        for part in [
+            "bad.csv",
+            "row 2 has 3 fields, but the first line has 2",
+            "quotes",
+        ] {
+            assert!(message.contains(part), "{args:?}: {message}");
+        }
+        assert!(!dir.path().join("bad.protium").exists(), "{args:?}");
+    }
+
+    // Some programs end every row with a delimiter.
+    for schema in [&[][..], &["--schema", "s.json", "--strict-schema"]] {
+        let args = ["convert", "good.csv", "-o", "good.protium"];
+        let (success, message) = run(&[&args[..], schema].concat());
+        assert!(success, "{message}");
+        assert!(run(&["convert", "good.protium", "-o", "back.csv"]).0);
+        let back = fs::read_to_string(dir.path().join("back.csv")).unwrap();
+        assert_eq!(back, "a,b\n1,2\n3,4\n5,\n");
+    }
+}

@@ -501,6 +501,7 @@ fn read_csv_chunks(
 
     for (row_idx, result) in rdr.records().enumerate() {
         let record = result.with_context(|| format!("reading CSV row {}", row_idx + 1))?;
+        protium::schema::csv::check_fields(row_idx + 1, &record, headers.len())?;
         for (values, place) in raw.iter_mut().zip(&places) {
             if let Some(i) = *place {
                 values.push(record.get(i).unwrap_or(""))?;
