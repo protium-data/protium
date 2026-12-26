@@ -878,6 +878,40 @@ fn csv_errors_name_the_reason() {
         .stderr(predicate::str::contains("duplicate column name"));
 }
 
+/// Such as nulls in a file with one column, where a blank line would not be a row.
+#[test]
+fn csv_files_with_one_column_keep_all_rows() {
+    let dir = TempDir::new().unwrap();
+    let convert = |from: &str, to: &str| {
+        let args = ["convert", from, "-o", to];
+        let output = protium_cmd().current_dir(&dir).args(args).assert();
+        output.success();
+        fs::read(dir.path().join(to)).unwrap()
+    };
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    for (json, csv) in [
+        ("1 null 3 null", "a\n1\n\"\"\n3\n\"\"\n"),
+        ("null null", "a\n\"\"\n\"\"\n"),
+        (r#""x" "" "y" "#, "a\nx\n\"\"\ny\n"),
+        (r#"{"b":"x"} {"b":null} null"#, "a.b\nx\n\"\"\n\"\"\n"),
+    ] {
+        let rows = json.split_whitespace().map(|v| format!("{{\"a\":{v}}}\n"));
+        write("in.json", &rows.collect::<String>());
+        convert("in.json", "1.protium");
+        let exported = convert("1.protium", "1.csv");
+        assert_eq!(String::from_utf8(exported).unwrap(), csv);
+        convert("1.csv", "2.protium");
+        let again = convert("2.protium", "2.csv");
+        assert_eq!(String::from_utf8(again).unwrap(), csv);
+    }
+
+    // Blank lines have no values, so they do not make the column nullable.
+    write("blank.csv", "a\n1\n\n3\n\n");
+    write("rows.csv", "a\n1\n3\n");
+    let same = convert("blank.csv", "1.protium") == convert("rows.csv", "2.protium");
+    assert!(same, "blank lines change the file");
+}
+
 /// Such as the texts `Smith, John` without quotes. The values would be in the wrong columns.
 #[test]
 fn csv_rows_with_more_fields_than_the_header_are_an_error() {

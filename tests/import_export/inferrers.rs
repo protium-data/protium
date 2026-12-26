@@ -106,7 +106,7 @@ fn csv_mixed_int_string_falls_back_to_utf8() {
 
 #[test]
 fn csv_nullable_empty_sentinel() {
-    let csv = "v\n1\n\n3\n";
+    let csv = "v\n1\n\"\"\n3\n";
     let schema = schema_from_csv_str(csv).expect("infer");
     let LogicalType::Nullable { inner } = &schema.columns[0].logical_type else {
         panic!(
@@ -160,7 +160,7 @@ fn csv_multi_column_schema() {
 
 #[test]
 fn csv_all_null_column_defaults_to_nullable_utf8() {
-    let csv = "v\n\n\n\n";
+    let csv = "v\n\"\"\n\"\"\n";
     let schema = schema_from_csv_str(csv).expect("infer");
     let lt = &schema.columns[0].logical_type;
     match lt {
@@ -199,6 +199,27 @@ fn csv_no_header_generates_col_names() {
     assert_eq!(schema.columns.len(), 2);
     assert_eq!(schema.columns[0].name, "col_0");
     assert_eq!(schema.columns[1].name, "col_1");
+}
+
+#[test]
+fn csv_blank_lines_are_not_rows() {
+    let infer = |csv: &str| schema_from_csv_str(csv);
+    for (csv, same) in [
+        ("a,b\n1,2\n\n3,4\n\n\n", "a,b\n1,2\n3,4\n"),
+        ("a,b\r\n1,2\r\n\r\n3,4\r\n", "a,b\n1,2\n3,4\n"),
+        ("\n\na,b\n1,2\n", "a,b\n1,2\n"),
+        ("a\n1\n\n3\n", "a\n1\n3\n"),
+        ("a\n\n\n", "a\n"),
+    ] {
+        assert_eq!(infer(csv).unwrap(), infer(same).unwrap(), "{csv:?}");
+    }
+    // In quotes, they are part of a text.
+    let schema = infer("a,b\n1,\"x\n\ny\"\n").unwrap();
+    assert_eq!(schema.columns[1].logical_type, LogicalType::Utf8);
+
+    // The numbers of rows in messages do not count them either.
+    let error = infer("a,b\n\n1,2\n\n3,4,x\n").unwrap_err().to_string();
+    assert!(error.contains("row 2 has 3 fields"), "{error}");
 }
 
 #[test]
@@ -311,7 +332,7 @@ fn csv_late_null_promotes_to_nullable() {
     for i in 0..14 {
         csv.push_str(&format!("{}\n", i));
     }
-    csv.push('\n'); // row 15: empty = null sentinel
+    csv.push_str("\"\"\n"); // row 15: empty = null sentinel
     let schema = schema_from_csv_str(&csv).expect("infer");
     assert_eq!(schema.columns.len(), 1);
     let LogicalType::Nullable { inner } = &schema.columns[0].logical_type else {
@@ -402,7 +423,7 @@ fn csv_round_trip_int_utf8() {
 
 #[test]
 fn csv_round_trip_nullable_float() {
-    let csv = "score\n1.5\n\n3.0\n";
+    let csv = "score\n1.5\n\"\"\n3.0\n";
     let schema = schema_from_csv_str(csv).expect("infer");
 
     let col = LogicalColumn::Nullable {

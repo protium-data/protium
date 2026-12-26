@@ -24,6 +24,10 @@
 //! A column without a name in the header is called `col_0`, `col_1`, … after its
 //! position; see [`crate::schema::csv::column_names`].
 //!
+//! Blank lines are not rows. The fields that a short row does not have are empty, and a
+//! row with more fields than the first line is an error; see
+//! [`crate::schema::csv::check_fields`].
+//!
 //! Default null sentinels: `""`, `"NULL"`, `"null"`, `"NA"`.
 //!
 //! # Limitations
@@ -267,56 +271,6 @@ fn is_canonical(integer: &str) -> bool {
     integer == "0" || !digits.starts_with(['0', '+'])
 }
 
-/// Preprocess a CSV string so blank lines are replaced by null-sentinel rows.
-///
-/// The csv crate may skip completely blank lines without producing records.
-/// Replacing them with `n_cols` empty quoted fields (`"","",…`) ensures they
-/// are parsed as actual null rows.
-fn normalize_blank_lines(csv: &str, n_cols: usize, delimiter: u8) -> String {
-    // Build a null row: n_cols quoted empty fields separated by the delimiter.
-    // Using `""` avoids ambiguity between "blank line" and "empty field".
-    let delim = char::from(delimiter);
-    let null_row: String = std::iter::repeat_n("\"\"", n_cols)
-        .collect::<Vec<_>>()
-        .join(&delim.to_string());
-
-    let mut out = String::with_capacity(csv.len() + 16);
-    let mut chars = csv.chars().peekable();
-    // We track whether we're at the start of a line to detect blank lines.
-    let mut at_line_start = true;
-    let mut current_line_blank = true;
-
-    while let Some(ch) = chars.next() {
-        if ch == '\n' {
-            if at_line_start || current_line_blank {
-                // Blank line — replace with null row.
-                out.push_str(&null_row);
-            }
-            out.push('\n');
-            at_line_start = true;
-            current_line_blank = true;
-        } else if ch == '\r' {
-            // Skip bare \r (will be followed by \n).
-            if at_line_start || current_line_blank {
-                if chars.peek() != Some(&'\n') {
-                    out.push_str(&null_row);
-                    out.push('\r');
-                }
-            } else {
-                out.push(ch);
-            }
-        } else {
-            out.push(ch);
-            at_line_start = false;
-            current_line_blank = false;
-        }
-    }
-    // If the input ended without a final newline and the last "line" was blank,
-    // replace it (rare, but handle gracefully).
-    // (We don't add a trailing newline here; the csv crate handles EOFs fine.)
-    out
-}
-
 /// Infers one [`Schema`] for the rows of several CSV files.
 ///
 /// The type of a column fits its values in all files. A column that some files do not
@@ -341,22 +295,19 @@ impl CsvInferrer {
     /// Take the rows of one more file into account.
     pub fn add(&mut self, csv: &str) -> Result<()> {
         let opts = &self.opts;
-        let reader = |csv| {
-            csv::ReaderBuilder::new()
-                .delimiter(opts.delimiter)
-                .has_headers(opts.has_header)
-                .flexible(true)
-                .from_reader(csv)
-        };
-        let error = |place: &str, e| ProtiumError::Format(format!("CSV {place} error: {e}"));
-
-        let mut header = reader(csv.as_bytes());
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(opts.delimiter)
+            .has_headers(opts.has_header)
+            .flexible(true)
+            .from_reader(csv.as_bytes());
+        // Without a header, this is the first row, which is read as a row too.
+        let first = reader
+            .headers()
+            .map_err(|e| ProtiumError::Format(format!("CSV header error: {e}")))?;
         let names = if opts.has_header {
-            column_names(header.headers().map_err(|e| error("header", e))?)
+            column_names(first)
         } else {
-            let first = header.records().next().transpose();
-            let columns = first.map_err(|e| error("peek", e))?.map_or(0, |r| r.len());
-            (0..columns).map(|i| format!("col_{i}")).collect()
+            (0..first.len()).map(|i| format!("col_{i}")).collect()
         };
         if names.is_empty() {
             return Err(ProtiumError::Schema {
@@ -367,10 +318,7 @@ impl CsvInferrer {
         let places = places(&mut self.columns, names, self.files > 0);
         self.files += 1;
 
-        // Blank lines may be silently skipped by the csv crate instead of producing an
-        // empty record, so they become rows of empty fields.
-        let normalized = normalize_blank_lines(csv, places.len(), opts.delimiter);
-        for (row, record) in reader(normalized.as_bytes()).records().enumerate() {
+        for (row, record) in reader.records().enumerate() {
             let record = record.map_err(|e| {
                 ProtiumError::Format(format!("CSV parse error at row {}: {e}", row + 1))
             })?;

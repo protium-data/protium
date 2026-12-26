@@ -83,6 +83,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   for example the last part of a text with a comma that has no quotes. That is an error now,
   which names the row. Only empty fields are ignored, because some programs end every row
   with a delimiter.
+- A blank line in a CSV file made all columns nullable, although it is not read as a row.
 
 ## [0.1.0] - 2026-12-25
 
