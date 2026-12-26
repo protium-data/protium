@@ -162,6 +162,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Commands that only read created the directory of `--catalog` if it did not exist, and
   `protium catalog verify` with a typing error in the name said OK. They fail now, and so does
   `read_protium` in DuckDB.
+- For files that were written with `--catalog`, commands without this option spoke of a "schema
+  resolver". They say that the schema is in a catalog, and `protium sql` says how to query
+  such a file.
 
 ## [0.1.0] - 2026-12-25
 

@@ -4,7 +4,7 @@
 //! # Coverage
 //!
 //! 1. `convert --catalog` + `verify --catalog`: CSV → catalog-mode .protium round-trip
-//! 2. `verify` without `--catalog` on a catalog-mode file fails with "requires schema resolver"
+//! 2. Commands that read a catalog-mode file without its catalog: what they say, and that they create nothing
 //! 3. `.protium` → CSV with `--catalog` (export path with resolver)
 //! 4. `protium catalog list <DIR>` lists registered hashes (one per line, 64 hex chars)
 //! 5. `protium catalog verify <DIR>` clean → "OK: N schema(s)"
@@ -43,6 +43,15 @@ const READING_COMMANDS: [&str; 4] = [
 fn run(dir: &TempDir, args: &str) -> Assert {
     let mut command = protium_cmd();
     command.current_dir(dir).args(args.split(' ')).assert()
+}
+
+/// The names of the files in the directory `name` of `dir`.
+fn files_in(dir: &TempDir, name: &str) -> Vec<String> {
+    let files = fs::read_dir(dir.path().join(name)).unwrap();
+    let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort();
+    names
 }
 
 fn schema_with(column: &str) -> Schema {
@@ -108,36 +117,40 @@ fn convert_and_verify_with_catalog() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. verify without --catalog on a catalog-mode file fails
+// 2. Files in catalog mode without their catalog
 // ---------------------------------------------------------------------------
 
 #[test]
-fn verify_without_catalog_fails_with_resolver_error() {
+fn commands_ask_for_the_catalog_that_a_file_needs() {
     let dir = TempDir::new().unwrap();
-    let cat_dir = dir.path().join("catalog");
-    fs::create_dir_all(&cat_dir).unwrap();
+    write_csv_fixture(&dir);
+    run(&dir, "convert data.csv -o x.protium --catalog catalog").success();
+    for command in READING_COMMANDS {
+        let message = "has its schema in a catalog; give its directory with --catalog";
+        run(&dir, command)
+            .code(1)
+            .stdout("")
+            .stderr(contains("'x.protium'").and(contains(message)))
+            .stderr(contains("resolver").not());
+        assert!(!dir.path().join("out.csv").exists(), "{command}");
+    }
+}
 
-    let csv = write_csv_fixture(&dir);
-    let protium = dir.path().join("out.protium");
-
-    // Create a catalog-mode file.
-    protium_cmd()
-        .arg("convert")
-        .arg(&csv)
-        .arg("-o")
-        .arg(&protium)
-        .arg("--catalog")
-        .arg(&cat_dir)
-        .assert()
-        .success();
-
-    // Verify without --catalog should fail with the greppable reason.
-    protium_cmd()
-        .arg("verify")
-        .arg(&protium)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("requires a schema resolver"));
+#[test]
+fn commands_name_a_catalog_that_does_not_have_the_schema() {
+    let dir = TempDir::new().unwrap();
+    write_csv_fixture(&dir);
+    run(&dir, "convert data.csv -o x.protium --catalog catalog").success();
+    let schema = files_in(&dir, "catalog").remove(0).replace(".json", "");
+    fs::create_dir(dir.path().join("other")).unwrap();
+    for command in READING_COMMANDS {
+        run(&dir, &format!("{command} --catalog other"))
+            .code(1)
+            .stdout("")
+            .stderr(contains("'x.protium'").and(contains("'other'")))
+            .stderr(contains(schema.as_str()))
+            .stderr(contains("resolver").not());
+    }
 }
 
 /// A directory that does not exist is a typing error.

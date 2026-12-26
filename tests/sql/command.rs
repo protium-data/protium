@@ -542,3 +542,30 @@ fn sql_prints_the_message_of_an_error_once() {
         assert!(!error.contains("ParserError"), "{error}");
     }
 }
+
+/// `sql` has no option for a catalog, so the message says what to do instead.
+#[test]
+fn sql_explains_files_with_their_schema_in_a_catalog() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("t.csv"), "id,label\n1,a\n2,b\n").unwrap();
+    let protium = |args: &str| {
+        let mut command = protium_cmd();
+        command.current_dir(&dir).args(args.split(' ')).assert()
+    };
+    protium("convert t.csv -o t.protium --catalog catalog").success();
+    let error = error_from(&dir, "SELECT count(*) FROM t", &["t.protium"]);
+    for part in [
+        "'t.protium'",
+        "has its schema in a catalog",
+        "protium slice",
+        "--catalog",
+        "--columns",
+    ] {
+        assert!(error.contains(part), "{part} is missing in {error}");
+    }
+    assert!(!error.contains("resolver"), "{error}");
+
+    protium("slice t.protium -o copy.protium --catalog catalog --columns id,label").success();
+    let rows = number_from(&dir, "SELECT count(*) FROM copy", &["copy.protium"]);
+    assert_eq!(rows, "2");
+}

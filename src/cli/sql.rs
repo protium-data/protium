@@ -13,6 +13,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::TableReference;
+use protium::ProtiumError;
 use protium::sql::ProtiumTableProvider;
 
 /// A parsed `name=path.protium` or bare `path.protium` argument.
@@ -88,8 +89,15 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
     let config =
         SessionConfig::new().set_str("datafusion.sql_parser.enable_ident_normalization", "false");
     let ctx = SessionContext::new_with_config(config);
+    let schema_in_catalog = |_: &_| {
+        Err(ProtiumError::Format(
+            "the file has its schema in a catalog, which sql cannot read. `protium slice` with \
+             --catalog and all columns in --columns writes a file that sql can read"
+                .into(),
+        ))
+    };
     for ta in &table_args {
-        let provider = ProtiumTableProvider::try_new(&ta.path)
+        let provider = ProtiumTableProvider::try_new_with_catalog(&ta.path, schema_in_catalog)
             .with_context(|| format!("opening '{}' as table '{}'", ta.path.display(), ta.name))?;
         // A string would be parsed: `a.b` is the table `b` in the schema `a`.
         let name = TableReference::bare(ta.name.as_str());

@@ -5,17 +5,20 @@ use std::path::Path;
 
 use anyhow::Context;
 use protium::catalog::Catalog;
-use protium::{CoderRegistry, ProtiumReader};
+use protium::{CoderRegistry, ProtiumError, ProtiumReader};
 
 /// Open a `.protium` file, whose schema can be in the catalog in `catalog_dir`.
 pub fn open(path: &Path, catalog_dir: Option<&Path>) -> anyhow::Result<ProtiumReader<File>> {
     let file = File::open(path).with_context(|| format!("opening '{}'", path.display()))?;
-    let registry = CoderRegistry::default();
-    let reader = match catalog_dir.map(open_catalog).transpose()? {
-        Some(catalog) => ProtiumReader::new_with_resolver(file, &registry, catalog.resolver()),
-        None => ProtiumReader::new(file, &registry),
+    let catalog = catalog_dir.map(open_catalog).transpose()?;
+    let schema = |hash: &blake3::Hash| match &catalog {
+        Some(catalog) => catalog.lookup_by_hash(hash),
+        None => Err(ProtiumError::Format(
+            "the file has its schema in a catalog; give its directory with --catalog".into(),
+        )),
     };
-    reader.with_context(|| format!("reading '{}'", path.display()))
+    ProtiumReader::new_with_resolver(file, &CoderRegistry::default(), schema)
+        .with_context(|| format!("reading '{}'", path.display()))
 }
 
 /// Open a catalog that must exist.
