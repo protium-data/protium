@@ -395,6 +395,32 @@ fn unknown_values_can_be_skipped() {
     assert!(error.contains("T.b: a component that cannot"), "{error}");
 }
 
+/// It does not matter whether the unknown alternative is inside of one that is known, nor
+/// whether that comes after `...`.
+#[test]
+fn unknown_alternatives_of_a_choice_in_a_choice_are_no_values() {
+    for marks in ["", "...,"] {
+        let body = format!(
+            "T ::= SEQUENCE {{ a [0] U OPTIONAL, b [1] SEQUENCE OF U }}
+             U ::= CHOICE {{ c [0] INTEGER, {marks} d [1] CHOICE {{ e [0] INTEGER, ... }} }}"
+        );
+        let decoder = decoder("IMPLICIT TAGS", &body);
+        let known = "30(A0(A1(80(05))) A1(80(06) A1(80(07))))";
+        let rows = read(&decoder, &hex(known)).unwrap();
+        assert_eq!(rows, ["d:e:5 [c:6 d:e:7]"]);
+
+        let unknown = "30(A0(A1(81(05))) A1(80(06) A1(81(07)) A1(80(08))))";
+        let error = failure(&decoder, unknown);
+        assert!(
+            error.contains("T.a.d: the type does not define the tag [1]"),
+            "{error}"
+        );
+        let decoder = decoder.skip_unknown(true);
+        let rows = read(&decoder, &hex(unknown)).unwrap();
+        assert_eq!(rows, ["- [c:6 d:e:8]"]);
+    }
+}
+
 /// Cutting or changing a file anywhere gives rows or an error, never a panic.
 #[test]
 fn damaged_files_do_not_panic() {
@@ -658,6 +684,66 @@ mod cli {
                 };
                 assert_eq!(csv, expected, "{more:?}");
             }
+        }
+    }
+
+    /// In Parquet, a union is a struct in which one field is not null.
+    #[test]
+    fn choices_with_an_extension_mark_become_parquet() {
+        use serde_json::{Value, json};
+        fn without_nulls(value: Value) -> Value {
+            match value {
+                Value::Object(fields) => fields
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(name, value)| (name, without_nulls(value)))
+                    .collect(),
+                Value::Array(items) => items.into_iter().map(without_nulls).collect(),
+                other => other,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let text = "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+            T ::= CHOICE { call [0] Call, ..., cell [1] INTEGER, more [2] Call }
+            Call ::= SEQUENCE { id [0] INTEGER, ..., to [1] Address, all [2] SEQUENCE OF Address }
+            Address ::= CHOICE { number [0] IA5String, ..., port [1] INTEGER, own [2] NULL }
+            END";
+        std::fs::write(dir.path().join("m.asn"), text).unwrap();
+        let call = "A2(80(01) A1(81(05)) A2(82() 81(06) 80(41)))";
+        let input = format!("81(07) {call} A0(80(02)) A0(80(03) A1(82()))");
+        std::fs::write(dir.path().join("in.ber"), hex(&input)).unwrap();
+        let read = ["convert", "in.ber", "-o", "o.protium", "--asn1", "m.asn"];
+        protium(&dir, &read).success();
+        protium(&dir, &[&read[..], &["--split"]].concat()).success();
+
+        let rows = |name: &str| -> Vec<Value> {
+            protium(&dir, &["convert", name, "-o", "rows.json"]).success();
+            let text = std::fs::read_to_string(dir.path().join("rows.json")).unwrap();
+            let rows = text.lines().map(|row| serde_json::from_str(row).unwrap());
+            rows.map(without_nulls).collect()
+        };
+        let call = json!({"id": 1, "to": {"port": 5},
+            "all": [{"own": true}, {"port": 6}, {"number": "A"}]});
+        let others = [json!({"id": 2}), json!({"id": 3, "to": {"own": true}})];
+        for (name, expected) in [
+            ("o.cell.protium", vec![json!({"cell": 7})]),
+            ("o.more.protium", vec![call.clone()]),
+            ("o.call.protium", others.to_vec()),
+            (
+                "o.protium",
+                vec![
+                    json!({"T": {"cell": 7}}),
+                    json!({"T": {"more": call}}),
+                    json!({"T": {"call": others[0]}}),
+                    json!({"T": {"call": others[1]}}),
+                ],
+            ),
+        ] {
+            assert_eq!(rows(name), expected);
+            protium(&dir, &["convert", name, "-o", "o.parquet"]).success();
+            protium(&dir, &["convert", "o.parquet", "-o", "back.protium"]).success();
+            assert_eq!(rows("back.protium"), expected);
         }
     }
 

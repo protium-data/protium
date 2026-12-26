@@ -220,6 +220,14 @@ fn extensions_and_copied_components() {
         ),
         "{a:i64? b:bool c:f64}"
     );
+    // The alternative that a record has is never missing.
+    assert_eq!(
+        convert(
+            "T ::= SEQUENCE { a INTEGER, ...,
+                b CHOICE { x INTEGER, ..., y REAL, z CHOICE { v NULL, ..., w REAL } } }"
+        ),
+        "{a:i64 b:<x:i64 y:f64 z:<v:bool w:f64>>?}"
+    );
 }
 
 #[test]

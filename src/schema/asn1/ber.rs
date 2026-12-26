@@ -187,11 +187,7 @@ impl<R: Read> BerReader<'_, R> {
         if let (Some(kind), Data::Choice { fields, .. }) = (full, &mut all.data)
             && let (Some(plan), Some(field)) = (plans.get(kind), fields.get_mut(kind))
         {
-            let mut column = std::mem::replace(field, Column::new(&plan.plan, plan.nullable));
-            if matches!(plan.plan.kind, PlanKind::Struct(_)) {
-                // Only alternatives without components can be unknown inside.
-                column.present = None;
-            }
+            let column = std::mem::replace(field, Column::new(&plan.plan, false));
             chunk = Some((kind, columns(&plan.plan, column)));
         }
         self.waiting = Some(all);
