@@ -1,13 +1,8 @@
 //! `protium stats` — file size and value statistics for a `.protium` file.
 //!
-//! Reads the file's footer metadata to compute per-column on-disk byte sizes,
-//! then optionally reads each column to compute min/max value statistics.
-//! Supports markdown table output (default) and machine-readable JSON output.
-//!
-//! When footer-embedded min/max stats are present (files written with the
-//! default stats-enabled writer), statistics are read directly from the
-//! footer without scanning column data — this makes `protium stats` near-
-//! instant even for very large files.
+//! Everything comes from the metadata of the file, so this is fast for large files too. Only
+//! the data of files that were written without statistics is read. Supports markdown table
+//! output (default) and machine-readable JSON output.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -15,9 +10,10 @@ use std::path::Path;
 
 use anyhow::Context;
 use protium::catalog::Catalog;
-use protium::{CoderRegistry, LogicalColumn, LogicalType, MinMaxValue, ProtiumReader};
+use protium::{CoderRegistry, ColumnSpec, LogicalType, MinMaxValue, ProtiumReader};
 
 use super::stdout::print;
+use super::widen::is_flat;
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -26,8 +22,8 @@ use super::stdout::print;
 /// Run the `stats` subcommand.
 ///
 /// Reads `path` and prints either a markdown table (default) or JSON to stdout.
-/// When `no_values` is `true`, min/max computation is skipped and only byte
-/// sizes are reported.  When `catalog_dir` is `Some`, uses
+/// With `no_values`, the smallest and largest values are left out.
+/// When `catalog_dir` is `Some`, uses
 /// [`ProtiumReader::new_with_resolver`] so catalog-mode files are
 /// readable.
 pub fn run(
@@ -83,45 +79,21 @@ pub fn run(
         };
     }
 
-    // Build per-column stats table (initially with Skipped min/max).
-    let mut col_stats: Vec<ColumnStats> = col_byte_sizes
-        .iter()
-        .zip(schema.columns.iter())
-        .map(|((name, bytes), spec)| ColumnStats {
-            name: name.clone(),
-            type_str: fmt_logical_type(&spec.logical_type),
-            bytes: *bytes,
-            min: StatValue::Skipped,
-            max: StatValue::Skipped,
-            rows_total: meta.row_count,
-            rows_non_null: meta.row_count,
+    let columns = col_byte_sizes.into_iter().zip(&schema.columns);
+    let col_stats: Vec<ColumnStats> = columns
+        .map(|((name, bytes), spec)| {
+            let values = column_values(&mut reader, spec, !no_values).unwrap_or_else(|e| {
+                eprintln!("warning: the values of column '{name}' are not known: {e}");
+                ColumnValues::default()
+            });
+            ColumnStats {
+                type_str: fmt_logical_type(&spec.logical_type),
+                name,
+                bytes,
+                values,
+            }
         })
         .collect();
-
-    if !no_values {
-        for (i, spec) in schema.columns.iter().enumerate() {
-            // Try to read from footer stats first (zero I/O on column data).
-            if let Some((mn, mx, null_count)) =
-                stats_from_footer(&mut reader, &spec.name, meta.stripe_count)
-            {
-                let non_null = meta.row_count.saturating_sub(null_count);
-                col_stats[i].min = mn;
-                col_stats[i].max = mx;
-                col_stats[i].rows_non_null = non_null;
-            } else {
-                // Fall back to reading the column data.
-                let (mn, mx, non_null) = compute_column_stats(
-                    &mut reader,
-                    &spec.name,
-                    &spec.logical_type,
-                    meta.row_count,
-                );
-                col_stats[i].min = mn;
-                col_stats[i].max = mx;
-                col_stats[i].rows_non_null = non_null;
-            }
-        }
-    }
 
     // Render output.
     if as_json {
@@ -194,472 +166,122 @@ impl FileMeta {
 // Column statistics computation
 // ---------------------------------------------------------------------------
 
-/// A computed or deferred statistic value for a single column endpoint.
-#[derive(Debug, Clone)]
-enum StatValue {
-    /// Value computation was skipped (`--no-values` flag).
-    Skipped,
-    /// The column is empty, all-null, or a type that has no canonical min/max.
-    NotAvailable,
-    /// A numeric value (signed integer, unsigned integer, or float), stored as
-    /// f64 for uniformity. Integers that round-trip without loss are serialized
-    /// as JSON integers by [`stat_to_json`].
-    Number(f64),
-    /// A boolean value.
-    Bool(bool),
-    /// A string value (Utf8 column).
-    Str(String),
-    /// A binary value — display as `<N bytes>`.
-    Bytes(usize),
-}
-
+/// What is known about a column.
 struct ColumnStats {
     name: String,
     type_str: String,
     bytes: u64,
-    min: StatValue,
-    max: StatValue,
-    rows_total: u64,
-    rows_non_null: u64,
+    values: ColumnValues,
 }
 
-/// Attempt to read (min, max, total_null_count) for `column_name` from
-/// the footer statistics across all stripes.
-///
-/// Returns `None` if:
-/// - The column has no stats in the footer (stats disabled).
-/// - The column type produces no scalar leaf stats (e.g. Struct, List, Map).
-///
-/// When `Some` is returned, the values are the overall min/max aggregated
-/// across all stripes, and total_null_count is the sum of per-stripe null
-/// counts from the "best" physical leaf.
-fn stats_from_footer(
+/// What is known about the values of a column.
+#[derive(Default)]
+struct ColumnValues {
+    /// Rows that are not null. `None` if they cannot be counted.
+    non_null: Option<u64>,
+    /// `None` if there is no such value, or if it is left out.
+    min: Option<MinMaxValue>,
+    max: Option<MinMaxValue>,
+}
+
+/// Count the rows of a column that are not null and, if `min_max` is set, find its smallest
+/// and largest value.
+fn column_values(
     reader: &mut ProtiumReader<File>,
-    column_name: &str,
-    stripe_count: usize,
-) -> Option<(StatValue, StatValue, u64)> {
-    // Collect per-stripe physical stats.
-    let mut global_min: Option<MinMaxValue> = None;
-    let mut global_max: Option<MinMaxValue> = None;
-    let mut total_null: u64 = 0;
-    let mut any_stats = false;
-
-    for s_idx in 0..stripe_count {
-        let phys = reader.stripe_column_stats(s_idx, column_name).ok()?;
-        // Find the first physical leaf that has actual min/max stats.
-        // For numeric Primitive columns this is leaf 0 (the only leaf).
-        // For Utf8, it's leaf 1 (data). For Nullable, it's leaf 1 (values).
-        // We pick the first leaf that has a non-None min.
-        let (leaf_min, leaf_max) = phys
-            .iter()
-            .find(|l| l.min.is_some())
-            .map(|l| (l.min.clone(), l.max.clone()))
-            .unwrap_or((None, None));
-
-        if leaf_min.is_some() {
-            any_stats = true;
-            global_min = merge_min(global_min.take(), leaf_min);
-            global_max = merge_max(global_max.take(), leaf_max);
+    spec: &ColumnSpec,
+    min_max: bool,
+) -> protium::Result<ColumnValues> {
+    let nullable = matches!(spec.logical_type, LogicalType::Nullable { .. });
+    let min_max = min_max && !is_nested(&spec.logical_type);
+    let stripes = match nullable || min_max {
+        true => reader.stripe_count(),
+        false => 0,
+    };
+    let mut nulls = 0u64;
+    let (mut min, mut max) = (None, None);
+    for stripe in 0..stripes {
+        let mut leaves = reader.stripe_column_stats(stripe, &spec.name)?;
+        if leaves.iter().any(|leaf| leaf.null_count.is_none()) {
+            leaves = reader.compute_stripe_column_stats(stripe, &spec.name)?;
         }
-        // Accumulate null count from the leaf that carries it. For Nullable
-        // columns the present-bitmap leaf reports the null count while the inner
-        // value leaf reports 0, so take the max across all of this column's
-        // leaves rather than the min/max leaf's own count.
-        if let Some(null_c) = phys.iter().filter_map(|l| l.null_count).max() {
-            total_null += null_c;
+        if nullable {
+            // The null flags come first. Nulls in other leaves are inside of a value.
+            let flags = leaves.first().and_then(|flags| flags.null_count);
+            nulls = nulls.saturating_add(flags.unwrap_or(0));
         }
-    }
-
-    if !any_stats {
-        return None;
-    }
-
-    let mn = mmv_to_stat(global_min);
-    let mx = mmv_to_stat(global_max);
-    Some((mn, mx, total_null))
-}
-
-/// Take the minimum of two `Option<MinMaxValue>`.
-fn merge_min(a: Option<MinMaxValue>, b: Option<MinMaxValue>) -> Option<MinMaxValue> {
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(x), Some(y)) => Some(mmv_min(x, y)),
-    }
-}
-
-/// Take the maximum of two `Option<MinMaxValue>`.
-fn merge_max(a: Option<MinMaxValue>, b: Option<MinMaxValue>) -> Option<MinMaxValue> {
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(x), Some(y)) => Some(mmv_max(x, y)),
-    }
-}
-
-/// Return the minimum of two `MinMaxValue` (same variant).
-fn mmv_min(a: MinMaxValue, b: MinMaxValue) -> MinMaxValue {
-    use MinMaxValue as M;
-    match (a, b) {
-        (M::I8(x), M::I8(y)) => M::I8(x.min(y)),
-        (M::I16(x), M::I16(y)) => M::I16(x.min(y)),
-        (M::I32(x), M::I32(y)) => M::I32(x.min(y)),
-        (M::I64(x), M::I64(y)) => M::I64(x.min(y)),
-        (M::U8(x), M::U8(y)) => M::U8(x.min(y)),
-        (M::U16(x), M::U16(y)) => M::U16(x.min(y)),
-        (M::U32(x), M::U32(y)) => M::U32(x.min(y)),
-        (M::U64(x), M::U64(y)) => M::U64(x.min(y)),
-        (M::F16(x), M::F16(y)) => M::F16(if x <= y { x } else { y }),
-        (M::F32(x), M::F32(y)) => M::F32(if x <= y { x } else { y }),
-        (M::Uuid(x), M::Uuid(y)) => M::Uuid(x.min(y)),
-        (M::Time { value: x, unit }, M::Time { value: y, .. }) => M::Time {
-            value: x.min(y),
-            unit,
-        },
-        (M::Duration { value: x, unit }, M::Duration { value: y, .. }) => M::Duration {
-            value: x.min(y),
-            unit,
-        },
-        (
-            M::Decimal256 {
-                value: x,
-                precision,
-                scale,
-            },
-            M::Decimal256 { value: y, .. },
-        ) => M::Decimal256 {
-            value: x.min(y),
-            precision,
-            scale,
-        },
-        (M::F64(x), M::F64(y)) => M::F64(if x <= y { x } else { y }),
-        (M::Utf8(x), M::Utf8(y)) => M::Utf8(if x <= y { x } else { y }),
-        (M::Binary(x), M::Binary(y)) => M::Binary(if x <= y { x } else { y }),
-        (
-            M::Decimal128 {
-                high: ah,
-                low: al,
-                precision: ap,
-                scale: as_,
-            },
-            M::Decimal128 {
-                high: bh, low: bl, ..
-            },
-        ) => {
-            let av: i128 = ((ah as i128) << 64) | (al as u64 as i128);
-            let bv: i128 = ((bh as i128) << 64) | (bl as u64 as i128);
-            if av <= bv {
-                M::Decimal128 {
-                    high: ah,
-                    low: al,
-                    precision: ap,
-                    scale: as_,
-                }
-            } else {
-                M::Decimal128 {
-                    high: bh,
-                    low: bl,
-                    precision: ap,
-                    scale: as_,
-                }
+        if min_max {
+            // Only one leaf has a smallest and a largest value.
+            for leaf in leaves {
+                let smaller = min.into_iter().chain(leaf.min);
+                min = smaller.min_by(MinMaxValue::total_cmp);
+                let larger = max.into_iter().chain(leaf.max);
+                max = larger.max_by(MinMaxValue::total_cmp);
             }
         }
-        (
-            M::Date {
-                value: xv,
-                unit: xu,
-            },
-            M::Date { value: yv, .. },
-        ) => M::Date {
-            value: xv.min(yv),
-            unit: xu,
-        },
-        (
-            M::Datetime {
-                value: xv,
-                unit: xu,
-                timezone: xtz,
-            },
-            M::Datetime { value: yv, .. },
-        ) => M::Datetime {
-            value: xv.min(yv),
-            unit: xu,
-            timezone: xtz,
-        },
-        // Mismatched variants: shouldn't happen for a single column; return first.
-        (x, _) => x,
+    }
+    Ok(ColumnValues {
+        non_null: Some(reader.row_count().saturating_sub(nulls)),
+        min,
+        max,
+    })
+}
+
+/// Whether the values of a column have several parts, so that none is the smallest one.
+fn is_nested(lt: &LogicalType) -> bool {
+    match lt {
+        LogicalType::Nullable { inner } | LogicalType::Dictionary { inner } => is_nested(inner),
+        lt => !is_flat(lt),
     }
 }
 
-/// Return the maximum of two `MinMaxValue` (same variant).
-fn mmv_max(a: MinMaxValue, b: MinMaxValue) -> MinMaxValue {
-    use MinMaxValue as M;
-    match (a, b) {
-        (M::I8(x), M::I8(y)) => M::I8(x.max(y)),
-        (M::I16(x), M::I16(y)) => M::I16(x.max(y)),
-        (M::I32(x), M::I32(y)) => M::I32(x.max(y)),
-        (M::I64(x), M::I64(y)) => M::I64(x.max(y)),
-        (M::U8(x), M::U8(y)) => M::U8(x.max(y)),
-        (M::U16(x), M::U16(y)) => M::U16(x.max(y)),
-        (M::U32(x), M::U32(y)) => M::U32(x.max(y)),
-        (M::U64(x), M::U64(y)) => M::U64(x.max(y)),
-        (M::F16(x), M::F16(y)) => M::F16(if x >= y { x } else { y }),
-        (M::F32(x), M::F32(y)) => M::F32(if x >= y { x } else { y }),
-        (M::Uuid(x), M::Uuid(y)) => M::Uuid(x.max(y)),
-        (M::Time { value: x, unit }, M::Time { value: y, .. }) => M::Time {
-            value: x.max(y),
-            unit,
-        },
-        (M::Duration { value: x, unit }, M::Duration { value: y, .. }) => M::Duration {
-            value: x.max(y),
-            unit,
-        },
-        (
-            M::Decimal256 {
-                value: x,
-                precision,
-                scale,
-            },
-            M::Decimal256 { value: y, .. },
-        ) => M::Decimal256 {
-            value: x.max(y),
-            precision,
-            scale,
-        },
-        (M::F64(x), M::F64(y)) => M::F64(if x >= y { x } else { y }),
-        (M::Utf8(x), M::Utf8(y)) => M::Utf8(if x >= y { x } else { y }),
-        (M::Binary(x), M::Binary(y)) => M::Binary(if x >= y { x } else { y }),
-        (
-            M::Decimal128 {
-                high: ah,
-                low: al,
-                precision: ap,
-                scale: as_,
-            },
-            M::Decimal128 {
-                high: bh, low: bl, ..
-            },
-        ) => {
-            let av: i128 = ((ah as i128) << 64) | (al as u64 as i128);
-            let bv: i128 = ((bh as i128) << 64) | (bl as u64 as i128);
-            if av >= bv {
-                M::Decimal128 {
-                    high: ah,
-                    low: al,
-                    precision: ap,
-                    scale: as_,
-                }
-            } else {
-                M::Decimal128 {
-                    high: bh,
-                    low: bl,
-                    precision: ap,
-                    scale: as_,
-                }
-            }
-        }
-        (
-            M::Date {
-                value: xv,
-                unit: xu,
-            },
-            M::Date { value: yv, .. },
-        ) => M::Date {
-            value: xv.max(yv),
-            unit: xu,
-        },
-        (
-            M::Datetime {
-                value: xv,
-                unit: xu,
-                timezone: xtz,
-            },
-            M::Datetime { value: yv, .. },
-        ) => M::Datetime {
-            value: xv.max(yv),
-            unit: xu,
-            timezone: xtz,
-        },
-        // Mismatched variants: shouldn't happen for a single column; return first.
-        (x, _) => x,
-    }
+/// A smallest or largest value as it is printed.
+enum StatValue {
+    /// An integer, or a date or time as a number of units.
+    Integer(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
 }
 
-/// Convert a `MinMaxValue` to a `StatValue` for rendering.
-fn mmv_to_stat(v: Option<MinMaxValue>) -> StatValue {
-    match v {
-        None => StatValue::NotAvailable,
-        Some(MinMaxValue::I8(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::I16(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::I32(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::I64(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::U8(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::U16(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::U32(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::U64(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::Bool(x)) => StatValue::Bool(x),
-        Some(MinMaxValue::F16(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::F32(x)) => StatValue::Number(x as f64),
-        Some(MinMaxValue::F64(x)) => StatValue::Number(x),
-        Some(MinMaxValue::Utf8(s)) => StatValue::Str(s),
-        Some(MinMaxValue::Binary(b)) => {
+fn stat_value(value: &MinMaxValue) -> StatValue {
+    match *value {
+        MinMaxValue::I8(x) => StatValue::Integer(x.into()),
+        MinMaxValue::I16(x) => StatValue::Integer(x.into()),
+        MinMaxValue::I32(x) => StatValue::Integer(x.into()),
+        MinMaxValue::I64(x) => StatValue::Integer(x.into()),
+        MinMaxValue::U8(x) => StatValue::Integer(x.into()),
+        MinMaxValue::U16(x) => StatValue::Integer(x.into()),
+        MinMaxValue::U32(x) => StatValue::Integer(x.into()),
+        MinMaxValue::U64(x) => StatValue::Integer(x.into()),
+        MinMaxValue::Date { value, .. }
+        | MinMaxValue::Datetime { value, .. }
+        | MinMaxValue::Time { value, .. }
+        | MinMaxValue::Duration { value, .. } => StatValue::Integer(value.into()),
+        MinMaxValue::Bool(x) => StatValue::Bool(x),
+        MinMaxValue::F16(x) | MinMaxValue::F32(x) => StatValue::Float(x.into()),
+        MinMaxValue::F64(x) => StatValue::Float(x),
+        MinMaxValue::Utf8(ref s) => StatValue::Str(s.clone()),
+        MinMaxValue::Binary(ref b) => {
             let start = b.iter().take(12).map(|byte| format!("{byte:02x}"));
             StatValue::Str(format!("<hex:{}>", start.collect::<String>()))
         }
-        Some(MinMaxValue::Decimal128 {
+        MinMaxValue::Decimal128 {
             high, low, scale, ..
-        }) => {
+        } => {
             let v: i128 = ((high as i128) << 64) | (low as u64 as i128);
             StatValue::Str(protium::I256::from(v).to_decimal_string(scale))
         }
-        Some(MinMaxValue::Decimal256 { value, scale, .. }) => {
+        MinMaxValue::Decimal256 { value, scale, .. } => {
             StatValue::Str(value.to_decimal_string(scale))
         }
-        Some(MinMaxValue::Uuid(v)) => StatValue::Str(protium::format_uuid(v)),
-        Some(MinMaxValue::Time { value, .. } | MinMaxValue::Duration { value, .. }) => {
-            StatValue::Number(value as f64)
-        }
-        Some(MinMaxValue::Date { value, .. }) => StatValue::Number(value as f64),
-        Some(MinMaxValue::Datetime { value, .. }) => StatValue::Number(value as f64),
+        MinMaxValue::Uuid(v) => StatValue::Str(protium::format_uuid(v)),
     }
 }
 
-/// Compute `(min, max, rows_non_null)` for a logical column.
-///
-/// Returns `(NotAvailable, NotAvailable, row_count)` for types that have no
-/// canonical min/max (Struct, List, Map, Union, Dict, Array), and for a column
-/// that cannot be read, so that one bad column does not hide the others.
-fn compute_column_stats(
-    reader: &mut ProtiumReader<File>,
-    name: &str,
-    logical_type: &LogicalType,
-    row_count: u64,
-) -> (StatValue, StatValue, u64) {
-    // Types that have no canonical min/max.
-    match logical_type {
-        LogicalType::Struct { .. }
-        | LogicalType::List { .. }
-        | LogicalType::Map { .. }
-        | LogicalType::Union { .. }
-        | LogicalType::Dictionary { .. } => {
-            return (StatValue::NotAvailable, StatValue::NotAvailable, row_count);
-        }
-        _ => {}
-    }
-
-    let col = match reader.read_column(name) {
-        Ok(c) => c,
-        Err(_) => return (StatValue::NotAvailable, StatValue::NotAvailable, row_count),
-    };
-
-    stats_from_logical_column(&col)
-}
-
-/// Extract `(min, max, rows_non_null)` from a decoded `LogicalColumn`.
-fn stats_from_logical_column(col: &LogicalColumn) -> (StatValue, StatValue, u64) {
-    match col {
-        LogicalColumn::Primitive(data) => {
-            let (min, max) = min_max_column_data(data);
-            (min, max, data.len() as u64)
-        }
-        LogicalColumn::Bool(values) => {
-            let stat =
-                |v: Option<&bool>| v.map_or(StatValue::NotAvailable, |&b| StatValue::Bool(b));
-            (
-                stat(values.iter().min()),
-                stat(values.iter().max()),
-                values.len() as u64,
-            )
-        }
-        LogicalColumn::Utf8(strings) => {
-            if strings.is_empty() {
-                return (StatValue::NotAvailable, StatValue::NotAvailable, 0);
-            }
-            let min = strings
-                .iter()
-                .min()
-                .map(|s| StatValue::Str(s.to_owned()))
-                .unwrap_or(StatValue::NotAvailable);
-            let max = strings
-                .iter()
-                .max()
-                .map(|s| StatValue::Str(s.to_owned()))
-                .unwrap_or(StatValue::NotAvailable);
-            (min, max, strings.len() as u64)
-        }
-        LogicalColumn::Binary(blobs) => {
-            if blobs.is_empty() {
-                return (StatValue::NotAvailable, StatValue::NotAvailable, 0);
-            }
-            let min_len = blobs.iter().map(|b| b.len()).min().unwrap_or(0);
-            let max_len = blobs.iter().map(|b| b.len()).max().unwrap_or(0);
-            (
-                StatValue::Bytes(min_len),
-                StatValue::Bytes(max_len),
-                blobs.len() as u64,
-            )
-        }
-        // recursive Nullable wrapper.
-        LogicalColumn::Nullable { present, value } => {
-            let non_null_count = present.iter().filter(|&&b| b).count() as u64;
-            if non_null_count == 0 {
-                return (StatValue::NotAvailable, StatValue::NotAvailable, 0);
-            }
-            let (min, max, _) = stats_from_logical_column(value);
-            (min, max, non_null_count)
-        }
-        // All other types (Struct, List, Map, Union, Dictionary)
-        // have no canonical scalar min/max.
-        _ => {
-            let row_count = col.row_count() as u64;
-            (StatValue::NotAvailable, StatValue::NotAvailable, row_count)
-        }
-    }
-}
-
-/// Compute min/max over a `ColumnData` as `StatValue::Number`.
-fn min_max_column_data(data: &protium::ColumnData) -> (StatValue, StatValue) {
-    use protium::ColumnData;
-    macro_rules! int_min_max {
-        ($v:expr) => {{
-            if $v.is_empty() {
-                return (StatValue::NotAvailable, StatValue::NotAvailable);
-            }
-            // SAFETY: non-empty slice guaranteed by the is_empty guard above.
-            let min = *$v.iter().min().unwrap() as f64;
-            let max = *$v.iter().max().unwrap() as f64;
-            (StatValue::Number(min), StatValue::Number(max))
-        }};
-    }
-    match data {
-        ColumnData::I8(v) => int_min_max!(v),
-        ColumnData::I16(v) => int_min_max!(v),
-        ColumnData::I32(v) => int_min_max!(v),
-        ColumnData::I64(v) => int_min_max!(v),
-        ColumnData::U8(v) => int_min_max!(v),
-        ColumnData::U16(v) => int_min_max!(v),
-        ColumnData::U32(v) => int_min_max!(v),
-        ColumnData::U64(v) => int_min_max!(v),
-        ColumnData::F16(v) => {
-            let v = v.iter().map(|x| x.to_f32()).collect();
-            min_max_column_data(&ColumnData::F32(v))
-        }
-        ColumnData::F32(v) => {
-            if v.is_empty() {
-                return (StatValue::NotAvailable, StatValue::NotAvailable);
-            }
-            let min = v.iter().copied().fold(f32::INFINITY, f32::min) as f64;
-            let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            (StatValue::Number(min), StatValue::Number(max))
-        }
-        ColumnData::F64(v) => {
-            if v.is_empty() {
-                return (StatValue::NotAvailable, StatValue::NotAvailable);
-            }
-            let min = v.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            (StatValue::Number(min), StatValue::Number(max))
-        }
-        ColumnData::Bytes(_) => (StatValue::NotAvailable, StatValue::NotAvailable),
-    }
+/// A float as an integer, if it is one.
+fn as_integer(n: f64) -> Option<i64> {
+    // i64::MAX as a float is one more, which does not fit.
+    (n.trunc() == n && n.abs() < i64::MAX as f64).then_some(n as i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -772,13 +394,13 @@ fn write_markdown(
         .max(pct_header.len());
     let min_w = col_stats
         .iter()
-        .map(|c| stat_display(&c.min).len())
+        .map(|c| stat_display(&c.values.min).len())
         .max()
         .unwrap_or(3)
         .max(min_header.len());
     let max_w = col_stats
         .iter()
-        .map(|c| stat_display(&c.max).len())
+        .map(|c| stat_display(&c.values.max).len())
         .max()
         .unwrap_or(3)
         .max(max_header.len());
@@ -820,8 +442,8 @@ fn write_markdown(
             type_ = c.type_str,
             bytes = fmt_bytes(c.bytes),
             pct = fmt_pct(c.bytes, total_body),
-            min = stat_display(&c.min),
-            max = stat_display(&c.max),
+            min = stat_display(&c.values.min),
+            max = stat_display(&c.values.max),
         )?;
     }
     Ok(())
@@ -846,10 +468,10 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
                 "type": c.type_str,
                 "bytes": c.bytes,
                 "bytes_pct": (bytes_pct * 10.0).round() / 10.0,
-                "min": stat_to_json(&c.min),
-                "max": stat_to_json(&c.max),
-                "rows_total": c.rows_total,
-                "rows_non_null": c.rows_non_null,
+                "min": stat_to_json(&c.values.min),
+                "max": stat_to_json(&c.values.max),
+                "rows_total": meta.row_count,
+                "rows_non_null": c.values.non_null,
             })
         })
         .collect();
@@ -878,39 +500,37 @@ fn print_json(meta: &FileMeta, col_stats: &[ColumnStats]) -> anyhow::Result<()> 
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Format a `StatValue` for markdown display.
-fn stat_display(v: &StatValue) -> String {
-    match v {
-        StatValue::Skipped | StatValue::NotAvailable => "\u{2014}".to_string(), // "—"
-        StatValue::Number(n) => fmt_number_f64(*n),
+/// Format a value for the table.
+fn stat_display(value: &Option<MinMaxValue>) -> String {
+    let Some(value) = value else {
+        return "\u{2014}".to_string(); // "—"
+    };
+    match stat_value(value) {
+        StatValue::Integer(n) => n.to_string(),
+        StatValue::Float(n) => match as_integer(n) {
+            Some(n) => n.to_string(),
+            None => n.to_string(),
+        },
         StatValue::Bool(b) => b.to_string(),
-        StatValue::Str(s) => {
-            if s.len() > 64 {
-                format!("{}...", &s[..64])
-            } else {
-                s.clone()
-            }
+        StatValue::Str(s) if s.len() > 64 => {
+            let end = (0..=64).rev().find(|&end| s.is_char_boundary(end));
+            format!("{}...", &s[..end.unwrap_or(0)])
         }
-        StatValue::Bytes(n) => format!("<{n} bytes>"),
+        StatValue::Str(s) => s,
     }
 }
 
-/// Convert a `StatValue` to a JSON value.
-fn stat_to_json(v: &StatValue) -> serde_json::Value {
-    match v {
-        StatValue::Skipped | StatValue::NotAvailable => serde_json::Value::Null,
-        StatValue::Number(n) => {
-            // Represent as integer if it round-trips without loss.
-            let as_i64 = *n as i64;
-            if as_i64 as f64 == *n {
-                serde_json::Value::Number(as_i64.into())
-            } else {
-                serde_json::json!(*n)
-            }
-        }
-        StatValue::Bool(b) => serde_json::Value::Bool(*b),
-        StatValue::Str(s) => serde_json::Value::String(s.clone()),
-        StatValue::Bytes(n) => serde_json::json!({ "bytes": n }),
+/// Convert a value to JSON.
+fn stat_to_json(value: &Option<MinMaxValue>) -> serde_json::Value {
+    match value.as_ref().map(stat_value) {
+        None => serde_json::Value::Null,
+        Some(StatValue::Integer(n)) => serde_json::json!(n),
+        Some(StatValue::Float(n)) => match as_integer(n) {
+            Some(n) => n.into(),
+            None => n.into(),
+        },
+        Some(StatValue::Bool(b)) => b.into(),
+        Some(StatValue::Str(s)) => s.into(),
     }
 }
 
@@ -952,16 +572,6 @@ fn fmt_number(n: u64) -> String {
         result.push(c);
     }
     result.chars().rev().collect()
-}
-
-/// Format an f64 as an integer string if lossless, or as a float otherwise.
-fn fmt_number_f64(n: f64) -> String {
-    let as_i64 = n as i64;
-    if as_i64 as f64 == n {
-        as_i64.to_string()
-    } else {
-        format!("{n}")
-    }
 }
 
 /// Produce a short display string for a `LogicalType`.

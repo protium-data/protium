@@ -37,6 +37,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `Pipeline::specs` returns the names and parameters of the coders. Coders of your own that have
   parameters should implement `Coder::spec` for it.
 - `protium::schema::write_avro` writes Avro to any writer, not only to a path.
+- `ProtiumReader::compute_stripe_column_stats` for files that were written without statistics,
+  and `MinMaxValue::total_cmp`.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
@@ -128,6 +130,14 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium stats x.protium | head` ended with the message of a crash, like all commands if
   their output was not read to the end. They end quietly now. If nobody read the notes on
   standard error either (`2>&1 | head`), a conversion could end without its file.
+- `protium stats` crashed when it shortened a long text in the middle of a character, such as
+  `é` or `数`.
+- `protium stats` rounded integers above 2^53, among them most timestamps in nanoseconds. For
+  `Bool` columns it showed only the values of the first stripe.
+- `rows_non_null` in `protium stats --json` was the number of all rows with `--no-values`, and
+  wrong for nested columns with nulls inside of their values.
+- `protium stats` showed the smallest and largest value of the first field of a struct as those
+  of the whole column, and the same for lists, maps and unions. It shows none for them now.
 
 ## [0.1.0] - 2026-12-25
 

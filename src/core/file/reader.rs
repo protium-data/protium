@@ -24,7 +24,9 @@ use crate::coders::zstd_coder::decompress_frame;
 use crate::core::coder::NumbersMut;
 use crate::core::coder::{ColumnData, DataType, MAX_RUN};
 use crate::core::error::{ProtiumError, Result};
-use crate::core::footer_stats::{ContainmentFilter, PhysicalColumnStats};
+use crate::core::footer_stats::{
+    ContainmentFilter, PhysicalColumnStats, compute_stats_for_logical_column,
+};
 use crate::core::pages::{EncodedLeaf, paged_leaves};
 use crate::core::pipeline::Pipeline;
 use crate::core::registry::CoderRegistry;
@@ -469,6 +471,23 @@ impl<R: Read + Seek> ProtiumReader<R> {
             Some(stats) => stats[stripe_idx * leaves..][..leaves].to_vec(),
             None => vec![PhysicalColumnStats::default(); leaves],
         })
+    }
+
+    /// Compute what [`stripe_column_stats`](ProtiumReader::stripe_column_stats) returns from
+    /// the data, for files written without statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the column or stripe does not exist, or if the data is damaged.
+    pub fn compute_stripe_column_stats(
+        &mut self,
+        stripe_idx: usize,
+        column_name: &str,
+    ) -> Result<Vec<PhysicalColumnStats>> {
+        let column = self.locate(column_name, stripe_idx)?;
+        let data = self.read_column_piece(column, stripe_idx)?;
+        let logical_type = &self.meta.schema.columns[column].logical_type;
+        Ok(compute_stats_for_logical_column(&data, logical_type))
     }
 
     /// The equality filters of a logical column in one stripe.

@@ -10,6 +10,7 @@
 //!    [`crate::ProtiumWriter`] at write time to build these structures from
 //!    [`crate::LogicalColumn`] data before it is encoded.
 
+use std::cmp::Ordering;
 use std::hash::Hash;
 
 use foldhash::HashSet;
@@ -149,6 +150,11 @@ impl MinMaxValue {
             Self::Binary(bytes) => bytes.len() >= STATS_TRUNCATE_BYTES,
             _ => false,
         }
+    }
+
+    /// Compare two values of the same type. Floats are ordered as by [`f64::total_cmp`].
+    pub fn total_cmp(&self, other: &Self) -> Ordering {
+        mmv_cmp(self, other)
     }
 }
 
@@ -537,7 +543,7 @@ fn mmv_discriminant(v: &MinMaxValue) -> u8 {
 ///   the same epoch scale).  Unit mismatch → discriminant fallback.
 /// - `Datetime`: requires same `unit` and `timezone`; compares `value`.
 ///   Unit or timezone mismatch → discriminant fallback.
-pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
+pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> Ordering {
     use MinMaxValue::*;
     match (a, b) {
         (I8(x), I8(y)) => x.cmp(y),
