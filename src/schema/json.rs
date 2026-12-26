@@ -59,9 +59,9 @@ use crate::{
 };
 
 use super::encodings::default_encodings;
-use super::record_type;
 use super::row_view::{JsonValue, RowView};
 use super::text::is_uuid;
+use super::{columns_in_order, record_type};
 
 /// How many levels of objects and arrays the value of a field can have. Types have fewer
 /// ([`MAX_NESTED_DEPTH`]), but not every field becomes a column.
@@ -910,7 +910,7 @@ fn columns_from_acc(acc: &ObjAcc, opts: &JsonInferOptions) -> Vec<ColumnSpec> {
 /// # Errors
 ///
 /// Returns [`ProtiumError::Schema`] if a column in `schema` is missing from
-/// `columns` or if row counts are inconsistent.
+/// `columns` or does not have its type, or if row counts are inconsistent.
 pub fn write_json<W: std::io::Write>(
     schema: &Schema,
     columns: &std::collections::HashMap<String, crate::LogicalColumn>,
@@ -920,42 +920,14 @@ pub fn write_json<W: std::io::Write>(
     use serde::Serializer;
     use std::io::Write as IoWrite;
 
-    // Resolve columns in schema order.
-    let cols: Vec<(&str, &crate::LogicalColumn, &LogicalType)> = schema
-        .columns
-        .iter()
-        .map(|spec| {
-            let lc = columns
-                .get(&spec.name)
-                .ok_or_else(|| ProtiumError::Schema {
-                    column: spec.name.clone(),
-                    reason: "column present in schema but missing from data map".into(),
-                })?;
-            Ok((spec.name.as_str(), lc, &spec.logical_type))
-        })
+    let (columns, row_count) = columns_in_order(schema, columns)?;
+    let views: Vec<(&str, RowView<'_>)> = columns
+        .into_iter()
+        .map(|(spec, column)| Ok((&*spec.name, RowView::new(column, &spec.logical_type)?)))
         .collect::<crate::Result<_>>()?;
-
-    if cols.is_empty() {
+    if views.is_empty() {
         return Ok(());
     }
-
-    let row_count = cols[0].1.row_count();
-    for (name, lc, _) in &cols {
-        if lc.row_count() != row_count {
-            return Err(ProtiumError::Schema {
-                column: (*name).to_string(),
-                reason: format!(
-                    "row count mismatch: expected {row_count}, got {}",
-                    lc.row_count()
-                ),
-            });
-        }
-    }
-
-    let views: Vec<(&str, RowView<'_>)> = cols
-        .iter()
-        .map(|(name, lc, lt)| Ok((*name, RowView::new(lc, lt)?)))
-        .collect::<crate::Result<_>>()?;
     let mut line = Vec::new();
     for row in 0..row_count {
         line.clear();

@@ -80,8 +80,8 @@ use crate::{
 };
 
 use super::encodings::default_encodings;
-use super::record_type;
 use super::row_view::RowView;
+use super::{columns_in_order, record_type};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -933,7 +933,7 @@ pub fn write_avro<W: std::io::Write>(
     write_avro_to(schema, columns, || Ok(writer))
 }
 
-/// Calls `open` only if Avro can hold the schema.
+/// Calls `open` only if Avro can hold the schema, and if the columns fit it.
 fn write_avro_to<W: std::io::Write>(
     schema: &Schema,
     columns: &HashMap<String, LogicalColumn>,
@@ -948,24 +948,14 @@ fn write_avro_to<W: std::io::Write>(
         ))
     })?;
 
+    let (columns, row_count) = columns_in_order(schema, columns)?;
+    let views = columns
+        .into_iter()
+        .map(|(spec, column)| Ok((spec, RowView::new(column, &spec.logical_type)?)))
+        .collect::<Result<Vec<_>>>()?;
+
     let codec = Codec::Deflate(DeflateSettings::default());
     let mut writer = AvroWriter::with_codec(&avro_schema, open()?, codec);
-
-    let row_count = schema
-        .columns
-        .first()
-        .and_then(|spec| columns.get(&spec.name))
-        .map_or(0, LogicalColumn::row_count);
-    let views = schema
-        .columns
-        .iter()
-        .map(|spec| {
-            let lc = columns.get(&spec.name).ok_or_else(|| {
-                ProtiumError::Format(format!("column '{}' missing from data map", spec.name))
-            })?;
-            Ok((spec, RowView::new(lc, &spec.logical_type)?))
-        })
-        .collect::<Result<Vec<_>>>()?;
 
     for row_idx in 0..row_count {
         let mut record = apache_avro::types::Record::new(&avro_schema).ok_or_else(|| {

@@ -47,6 +47,7 @@ use crate::{
     ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumError, Result, Schema,
 };
 
+use super::columns_in_order;
 use super::encodings::default_encodings;
 use super::row_view::{JsonValue, PresenceIndex, RowView};
 use super::text::{hex_encode, is_uuid};
@@ -593,7 +594,7 @@ fn json_cell_type(lt: &LogicalType) -> Option<&'static str> {
 /// # Errors
 ///
 /// Returns [`ProtiumError::Schema`] if a column referenced in `schema` is
-/// missing from `columns`, or if the row count is inconsistent.
+/// missing from `columns` or does not have its type, or if the row count is inconsistent.
 pub fn write_csv<W: std::io::Write>(
     schema: &Schema,
     columns: &std::collections::HashMap<String, LogicalColumn>,
@@ -611,7 +612,7 @@ pub fn write_csv<W: std::io::Write>(
 /// # Errors
 ///
 /// Returns [`ProtiumError::Schema`] if:
-/// - A column referenced in `schema` is missing from `columns`.
+/// - A column referenced in `schema` is missing from `columns`, or does not have its type.
 /// - Row counts are inconsistent across top-level columns.
 /// - `options.strict` is `true` and a cell would have to hold JSON.
 /// - Two columns would have the same name, such as `addr.zip` and the field `zip` of
@@ -624,43 +625,16 @@ pub fn write_csv_with_options<W: std::io::Write>(
 ) -> Result<()> {
     use std::io::Write as IoWrite;
 
-    // Resolve top-level columns in schema order.
-    let top_cols: Vec<(&str, &LogicalColumn, &LogicalType)> = schema
-        .columns
-        .iter()
-        .map(|spec| {
-            let lc = columns
-                .get(&spec.name)
-                .ok_or_else(|| ProtiumError::Schema {
-                    column: spec.name.clone(),
-                    reason: "column present in schema but missing from data map".into(),
-                })?;
-            Ok((spec.name.as_str(), lc, &spec.logical_type))
-        })
-        .collect::<Result<_>>()?;
-
-    if top_cols.is_empty() {
+    let (columns, row_count) = columns_in_order(schema, columns)?;
+    if columns.is_empty() {
         return Ok(());
-    }
-
-    // Check row count consistency across top-level columns.
-    let row_count = top_cols[0].1.row_count();
-    for (name, lc, _) in &top_cols {
-        if lc.row_count() != row_count {
-            return Err(ProtiumError::Schema {
-                column: (*name).to_string(),
-                reason: format!(
-                    "row count mismatch: expected {row_count}, got {}",
-                    lc.row_count()
-                ),
-            });
-        }
     }
 
     // Flatten all top-level columns into a list of FlatCol entries.
     let mut flat: Vec<FlatCol<'_>> = Vec::new();
-    for (col_name, lc, lt) in &top_cols {
-        flatten_column(col_name, lc, lt, &[], options, &mut flat)?;
+    for (spec, column) in columns {
+        let lt = &spec.logical_type;
+        flatten_column(&spec.name, column, lt, &[], options, &mut flat)?;
     }
     let mut names = HashSet::with_capacity(flat.len());
     if let Some(second) = flat.iter().find(|fc| !names.insert(fc.header.as_str())) {

@@ -256,9 +256,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   data. It writes a file without rows now.
 - `ProtiumWriter::write_column` refuses decimals with more digits than the precision of their
   column. SQL and other programs show such values without some of their digits, or not at all.
-- `protium::arrow::to_arrow_array` refuses all columns that do not have the type that is given, or
-  whose parts do not fit together. Some became an array with other values, for example a nullable
-  column with more values than rows.
+- `protium::arrow::to_arrow_array` and the functions that write CSV, JSON, Avro and Parquet refuse
+  all columns that do not have the type that is given, or whose parts do not fit together. Some
+  were written with other values, for example a nullable column with more values than rows.
 - The smallest and largest value of a dictionary column, and its set of distinct values, also had
   entries of the dictionary that no row uses, for example after slicing an Arrow array. So
   `PhysicalColumnStats::exact_min` could be wrong, and queries skipped less than they can.
