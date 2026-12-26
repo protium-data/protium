@@ -156,7 +156,7 @@ fn check_values(extension: &str, cases: &[Case]) -> String {
 }
 
 /// Like [`check_values`], for the values in a list in an object.
-fn check_nested_values(cases: &[Case]) {
+fn check_nested_values(extension: &str, cases: &[Case]) {
     let nested = |value: &str| format!("{{\"x\":[{value}]}}");
     let values: Vec<_> = cases
         .iter()
@@ -172,7 +172,7 @@ fn check_nested_values(cases: &[Case]) {
         };
         (lt, value.as_str(), want.as_deref())
     });
-    check_values("json", &cases.collect::<Vec<_>>());
+    check_values(extension, &cases.collect::<Vec<_>>());
 }
 
 #[test]
@@ -549,7 +549,7 @@ fn dates_and_times_must_exist() {
     let cases = cases.map(|(lt, value, want)| (lt.clone(), value, want));
     check_values("csv", &cases);
     check_values("json", &cases);
-    check_nested_values(&cases);
+    check_nested_values("json", &cases);
 }
 
 #[test]
@@ -578,7 +578,7 @@ fn decimals_have_at_most_the_digits_of_their_type() {
         let wider = "'c3' is stored as Decimal128(38,2) instead of Decimal128(5,2)";
         assert!(warnings.contains(wider), "{extension}: {warnings}");
     }
-    check_nested_values(&cases);
+    check_nested_values("json", &cases);
 }
 
 /// The types of a file with a decimal, `from`, and a schema, `to`.
@@ -650,7 +650,7 @@ fn numbers_must_be_in_the_range_of_their_type() {
     ];
     check_values("csv", &cases[..4]);
     check_values("json", &cases);
-    check_nested_values(&cases);
+    check_nested_values("json", &cases);
     check_values("parquet", &cases);
     check_values(
         "csv",
@@ -677,7 +677,7 @@ fn json_integers_that_are_too_large_for_64_bits_keep_their_digits() {
         (primitive(DataType::F64), float, Some("1e+20")),
     ];
     check_values("json", &cases);
-    check_nested_values(&cases);
+    check_nested_values("json", &cases);
 }
 
 /// Decimals have more digits than floats, which JSON numbers are elsewhere.
@@ -744,7 +744,7 @@ fn json_numbers_keep_their_digits_in_decimal_columns() {
     }
     let exponent = "1234567890.12345678901e11";
     cases.push((decimal(38, 0), exponent, Some("123456789012345678901")));
-    check_nested_values(&cases);
+    check_nested_values("json", &cases);
 
     cases.push((decimal(5, 2), "12345678901234567.25", None));
     cases.push((decimal(5, 2), "1e-7", None));
@@ -767,7 +767,7 @@ fn bytes_are_hexadecimal_digits_in_text_files() {
     ];
     check_values("csv", &cases);
     check_values("json", &cases);
-    check_nested_values(&cases);
+    check_nested_values("json", &cases);
 
     // The texts of files with types have the bytes themselves, and numbers have none.
     let cases = [
@@ -814,8 +814,10 @@ fn whole_numbers_of_typed_files_can_be_dates() {
         (&time, "-0.0", Some("\"00:00:00\"")),
     ];
     let cases = cases.map(|(lt, value, want)| (lt.clone(), value, want));
-    check_values("parquet", &cases);
-    check_values("avro", &cases);
+    for extension in ["parquet", "avro"] {
+        check_values(extension, &cases);
+        check_nested_values(extension, &cases);
+    }
 }
 
 /// Parquet files have times as numbers of a unit, which must not end up as text.

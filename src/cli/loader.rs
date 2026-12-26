@@ -46,8 +46,8 @@ use protium::optimizer::reshape_to_schema_type;
 use protium::schema::asn1::{BerDecoder, BerReader};
 use protium::schema::csv::CsvInferOptions;
 use protium::{
-    ColumnData, DataType, DateUnit, FieldSpec, I256, LogicalColumn, LogicalType, Schema,
-    StringColumn, TimeUnit, f16,
+    ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, I256, LogicalColumn, LogicalType,
+    Schema, StringColumn, TimeUnit, f16,
 };
 
 use super::stats::fmt_logical_type;
@@ -417,7 +417,7 @@ impl Values {
         let text = match value {
             Self::Text(values, _) => values.get(0).map(|v| format!("{v:?}")),
             Self::Json(values) => values.first().map(ToString::to_string),
-            Self::Typed(from, column) => as_text(&column, &from),
+            Self::Typed(from, column) => as_text(&column, &from).or_else(|| as_json(column, from)),
             Self::Missing(_) => None,
         };
         let mut text = text.unwrap_or("another type".into());
@@ -451,6 +451,16 @@ fn as_text(column: &LogicalColumn, lt: &LogicalType) -> Option<String> {
             })
         }
     }
+}
+
+/// Like [`as_text`], for types that have other types inside.
+fn as_json(column: LogicalColumn, lt: LogicalType) -> Option<String> {
+    let schema = Schema::new(vec![ColumnSpec::new("", lt, Vec::new())]);
+    let columns = HashMap::from([(String::new(), column)]);
+    let mut json = Vec::new();
+    protium::schema::json::write_json(&schema, &columns, &mut json).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&json).ok()?;
+    Some(record.get("")?.to_string())
 }
 
 /// Read `chunk_rows` rows at a time. Returns the columns and fields of the input that
