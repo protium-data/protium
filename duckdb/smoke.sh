@@ -365,12 +365,12 @@ CAT_DIR="${TMPDIR_SMOKE}/catalog"
 CATALOG_PROTIUM="${TMPDIR_SMOKE}/catalog.protium"
 mkdir -p "${CAT_DIR}"
 if "${PROTIUM_CLI}" convert "${CSV_FILE}" -o "${CATALOG_PROTIUM}" --catalog "${CAT_DIR}" 2>/dev/null; then
-    # Without the catalog parameter, a catalog-mode file must error clearly.
+    # Without the catalog parameter, the error must say how to give it.
     CATALOG_ERR="$(duckdb -unsigned :memory: -c "LOAD '${EXT}'; SELECT count(*) FROM read_protium('${CATALOG_PROTIUM}');" 2>&1 || true)"
-    if echo "${CATALOG_ERR}" | grep -q "schema resolver"; then
-        echo "    [PASS] catalog file without resolver errors with a clear message"
+    if echo "${CATALOG_ERR}" | grep -q "schema is in a catalog.*catalog := '<directory>'"; then
+        echo "    [PASS] catalog file without the parameter errors with a clear message"
     else
-        echo "    [FAIL] expected resolver error, got: ${CATALOG_ERR}"
+        echo "    [FAIL] expected an error about the catalog, got: ${CATALOG_ERR}"
         exit 1
     fi
     # With the catalog directory, it reads.

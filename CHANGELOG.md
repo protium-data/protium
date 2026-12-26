@@ -178,8 +178,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   files for that.
 - Python: `read_protium` returned the columns in a random order. It is the order of the file.
 - Python: a path had to be a `str`. `pathlib.Path` and other `os.PathLike` objects work too.
-- Python: for a file that has its schema in a catalog, the error asked for a "schema resolver".
-  It says that Python cannot read such a file, and what to do.
+- Python and DuckDB: for a file that has its schema in a catalog, the error asked for a "schema
+  resolver". It says what to do: Python cannot read such a file, and DuckDB needs `catalog :=`.
 - Python, and `schema_from_arrow` in Rust: the error for a type that cannot be stored did not name
   the column. The usual case is a column without any value, such as a pandas column with only
   `None`.

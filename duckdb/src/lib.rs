@@ -43,7 +43,9 @@ use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab};
 use duckdb::{Connection, Result as DuckResult, duckdb_entrypoint_c_api};
 
 use protium::catalog::Catalog;
-use protium::{CoderRegistry, DateUnit, LogicalColumn, LogicalType, ProtiumReader, TimeUnit};
+use protium::{
+    CoderRegistry, DateUnit, LogicalColumn, LogicalType, ProtiumError, ProtiumReader, TimeUnit,
+};
 
 mod prune;
 mod writer;
@@ -139,8 +141,17 @@ fn open_reader(
                 format!("read_protium: cannot read '{path}' via catalog '{dir}': {e}").into()
             })
         }
-        None => ProtiumReader::new(file, registry)
-            .map_err(|e| format!("read_protium: cannot read '{path}': {e}").into()),
+        None => {
+            let schema_from_catalog = |_: &_| {
+                Err(ProtiumError::Format(
+                    "the schema is in a catalog. Name its directory: \
+                     read_protium('<file>', catalog := '<directory>')"
+                        .into(),
+                ))
+            };
+            ProtiumReader::new_with_resolver(file, registry, schema_from_catalog)
+                .map_err(|e| format!("read_protium: cannot read '{path}': {e}").into())
+        }
     }
 }
 
