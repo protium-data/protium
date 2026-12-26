@@ -50,6 +50,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium convert` replaced a write-protected output, which is an error now. If the output
   was a symbolic link to a file that does not exist yet, the link was replaced. Now `convert`
   and `slice` create that file.
+- `-o /dev/stdout` adds to what the shell has opened, as other programs do. If that was a file,
+  `protium convert` replaced it: `>> all.csv` lost what the file had, and of a loop over several
+  files, only the first one was kept.
 - `protium slice` and `ProtiumReader::project_to` did not say which column of a damaged file
   they could not copy. The error names the column and the stripe now, like errors of reading.
   Errors about the Bloom filter of a column do so too.

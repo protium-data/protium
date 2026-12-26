@@ -274,6 +274,38 @@ fn protium_to_csv_explicit_flags() {
     assert!(out.contains("label"), "output CSV missing 'label': {out}");
 }
 
+/// As in `for f in *.protium; do protium convert $f -o /dev/stdout --to csv; done >> all.csv`.
+#[test]
+fn stdout_keeps_what_others_wrote() {
+    let dir = TempDir::new().unwrap();
+    let csv = write_csv_fixture(&dir);
+    let source = dir.path().join("data.protium");
+    let convert = |input: &Path, output: &Path| {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("protium"));
+        command.arg("convert").arg(input).arg("-o").arg(output);
+        command
+    };
+    assert!(convert(&csv, &source).status().unwrap().success());
+
+    for format in ["csv", "json", "parquet", "avro"] {
+        let one = dir.path().join("one").with_extension(format);
+        assert!(convert(&source, &one).status().unwrap().success());
+        let all = dir.path().join("all").with_extension(format);
+        fs::write(&all, "before\n").unwrap();
+        let appended = fs::File::options().append(true).open(&all).unwrap();
+        for _ in 0..2 {
+            let mut export = convert(&source, "/dev/stdout".as_ref());
+            export.args(["--to", format]);
+            export.stdout(appended.try_clone().unwrap());
+            assert!(export.status().unwrap().success());
+        }
+        let (one, all) = (fs::read(&one).unwrap(), fs::read(&all).unwrap());
+        assert!(all.starts_with(b"before\n"), "{format}");
+        // Some bytes of Avro files are random, but the size is always the same.
+        assert_eq!(all.len(), "before\n".len() + 2 * one.len(), "{format}");
+    }
+}
+
 /// A pipe cannot be read a second time to find other types.
 #[test]
 fn data_with_a_schema_go_from_a_pipe_to_stdout() {

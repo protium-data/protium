@@ -25,6 +25,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -488,6 +489,10 @@ impl Output {
     }
 
     fn open(&self) -> std::io::Result<File> {
+        if self.target == Path::new("/dev/stdout") {
+            // Opened by its name, the file behind it would be emptied.
+            return Ok(std::io::stdout().as_fd().try_clone_to_owned()?.into());
+        }
         let Some(temporary) = &self.temporary else {
             return File::create(&self.target);
         };
