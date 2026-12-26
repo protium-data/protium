@@ -65,7 +65,8 @@ impl EncodedColumn {
     }
 }
 
-/// Encode a column of a stripe in pages of `page_rows` rows.
+/// Encode a column of a stripe in pages of `page_rows` rows. `data` was
+/// [checked](LogicalColumn::check).
 pub(crate) fn encode_column(
     data: LogicalColumn,
     lt: &LogicalType,
@@ -77,14 +78,10 @@ pub(crate) fn encode_column(
         reason,
     };
     let pages = count_pages(&data, lt, page_rows);
-    let data = if pages == 0 {
-        data.check_nulls()?;
-        data.slice(0, 1)?
-    } else {
-        data
-    };
+    let data = if pages == 0 { data.slice(0, 1)? } else { data };
     let ends = page_ends(data.row_count(), pages, page_rows);
-    let parts = data.decompose(lt)?;
+    let mut parts = Vec::with_capacity(pipelines.len());
+    data.take_apart(&mut parts);
     if parts.len() != pipelines.len() {
         return Err(error(format!(
             "decomposed to {} physical parts but schema has {} pipelines",

@@ -38,6 +38,7 @@ mod recursive;
 
 use std::cmp::Reverse;
 
+use crate::core::file::in_column;
 use crate::core::pages::{PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::{
@@ -156,6 +157,7 @@ pub fn measure_encoding(
     lc: LogicalColumn,
     registry: &CoderRegistry,
 ) -> Result<usize> {
+    lc.check(&spec.logical_type)?;
     let schema = Schema::new(vec![spec.clone()]);
     let all_pipelines = schema.resolve_all(registry)?;
     let pipes = &all_pipelines[0];
@@ -339,6 +341,7 @@ impl Optimizer {
         let jobs = columns.iter().zip(&data).enumerate();
         let jobs = jobs.flat_map(|(i, (column, data))| data.iter().map(move |d| (i, column, d)));
         let best = parallel::map(jobs.collect(), self.threads, |(i, (name, lt), data)| {
+            data.check(lt).map_err(|e| in_column(name, e))?;
             let (lt, data) = (lt.clone(), data.clone());
             let spec = recursive::optimize_column(name, lt, data, &terminal, &self.registry)?;
             Ok((i, spec))

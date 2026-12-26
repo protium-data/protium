@@ -1833,31 +1833,39 @@ impl LogicalColumn {
     ///
     /// The physical part ordering matches [`LogicalType::physical_fields`].
     pub fn decompose(self, lt: &LogicalType) -> Result<Vec<ColumnData>> {
+        self.check(lt)?;
+        let mut parts = Vec::new();
+        self.take_apart(&mut parts);
+        Ok(parts)
+    }
+
+    /// Fail if this is not a column of type `lt`, or if its parts do not fit together.
+    pub(crate) fn check(&self, lt: &LogicalType) -> Result<()> {
+        let inside = |place: &str, result: Result<()>| {
+            result.map_err(|e| match e {
+                ProtiumError::Schema { reason, .. } => {
+                    schema_error(&format!("in {place}: {reason}"))
+                }
+                e => e,
+            })
+        };
         match (self, lt) {
-            (Self::Primitive(d), LogicalType::Primitive { data_type }) => {
-                if d.data_type() != *data_type {
+            (Self::Primitive(values), LogicalType::Primitive { data_type }) => {
+                if values.data_type() != *data_type {
                     return Err(schema_error(&format!(
-                        "primitive type {:?} does not match schema {:?}",
-                        d.data_type(),
-                        data_type
+                        "primitive type {:?} does not match schema {data_type:?}",
+                        values.data_type(),
                     )));
                 }
-                Ok(vec![d])
+                Ok(())
             }
-            (Self::Utf8(strings), LogicalType::Utf8) => Ok(lengths_and_data(strings).into()),
-            (Self::Binary(blobs), LogicalType::Binary) => Ok(lengths_and_data(blobs).into()),
-            (
-                Self::Struct { fields: col_fields },
-                LogicalType::Struct {
-                    fields: spec_fields,
-                },
-            ) => {
-                if col_fields.len() != spec_fields.len() {
+            (Self::Struct { fields }, LogicalType::Struct { fields: specs }) => {
+                if fields.len() != specs.len() {
                     return Err(schema_error("Struct field count mismatch"));
                 }
-                let mut counts = col_fields
+                let mut counts = fields
                     .iter()
-                    .filter_map(|(name, col)| Some((name, col.known_row_count()?)));
+                    .filter_map(|(name, column)| Some((name, column.known_row_count()?)));
                 if let Some((first, rows)) = counts.next()
                     && let Some((name, other)) = counts.find(|&(_, other)| other != rows)
                 {
@@ -1865,35 +1873,21 @@ impl LogicalColumn {
                         "struct field '{name}' has {other} rows, but field '{first}' has {rows}"
                     )));
                 }
-                let mut result = Vec::new();
-                for ((name, col), spec_field) in col_fields.into_iter().zip(spec_fields.iter()) {
-                    if name != spec_field.name {
+                for ((name, column), spec) in fields.iter().zip(specs) {
+                    if *name != spec.name {
                         return Err(schema_error(&format!(
-                            "Struct field name mismatch: expected '{}', got '{}'",
-                            spec_field.name, name
+                            "Struct field name mismatch: expected '{}', got '{name}'",
+                            spec.name
                         )));
                     }
-                    result.extend(col.decompose(&spec_field.logical_type).map_err(
-                        |e| match e {
-                            ProtiumError::Schema { reason, .. } => {
-                                schema_error(&format!("in struct field '{name}': {reason}"))
-                            }
-                            other => other,
-                        },
-                    )?);
+                    let place = format!("struct field '{name}'");
+                    inside(&place, column.check(&spec.logical_type))?;
                 }
-                Ok(result)
+                Ok(())
             }
             (Self::List { offsets, values }, LogicalType::List { inner }) => {
-                validate_offsets(&offsets, values.row_count())?;
-                let mut result = vec![ColumnData::U32(lengths(&offsets))];
-                result.extend(values.decompose(inner).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in List inner: {reason}"))
-                    }
-                    other => other,
-                })?);
-                Ok(result)
+                validate_offsets(offsets, values.row_count())?;
+                inside("List inner", values.check(inner))
             }
             (
                 Self::Map {
@@ -1901,139 +1895,65 @@ impl LogicalColumn {
                     keys,
                     values,
                 },
-                LogicalType::Map { key, value },
+                LogicalType::Map {
+                    key: key_type,
+                    value: value_type,
+                },
             ) => {
-                let entry_count = keys.row_count();
-                if values.row_count() != entry_count {
+                let entries = keys.row_count();
+                if values.row_count() != entries {
                     return Err(schema_error(&format!(
-                        "Map keys has {entry_count} entries but values has {} entries",
+                        "Map keys has {entries} entries but values has {} entries",
                         values.row_count()
                     )));
                 }
-                validate_offsets(&offsets, entry_count)?;
-                let mut result = vec![ColumnData::U32(lengths(&offsets))];
-                result.extend(keys.decompose(key).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Map key: {reason}"))
-                    }
-                    other => other,
-                })?);
-                result.extend(values.decompose(value).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Map value: {reason}"))
-                    }
-                    other => other,
-                })?);
-                Ok(result)
+                validate_offsets(offsets, entries)?;
+                inside("Map key", keys.check(key_type))?;
+                inside("Map value", values.check(value_type))
             }
             (Self::Nullable { present, value }, LogicalType::Nullable { inner }) => {
-                check_present(&present, &value)?;
-                let mut result = vec![ColumnData::U8(bools_to_bytes(&present))];
-                result.extend(value.decompose(inner).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Nullable inner: {reason}"))
-                    }
-                    other => other,
-                })?);
-                Ok(result)
+                check_present(present, value)?;
+                inside("Nullable inner", value.check(inner))
             }
-            (
-                Self::Union {
-                    tags,
-                    variants: col_variants,
-                },
-                LogicalType::Union {
-                    variants: spec_variants,
-                },
-            ) => {
-                if col_variants.len() != spec_variants.len() {
+            (Self::Union { tags, variants }, LogicalType::Union { variants: specs }) => {
+                let count = specs.len();
+                if variants.len() != count {
                     return Err(schema_error(&format!(
-                        "Union data has {} variants but schema has {}",
-                        col_variants.len(),
-                        spec_variants.len()
+                        "Union data has {} variants but schema has {count}",
+                        variants.len()
                     )));
                 }
-                let n = spec_variants.len();
-                // Validate tag range
-                if let Some(&bad) = tags.iter().find(|&&t| (t as usize) >= n) {
+                let mut rows = [0; 256];
+                for &tag in tags {
+                    rows[usize::from(tag)] += 1;
+                }
+                if let Some(tag) = (count..rows.len()).find(|&tag| rows[tag] > 0) {
                     return Err(schema_error(&format!(
-                        "Union tag {bad} out of range for {n}-variant union"
+                        "Union tag {tag} out of range for {count}-variant union"
                     )));
                 }
-                // Validate compaction counts and name alignment
-                for (v_idx, ((col_name, col_data), (spec_name, _))) in
-                    col_variants.iter().zip(spec_variants.iter()).enumerate()
-                {
-                    if col_name != spec_name {
+                for (i, ((name, values), (expected, _))) in variants.iter().zip(specs).enumerate() {
+                    if name != expected {
                         return Err(schema_error(&format!(
-                            "Union variant name mismatch at index {v_idx}: \
-                             expected '{spec_name}', got '{col_name}'"
+                            "Union variant name mismatch at index {i}: expected '{expected}', \
+                             got '{name}'"
                         )));
                     }
-                    let expected_count = tags.iter().filter(|&&t| t as usize == v_idx).count();
-                    if col_data.row_count() != expected_count {
+                    if values.row_count() != rows[i] {
                         return Err(schema_error(&format!(
-                            "Union variant '{col_name}' has {} rows \
-                             but {expected_count} tags point to it",
-                            col_data.row_count()
+                            "Union variant '{name}' has {} rows but {} tags point to it",
+                            values.row_count(),
+                            rows[i]
                         )));
                     }
                 }
-                let mut result = vec![ColumnData::U8(tags)];
-                for ((_, col_data), (_, spec_lt)) in
-                    col_variants.into_iter().zip(spec_variants.iter())
-                {
-                    result.extend(col_data.decompose(spec_lt).map_err(|e| match e {
-                        ProtiumError::Schema { reason, .. } => {
-                            schema_error(&format!("in Union variant: {reason}"))
-                        }
-                        other => other,
-                    })?);
-                }
-                Ok(result)
+                variants
+                    .iter()
+                    .zip(specs)
+                    .try_for_each(|((_, values), (_, lt))| {
+                        inside("Union variant", values.check(lt))
+                    })
             }
-            // --- Bool → U8 ---
-            (Self::Bool(values), LogicalType::Bool) => {
-                Ok(vec![ColumnData::U8(bools_to_bytes(&values))])
-            }
-            // --- Decimal128 ---
-            (Self::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
-                let highs: Vec<i64> = values.iter().map(|&v| (v >> 64) as i64).collect();
-                let lows: Vec<i64> = values.iter().map(|&v| v as i64).collect();
-                Ok(vec![ColumnData::I64(highs), ColumnData::I64(lows)])
-            }
-            // --- Date (Days → I32) ---
-            (
-                Self::Date32 { values },
-                LogicalType::Date {
-                    unit: DateUnit::Days,
-                },
-            ) => Ok(vec![ColumnData::I32(values)]),
-            // --- Date (Millis → I64) ---
-            (
-                Self::Date64 { values },
-                LogicalType::Date {
-                    unit: DateUnit::Millis,
-                },
-            ) => Ok(vec![ColumnData::I64(values)]),
-            // --- Datetime → I64 ---
-            (Self::Datetime { values }, LogicalType::Datetime { .. })
-            | (Self::Time { values }, LogicalType::Time { .. })
-            | (Self::Duration { values }, LogicalType::Duration { .. }) => {
-                Ok(vec![ColumnData::I64(values)])
-            }
-            // --- Decimal256 → 4 × I64 ---
-            (Self::Decimal256 { values }, LogicalType::Decimal256 { .. }) => {
-                Ok(decimal256_words(&values)
-                    .map(ColumnData::I64)
-                    .into_iter()
-                    .collect())
-            }
-            // --- Uuid → 16 bytes per row ---
-            (Self::Uuid(values), LogicalType::Uuid) => Ok(vec![ColumnData::Bytes(
-                values.iter().flat_map(|v| v.to_be_bytes()).collect(),
-            )]),
-            // --- Dictionary ---
             (
                 Self::Dictionary {
                     dictionary,
@@ -2041,31 +1961,94 @@ impl LogicalColumn {
                 },
                 LogicalType::Dictionary { inner },
             ) => {
-                validate_dict_indices(&indices, dictionary.row_count())?;
-                let mut result = dictionary.decompose(inner).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Dictionary inner: {reason}"))
-                    }
-                    other => other,
-                })?;
-                result.push(ColumnData::U32(indices));
-                Ok(result)
+                validate_dict_indices(indices, dictionary.row_count())?;
+                inside("Dictionary inner", dictionary.check(inner))
             }
-            (_, _) => Err(schema_error("logical column shape does not match schema")),
+            (Self::Utf8(_), LogicalType::Utf8)
+            | (Self::Binary(_), LogicalType::Binary)
+            | (Self::Bool(_), LogicalType::Bool)
+            | (Self::Uuid(_), LogicalType::Uuid)
+            | (Self::Decimal128 { .. }, LogicalType::Decimal128 { .. })
+            | (Self::Decimal256 { .. }, LogicalType::Decimal256 { .. })
+            | (
+                Self::Date32 { .. },
+                LogicalType::Date {
+                    unit: DateUnit::Days,
+                },
+            )
+            | (
+                Self::Date64 { .. },
+                LogicalType::Date {
+                    unit: DateUnit::Millis,
+                },
+            )
+            | (Self::Datetime { .. }, LogicalType::Datetime { .. })
+            | (Self::Time { .. }, LogicalType::Time { .. })
+            | (Self::Duration { .. }, LogicalType::Duration { .. }) => Ok(()),
+            _ => Err(schema_error("logical column shape does not match schema")),
         }
     }
 
-    /// Fail if a nullable column does not have a value for every row that is not null.
-    ///
-    /// [`decompose`](Self::decompose) checks it too, but some rows of a column can fit
-    /// together although the whole column does not.
-    pub(super) fn check_nulls(&self) -> Result<()> {
+    /// The physical parts of a column that [`check`](Self::check) accepts.
+    pub(super) fn take_apart(self, parts: &mut Vec<ColumnData>) {
         match self {
-            Self::Nullable { present, value } => {
-                check_present(present, value)?;
-                value.check_nulls()
+            Self::Primitive(values) => parts.push(values),
+            Self::Utf8(texts) => parts.extend(lengths_and_data(texts)),
+            Self::Binary(values) => parts.extend(lengths_and_data(values)),
+            Self::Bool(values) => parts.push(ColumnData::U8(bools_to_bytes(&values))),
+            Self::Date32 { values } => parts.push(ColumnData::I32(values)),
+            Self::Date64 { values }
+            | Self::Datetime { values }
+            | Self::Time { values }
+            | Self::Duration { values } => parts.push(ColumnData::I64(values)),
+            Self::Decimal128 { values } => {
+                parts.push(ColumnData::I64(
+                    values.iter().map(|v| (v >> 64) as i64).collect(),
+                ));
+                parts.push(ColumnData::I64(values.iter().map(|&v| v as i64).collect()));
             }
-            _ => Ok(()),
+            Self::Decimal256 { values } => {
+                parts.extend(decimal256_words(&values).map(ColumnData::I64));
+            }
+            Self::Uuid(values) => {
+                let bytes = values.iter().flat_map(|v| v.to_be_bytes());
+                parts.push(ColumnData::Bytes(bytes.collect()));
+            }
+            Self::Struct { fields } => {
+                for (_, column) in fields {
+                    column.take_apart(parts);
+                }
+            }
+            Self::List { offsets, values } => {
+                parts.push(ColumnData::U32(lengths(&offsets)));
+                values.take_apart(parts);
+            }
+            Self::Map {
+                offsets,
+                keys,
+                values,
+            } => {
+                parts.push(ColumnData::U32(lengths(&offsets)));
+                keys.take_apart(parts);
+                values.take_apart(parts);
+            }
+            Self::Nullable { present, value } => {
+                parts.push(ColumnData::U8(bools_to_bytes(&present)));
+                value.take_apart(parts);
+            }
+            Self::Union { tags, variants } => {
+                parts.push(ColumnData::U8(tags));
+                for (_, values) in variants {
+                    values.take_apart(parts);
+                }
+            }
+            Self::Dictionary {
+                dictionary,
+                indices,
+            } => {
+                dictionary.take_apart(parts);
+                parts.push(ColumnData::U32(indices));
+            }
         }
     }
 

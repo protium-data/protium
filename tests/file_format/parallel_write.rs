@@ -3,9 +3,10 @@
 use std::io::Cursor;
 
 use protium::optimizer::Optimizer;
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, ColumnData, LogicalColumn, LogicalType, ProtiumError, ProtiumReader,
-    ProtiumWriter, Result, Schema,
+    CoderRegistry, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumError,
+    ProtiumReader, ProtiumWriter, Result, Schema,
 };
 
 const STRIPES: usize = 3;
@@ -158,5 +159,40 @@ fn errors_name_the_column() {
         let failing = |name| (name, || Err(ProtiumError::Format("no data".into())));
         let result = writer.write_columns(vec![failing("int1"), failing("int2")]);
         assert!(result.unwrap_err().to_string().contains("no data"));
+    }
+}
+
+#[test]
+fn a_refused_column_can_be_written_again() {
+    let names = ["a", "b", "c", "d"];
+    let int = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let spec = |name| ColumnSpec::new(name, int.clone(), default_encodings(&int));
+    let schema = Schema::new(names.map(spec).into())
+        .with_column_groups(vec![vec!["c".to_owned(), "d".to_owned()]]);
+    let file = Cursor::new(Vec::new());
+    let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+
+    // While no column is written, the number of rows is open.
+    for name in names {
+        let text = LogicalColumn::utf8(["x"; 5]).unwrap();
+        let error = writer.write_column(name, text).unwrap_err().to_string();
+        assert!(error.contains(&format!("'{name}'")), "{error}");
+    }
+    let ints = |n| LogicalColumn::Primitive(ColumnData::I64((0..n).collect()));
+    for (first, second) in [("a", "b"), ("c", "a"), ("a", "d")] {
+        let error = write_columns(&mut writer, &[(first, ints(3)), (second, ints(4))]);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(&format!("'{second}'")), "{error}");
+    }
+    for name in names {
+        writer.write_column(name, ints(2)).unwrap();
+        assert!(writer.write_column("b", ints(1)).is_err());
+    }
+    let file = writer.finish().unwrap();
+    let mut reader = ProtiumReader::new(file, &CoderRegistry::default()).unwrap();
+    for name in names {
+        assert_eq!(reader.read_column(name).unwrap(), ints(2));
     }
 }
