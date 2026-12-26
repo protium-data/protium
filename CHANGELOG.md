@@ -56,6 +56,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `protium slice` and `ProtiumReader::project_to` did not say which column of a damaged file
   they could not copy. The error names the column and the stripe now, like errors of reading.
   Errors about the Bloom filter of a column do so too.
+- `protium slice` and `ProtiumReader::project_to` never came to an end with a file that somebody
+  had made so on purpose: it claimed absurdly many pages for a struct without fields.
 - A nullable column with too few or too many values is an error in every case. If all its rows
   were equal, `write_column` wrote it: three rows with the one value 7 came back as 7, 7, 7.
   Values that are too many were also dropped from columns in a column group.

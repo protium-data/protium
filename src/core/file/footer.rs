@@ -249,12 +249,11 @@ impl LocationList {
         })
     }
 
-    /// The leaves of a column that has `pages` pages: first what is needed for all pages
-    /// or is not cut, and then page after page.
+    /// The leaves of a column: first what is needed for all pages or is not cut, and then
+    /// page after page.
     fn write_leaves<'a>(
         &mut self,
         out: &mut Vec<u8>,
-        pages: usize,
         leaves: impl Iterator<Item = &'a LeafParts> + Clone,
     ) {
         for leaf in leaves.clone() {
@@ -263,8 +262,10 @@ impl LocationList {
                 _ => self.write(out, &leaf.shared),
             }
         }
-        for page in 0..pages {
-            for leaf in leaves.clone().filter(|leaf| leaf.pages.len() > 1) {
+        let cut = leaves.filter(|leaf| leaf.pages.len() > 1);
+        let pages = cut.clone().map(|leaf| leaf.pages.len()).max();
+        for page in 0..pages.unwrap_or(0) {
+            for leaf in cut.clone() {
                 self.write(out, &leaf.pages[page]);
             }
         }
@@ -342,7 +343,7 @@ fn write_locations(out: &mut Vec<u8>, stripes: &[StripeIndex], column: usize) {
     for stripe in stripes {
         let ColumnEntry { pages, leaves } = &stripe.columns[column];
         write_varint(out, *pages as u64);
-        list.write_leaves(out, *pages, leaves.iter().map(|leaf| &*leaf.parts));
+        list.write_leaves(out, leaves.iter().map(|leaf| &*leaf.parts));
     }
     out.extend(list.checksums);
 }
@@ -533,10 +534,9 @@ fn write_groups(out: &mut Vec<u8>, stripes: &[StripeIndex]) -> Result<()> {
                 write_varint(out, column as u64);
             }
             write_varint(out, group.distinct);
-            let pages = group.row_numbers.pages.len();
-            write_varint(out, pages as u64);
+            write_varint(out, group.row_numbers.pages.len() as u64);
             let mut list = LocationList::default();
-            list.write_leaves(out, pages, std::iter::once(&group.row_numbers));
+            list.write_leaves(out, std::iter::once(&group.row_numbers));
             out.extend(list.checksums);
             write_bytes(out, &serde_json::to_vec(&group.encoding)?);
         }
@@ -1388,6 +1388,15 @@ mod tests {
             ];
             assert_eq!(damaged.iter().filter(|&&d| d).count(), 1, "{at}");
         }
+    }
+
+    /// A file can claim any number of pages for a struct without fields.
+    #[test]
+    fn pages_of_a_column_without_leaves_take_no_time() {
+        let mut stripes = stripes(3, 1);
+        assert!(stripes[0].columns[2].leaves.is_empty());
+        stripes[0].columns[2].pages = usize::MAX;
+        check(&write(&stripes), &stripes);
     }
 
     /// Without the checksums, wrong bytes are an error or give wrong values, but nothing
