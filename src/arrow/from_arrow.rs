@@ -360,32 +360,32 @@ fn from_arrow_union(
         .downcast_ref::<UnionArray>()
         .ok_or_else(|| type_err("UnionArray"))?;
 
-    let n_variants = spec_variants.len();
-
-    // Extract tags
-    let type_ids = arr.type_ids();
-    let tags: Vec<u8> = type_ids
-        .iter()
-        .map(|&t| {
-            u8::try_from(t)
-                .map_err(|_| ProtiumError::Format(format!("Union type_id {t} doesn't fit in u8")))
-        })
-        .collect::<Result<_>>()?;
+    let ArrowDataType::Union(union_fields, _) = arr.data_type() else {
+        return Err(type_err("UnionArray"));
+    };
+    if union_fields.len() != spec_variants.len() {
+        return Err(ProtiumError::Format(format!(
+            "from_arrow_union: expected {} variants but got {}",
+            spec_variants.len(),
+            union_fields.len()
+        )));
+    }
 
     // Protium stores each variant's values in row order. Arrow finds them through
-    // offsets, and the children of a sliced union still hold every row.
+    // offsets, and the children of a sliced union still hold every row. Arrow's numbers
+    // of the variants need not be 0, 1, 2 and so on.
     let offsets = arr.offsets().ok_or_else(|| type_err("dense UnionArray"))?;
-    let mut variants = Vec::with_capacity(n_variants);
-    for (v_idx, (v_name, v_lt)) in spec_variants.iter().enumerate() {
-        let child = arr.child(v_idx as i8);
-        let rows: Int32Array = type_ids
-            .iter()
-            .zip(offsets.iter())
-            .filter(|(t, _)| usize::try_from(**t) == Ok(v_idx))
-            .map(|(_, &o)| o)
-            .collect::<Vec<i32>>()
-            .into();
-        let child = arrow::compute::take(child, &rows, None)
+    let mut tags = vec![0; arr.len()];
+    let mut variants = Vec::with_capacity(spec_variants.len());
+    for ((tag, (id, _)), (v_name, v_lt)) in (0u8..).zip(union_fields.iter()).zip(spec_variants) {
+        let mut rows = Vec::new();
+        for ((row_tag, row_id), offset) in tags.iter_mut().zip(arr.type_ids()).zip(offsets) {
+            if *row_id == id {
+                *row_tag = tag;
+                rows.push(*offset);
+            }
+        }
+        let child = arrow::compute::take(arr.child(id), &Int32Array::from(rows), None)
             .map_err(|e| ProtiumError::Format(format!("reading Arrow union variant: {e}")))?;
         let col = from_arrow_inner(&child, v_lt)?;
         variants.push((v_name.clone(), col));

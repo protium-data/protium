@@ -822,6 +822,62 @@ fn unions_with_too_many_variants_are_errors() {
     }
 }
 
+/// The numbers of the variants need not be 0, 1, 2 and so on in Arrow.
+#[test]
+fn unions_can_have_any_type_numbers() {
+    let fields = [
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, false),
+    ];
+    let union = |ids: [i8; 2]| -> ArrayRef {
+        let rows = [ids[0], ids[1], ids[1], ids[0]];
+        let array = UnionArray::try_new(
+            UnionFields::new(ids, fields.clone()),
+            Int8Array::from(rows.to_vec()).values().clone(),
+            Some(Int32Array::from(vec![0, 0, 1, 1]).values().clone()),
+            vec![ints(&[None, Some(7)]), ints(&[Some(8), Some(9)])],
+        );
+        Arc::new(array.unwrap())
+    };
+    let lt = |array: &ArrayRef| {
+        let field = Field::new("x", array.data_type().clone(), false);
+        let schema = schema_from_arrow(&arrow::datatypes::Schema::new(vec![field])).unwrap();
+        schema.columns[0].logical_type.clone()
+    };
+    let numbers = |values: Vec<i64>| Box::new(LogicalColumn::Primitive(ColumnData::I64(values)));
+    let expected = LogicalColumn::Union {
+        tags: vec![0, 1, 1, 0],
+        variants: vec![
+            (
+                "a".into(),
+                LogicalColumn::Nullable {
+                    present: vec![false, true],
+                    value: numbers(vec![7]),
+                },
+            ),
+            ("b".into(), *numbers(vec![8, 9])),
+        ],
+    };
+    for ids in [[0, 1], [1, 0], [5, 7], [127, 3]] {
+        let array = union(ids);
+        assert_eq!(
+            from_arrow_array(&array, &lt(&array)).unwrap(),
+            expected,
+            "{ids:?}"
+        );
+        let rows = from_arrow_array(&array.slice(1, 2), &lt(&array)).unwrap();
+        assert_eq!(rows, expected.clone().slice(1, 2).unwrap(), "{ids:?}");
+    }
+
+    let array = union([0, 1]);
+    let LogicalType::Union { mut variants } = lt(&array) else {
+        panic!("not a union");
+    };
+    variants.push(("c".into(), LogicalType::Utf8));
+    let error = from_arrow_array(&array, &LogicalType::Union { variants }).unwrap_err();
+    assert!(error.to_string().contains("3 variants"), "{error}");
+}
+
 /// Every way to split the work gives the same batches.
 #[test]
 fn batches_read_on_several_threads() {

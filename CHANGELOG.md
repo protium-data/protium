@@ -60,6 +60,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - A union with more than 128 variants, which Arrow does not allow, ended the program with a
   panic when the file was read in Python, with SQL or as record batches. It is an error that
   names the column.
+- Unions of Arrow can have variants with other numbers than 0, 1, 2 and so on. With the numbers
+  1 and 0, each variant got the name of the other one. With numbers such as 5 and 7,
+  `write_table` ended with a panic.
 
 ## [0.1.0] - 2026-12-25
 
