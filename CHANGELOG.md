@@ -72,7 +72,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   names the column.
 - Unions of Arrow can have variants with other numbers than 0, 1, 2 and so on. With the numbers
   1 and 0, each variant got the name of the other one. With numbers such as 5 and 7,
-  `write_table` ended with a panic.
+  `write_table` ended with a panic, and also with rows for which there is no variant or no
+  value. Such rows are an error.
 - `compress_with` failed for pipelines with `bitpack_fixed`, because it lost the parameters of
   coders. The header of its output has them now, also a level of `zstd` or `pcodec` that is
   not the default one.

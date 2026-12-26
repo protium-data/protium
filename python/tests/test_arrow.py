@@ -679,6 +679,19 @@ def test_uuids_come_back(tmp_path):
     assert pyprotium.read_table(path).equals(table)
 
 
+@pytest.mark.parametrize("codes, offsets, error", [
+    ([5, 6], [0, 0], "number 6"),
+    ([5, 7], [0, 1], "out of bounds"),
+])
+def test_unions_whose_rows_have_no_value_are_errors(tmp_path, codes, offsets, error):
+    """pyarrow creates such unions without looking at them."""
+    values = [pa.array([1]), pa.array(["a"])]
+    codes, offsets = pa.array(codes, pa.int8()), pa.array(offsets, pa.int32())
+    union = pa.UnionArray.from_dense(codes, offsets, values, ["n", "s"], [5, 7])
+    with pytest.raises(ValueError, match=error):
+        pyprotium.write_table(str(tmp_path / "t.protium"), pa.table({"u": union}))
+
+
 def test_categories_and_fixed_size_binary(tmp_path):
     """They come back as strings and binary."""
     path = str(tmp_path / "t.protium")

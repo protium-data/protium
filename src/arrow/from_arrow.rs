@@ -17,6 +17,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
     GenericByteArray, Int32Array, ListArray, MapArray, StructArray, UInt32Array, UnionArray,
 };
+use arrow::compute::TakeOptions;
 use arrow::datatypes::{
     ArrowPrimitiveType, BinaryType, ByteArrayType, DataType as ArrowDataType, Date32Type,
     Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType,
@@ -375,6 +376,12 @@ fn from_arrow_union(
     // offsets, and the children of a sliced union still hold every row. Arrow's numbers
     // of the variants need not be 0, 1, 2 and so on.
     let offsets = arr.offsets().ok_or_else(|| type_err("dense UnionArray"))?;
+    let is_known = |id: i8| union_fields.iter().any(|(known, _)| known == id);
+    if let Some(id) = arr.type_ids().iter().find(|id| !is_known(**id)) {
+        return Err(ProtiumError::Format(format!(
+            "a row of the union has the number {id}, which none of its variants has"
+        )));
+    }
     let mut tags = vec![0; arr.len()];
     let mut variants = Vec::with_capacity(spec_variants.len());
     for ((tag, (id, _)), (v_name, v_lt)) in (0u8..).zip(union_fields.iter()).zip(spec_variants) {
@@ -385,7 +392,9 @@ fn from_arrow_union(
                 rows.push(*offset);
             }
         }
-        let child = arrow::compute::take(arr.child(id), &Int32Array::from(rows), None)
+        // Other programs can give offsets that lead beyond the child.
+        let options = Some(TakeOptions { check_bounds: true });
+        let child = arrow::compute::take(arr.child(id), &Int32Array::from(rows), options)
             .map_err(|e| ProtiumError::Format(format!("reading Arrow union variant: {e}")))?;
         let col = from_arrow_inner(&child, v_lt)?;
         variants.push((v_name.clone(), col));
