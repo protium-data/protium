@@ -5,7 +5,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use protium::sql::session_context;
 
 /// The rows of a query, with a space between two values.
-async fn rows(context: &SessionContext, query: &str) -> Vec<String> {
+pub(super) async fn rows(context: &SessionContext, query: &str) -> Vec<String> {
     let result = context.sql(query).await.expect(query);
     let mut rows = Vec::new();
     for batch in result.collect().await.expect(query) {
@@ -25,7 +25,7 @@ async fn rows(context: &SessionContext, query: &str) -> Vec<String> {
 
 /// Checks the answers of `session_context`, and that DataFusion alone gives others. If it does not
 /// any more, the code for this error in `src/sql/session.rs` can go.
-async fn check(tables: &[&str], queries: &[(&str, &[&str])]) {
+pub(super) async fn check(tables: &[&str], queries: &[(&str, &[&str])]) {
     let config = SessionConfig::new().with_target_partitions(4);
     let ours = session_context(config.clone());
     let plain = SessionContext::new_with_config(config);

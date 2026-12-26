@@ -565,6 +565,12 @@ fn the_command_avoids_errors_of_datafusion() {
     convert_csv(&dir, "b", "k\n2\n2\n3\n", "2");
     let query = "SELECT sum(one) FROM (SELECT k, 1 AS one FROM a) a JOIN b ON a.k = b.k";
     assert_eq!(number_from(&dir, query, &["a.protium", "b.protium"]), "4");
+
+    convert_csv(&dir, "Calls", "Cell,Ts\n1,5\n1,6\n2,5\n2,5\n", "2");
+    let query = "WITH g AS (SELECT c.Cell, Calls.Ts FROM (SELECT DISTINCT Cell FROM Calls) c
+            JOIN Calls ON c.Cell = Calls.Cell GROUP BY c.Cell, Calls.Ts)
+        SELECT count(*) FROM (SELECT Cell, Ts FROM g GROUP BY Cell, Ts)";
+    assert_eq!(number_from(&dir, query, &["Calls.protium"]), "3");
 }
 
 #[test]
@@ -622,13 +628,9 @@ fn queries_of_the_guide_are_still_wrong() {
     convert_csv(&dir, "a", calls, "2");
     convert_csv(&dir, "b", events, "2");
     let rows = "row_number() OVER (PARTITION BY k)";
-    let joined = |k: &str| {
-        format!(
-            "(SELECT {k}, b.ts, b.ts::date AS day FROM (SELECT k FROM b GROUP BY k) u
-                JOIN b ON u.k = b.k GROUP BY {k}, b.ts, day)"
-        )
-    };
-    let (from_group, from_table) = (joined("u.k"), joined("b.k"));
+    let grouped = "SELECT u.k, b.ts FROM (SELECT k FROM b GROUP BY k) u
+        JOIN b ON u.k = b.k GROUP BY u.k, b.ts";
+    let count = "|> AGGREGATE count(*) AS n GROUP BY k, ts |> AGGREGATE count(*) AS n";
     for (wrong, instead, right) in [
         (
             "SELECT count(*) FROM a WHERE stop::timestamp - start::timestamp <= INTERVAL '3 days'",
@@ -658,14 +660,9 @@ fn queries_of_the_guide_are_still_wrong() {
             "3",
         ),
         (
-            &format!("SELECT count(*) FROM (SELECT k, ts FROM {from_group} GROUP BY k, ts)"),
-            &format!("SELECT count(*) FROM (SELECT k, ts FROM {from_table} GROUP BY k, ts)"),
+            &format!("{grouped} {count}"),
+            &format!("SELECT * FROM ({grouped}) {count}"),
             "3",
-        ),
-        (
-            &format!("SELECT min(n) FROM (SELECT count(*) OVER (ORDER BY k) AS n FROM {from_group})"),
-            &format!("SELECT min(n) FROM (SELECT count(*) OVER (ORDER BY k) AS n FROM {from_table})"),
-            "2",
         ),
         (
             "SELECT count(*) FROM (SELECT k FROM a EXCEPT ALL SELECT 2)",

@@ -3,14 +3,17 @@
 //! `tests/sql/session.rs` has queries for each of them. It fails as soon as DataFusion answers them
 //! right, so that the code for this error can go.
 
+mod keys;
+mod order;
+
 use std::sync::Arc;
 
+use ::datafusion::common::NullEquality;
 use ::datafusion::common::config::ConfigOptions;
 use ::datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use ::datafusion::common::{Dependency, NullEquality};
 use ::datafusion::error::Result as DfResult;
 use ::datafusion::execution::SessionStateBuilder;
-use ::datafusion::logical_expr::{Aggregate, Distinct, Expr, JoinType, LogicalPlan};
+use ::datafusion::logical_expr::{Expr, JoinType, LogicalPlan};
 use ::datafusion::optimizer::{ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 use ::datafusion::physical_optimizer::PhysicalOptimizerRule;
 use ::datafusion::physical_optimizer::optimizer::{
@@ -22,9 +25,10 @@ use ::datafusion::prelude::{SessionConfig, SessionContext};
 /// A session with this configuration in which DataFusion 56 gives fewer wrong answers. It avoids
 /// these errors:
 ///
-/// - If the result of a `GROUP BY` is joined and grouped again, a later `ORDER BY` ignores columns,
-///   `DISTINCT` does nothing, and joins lose rows. See
-///   <https://github.com/apache/datafusion/issues/27112>.
+/// - If the result of a `GROUP BY` is joined and grouped again, a later `GROUP BY` or `ORDER BY`
+///   ignores columns, `DISTINCT` does nothing, joins lose rows, and window functions count too few
+///   rows. See <https://github.com/apache/datafusion/issues/27112>.
+/// - `ORDER BY n, k` ignores `k` in some queries if the rows are in the order of `n` already.
 /// - Nulls match in `a = b` if the query also has a join with `IS NOT DISTINCT FROM`. See
 ///   <https://github.com/apache/datafusion/issues/25704> and
 ///   <https://github.com/apache/datafusion/issues/27215>.
@@ -40,6 +44,10 @@ use ::datafusion::prelude::{SessionConfig, SessionContext};
 /// For this it turns off the options `optimizer.enable_window_limits` and
 /// `optimizer.enable_topk_aggregation`, and changes the rules of the optimizer. Rules that you add
 /// to the session are not changed.
+///
+/// The first error is still there in `|>`, in `WITH … AS MATERIALIZED`, and in data frames:
+/// `DataFrame::aggregate` adds columns that do not depend on the others, and it can leave out one
+/// that is not used later. Write such a query in SQL, with a subquery in `FROM`.
 pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let optimizer = &mut config.options_mut().optimizer;
     optimizer.enable_window_limits = false;
@@ -47,6 +55,8 @@ pub fn session_context(mut config: SessionConfig) -> SessionContext {
     let state = SessionStateBuilder::new()
         .with_config(config)
         .with_default_features()
+        .with_relation_planners(vec![Arc::new(keys::RightKeys)])
+        .with_analyzer_rules(keys::analyzer_rules())
         .with_optimizer_rules(logical_rules())
         .with_physical_optimizer_rules(physical_rules())
         .build();
@@ -58,12 +68,13 @@ fn logical_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for rule in &mut rules {
         let is_wrong_for = match rule.name() {
             "eliminate_cross_join" => has_inner_join_with_equal_nulls,
-            "eliminate_duplicated_expr" => is_sort,
-            "eliminate_join" => has_doubtful_key,
             "extract_equijoin_predicate" => is_join_with_equal_nulls,
             "push_down_filter" => is_condition_on_total,
-            "replace_distinct_aggregate" => {
-                *rule = Arc::new(ReplaceDistinct(Arc::clone(rule)));
+            "eliminate_duplicated_expr"
+            | "eliminate_join"
+            | "optimize_projections"
+            | "replace_distinct_aggregate" => {
+                *rule = Arc::new(keys::WithRightKeys(Arc::clone(rule)));
                 continue;
             }
             _ => continue,
@@ -102,56 +113,6 @@ impl OptimizerRule for Except {
         }
         self.rule.rewrite(plan, config)
     }
-}
-
-/// Replaces `DISTINCT` by `GROUP BY` even if DataFusion takes the rows for different ones already.
-#[derive(Debug)]
-struct ReplaceDistinct(Arc<dyn OptimizerRule + Send + Sync>);
-
-impl OptimizerRule for ReplaceDistinct {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn apply_order(&self) -> Option<ApplyOrder> {
-        self.0.apply_order()
-    }
-
-    fn rewrite(
-        &self,
-        plan: LogicalPlan,
-        config: &dyn OptimizerConfig,
-    ) -> DfResult<Transformed<LogicalPlan>> {
-        match plan {
-            LogicalPlan::Distinct(Distinct::All(input)) if has_doubtful_key(&input)? => {
-                let columns = input.schema().columns().into_iter().map(Expr::Column);
-                let groups = Aggregate::try_new(input, columns.collect(), Vec::new())?;
-                Ok(Transformed::yes(LogicalPlan::Aggregate(groups)))
-            }
-            plan => self.0.rewrite(plan, config),
-        }
-    }
-}
-
-/// Whether DataFusion takes some of the columns of a `GROUP BY` for unique.
-///
-/// It does so if one of them was unique before a join, although the other ones can have several
-/// values for it now.
-fn has_doubtful_key(plan: &LogicalPlan) -> DfResult<bool> {
-    any_part(plan, |part| {
-        let LogicalPlan::Aggregate(aggregate) = part else {
-            return false;
-        };
-        let keys = aggregate.schema.functional_dependencies();
-        keys.iter().any(|key| {
-            key.mode == Dependency::Single && key.source_indices.len() < aggregate.group_expr.len()
-        })
-    })
-}
-
-/// The rule leaves out the columns after one that DataFusion takes for unique.
-fn is_sort(plan: &LogicalPlan) -> DfResult<bool> {
-    Ok(matches!(plan, LogicalPlan::Sort(_)))
 }
 
 /// Such a join has the keys of `IS NOT DISTINCT FROM`. The rule would add those of `=` to them.
@@ -206,6 +167,13 @@ fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         if rule.name() == "aggregate_statistics" {
             *rule = Arc::new(NotAboveJoins(Arc::clone(rule)));
         }
+    }
+    // This rule leaves out sorts.
+    if let Some(place) = rules
+        .iter()
+        .position(|rule| rule.name() == "EnsureRequirements")
+    {
+        rules.insert(place, Arc::new(order::HideMovedKeys));
     }
     rules
 }
