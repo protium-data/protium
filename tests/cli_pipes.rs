@@ -2,6 +2,7 @@
 #![cfg(feature = "cli")]
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -125,6 +126,27 @@ fn pipes_give_all_rows() {
         assert!(output() == expected, "named pipe: {args}");
         fs::remove_file(dir.path().join("pipe")).unwrap();
     }
+}
+
+/// Some programs write it before anything else.
+#[test]
+fn byte_order_marks_can_come_alone() {
+    let dir = inputs();
+    let pipe = dir.path().join("pipe");
+    mkfifo(&pipe);
+    let writer = std::thread::spawn(move || {
+        let mut pipe = File::create(pipe)?;
+        pipe.write_all("\u{feff}".as_bytes())?;
+        std::thread::sleep(Duration::from_millis(200));
+        pipe.write_all(b"a,b\n1,x\n")
+    });
+    let convert = "convert pipe --from csv -o o.protium --schema s.json";
+    protium(&dir, convert).assert().success();
+    writer.join().unwrap().unwrap();
+    let export = "convert o.protium -o back.csv";
+    protium(&dir, export).assert().success();
+    let back = fs::read_to_string(dir.path().join("back.csv")).unwrap();
+    assert_eq!(back, "a,b\n1,x\n");
 }
 
 #[test]

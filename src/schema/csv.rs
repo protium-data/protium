@@ -37,6 +37,7 @@
 //! * All columns are either `Primitive(I64)`, `Primitive(F64)`, `Uuid` or `Utf8`.
 //! * An all-null column defaults to `Utf8` (not enough information to infer).
 
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -115,6 +116,27 @@ pub fn schema_from_csv_str_with_options(csv: &str, opts: &CsvInferOptions) -> Re
     let mut inferrer = CsvInferrer::new(opts.clone());
     inferrer.add(csv)?;
     inferrer.schema()
+}
+
+/// Read CSV from `input`, which needs no buffer. Rows can have different numbers of fields.
+///
+/// # Errors
+///
+/// Returns [`ProtiumError::Io`] if the start of `input` cannot be read.
+pub fn reader(
+    mut input: impl Read,
+    delimiter: u8,
+    has_headers: bool,
+) -> Result<csv::Reader<impl Read>> {
+    // The csv crate finds no rows if the first read, from a pipe, gives a byte order mark and
+    // nothing else. A mark has three bytes.
+    let mut start = Vec::new();
+    input.by_ref().take(4).read_to_end(&mut start)?;
+    Ok(csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(has_headers)
+        .flexible(true)
+        .from_reader(Cursor::new(start).chain(input)))
 }
 
 /// The column names for the fields of a CSV header.
@@ -311,11 +333,7 @@ impl CsvInferrer {
     /// Take the rows of one more file into account.
     pub fn add(&mut self, csv: &str) -> Result<()> {
         let opts = &self.opts;
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(opts.delimiter)
-            .has_headers(opts.has_header)
-            .flexible(true)
-            .from_reader(csv.as_bytes());
+        let mut reader = reader(csv.as_bytes(), opts.delimiter, opts.has_header)?;
         // Without a header, this is the first row, which is read as a row too.
         let first = reader
             .headers()

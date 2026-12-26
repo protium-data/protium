@@ -486,12 +486,9 @@ fn read_csv_chunks(
     opts: &CsvInferOptions,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .flexible(true)
-        .delimiter(opts.delimiter)
-        .from_path(path)
+    let file = std::fs::File::open(path)
         .with_context(|| format!("opening CSV file '{}'", path.display()))?;
+    let mut rdr = protium::schema::csv::reader(file, opts.delimiter, true)?;
 
     let headers = protium::schema::csv::column_names(rdr.headers().context("reading CSV headers")?);
     let mut hdr_map: HashMap<&str, usize> = HashMap::new();
