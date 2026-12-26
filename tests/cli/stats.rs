@@ -834,6 +834,30 @@ fn stats_shows_control_characters_and_bars_as_escapes() {
     }
 }
 
+/// Groups come before the table, with the names of their columns.
+#[test]
+fn stats_shows_the_names_in_groups_like_those_in_the_table() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("group.protium");
+    let names = ["cell\n\u{1b}[31m", "a|b"];
+    let encodings = default_encodings(&LogicalType::Utf8);
+    let columns = names.map(|name| ColumnSpec::new(name, LogicalType::Utf8, encodings.clone()));
+    let group = names.map(str::to_owned).into();
+    let schema = Schema::new(columns.into()).with_column_groups(vec![group]);
+    let file = File::create(&path).unwrap();
+    let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+    for name in names {
+        let texts = (0..1000).map(|row| format!("{name} {}", row * row % 37));
+        let texts = LogicalColumn::utf8(texts).unwrap();
+        writer.write_column(name, texts).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let group = r"Group:    cell\n\u{1b}[31m, a\|b (in 1 of 1 stripes)";
+    let out = protium_cmd().arg("stats").arg(&path).assert().success();
+    out.stdout(predicate::str::contains(group));
+}
+
 /// Columns whose values have several parts, some of them with nulls inside, and how many of
 /// their 3 rows are not null.
 fn nested_columns() -> Vec<(Column, u64)> {

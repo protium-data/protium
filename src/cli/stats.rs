@@ -325,6 +325,7 @@ fn write_markdown(
     writeln!(out, "  Footer:        {}", fmt_bytes(meta.footer_bytes()))?;
     writeln!(out, "Stripes:  {}", meta.stripe_count)?;
     for (columns, stripes) in &meta.groups {
+        let columns: Vec<String> = columns.iter().map(|name| cell(name)).collect();
         writeln!(
             out,
             "Group:    {} (in {stripes} of {} stripes)",
