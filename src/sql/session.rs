@@ -37,7 +37,7 @@ use self::keys::{LeaveOutAddedGroups, RightKeys, WithRightKeys};
 use self::order::RightOrders;
 use self::refused::{KeepOnError, SecondTry};
 use self::samples::Samples;
-use self::set_operations::{CountEqualRows, MarkOtherJoins};
+use self::set_operations::{CountEqualRows, MarkOtherJoins, RefuseLostRows};
 use self::totals::CompareTotals;
 use self::values::{RightConversions, RightValues};
 
@@ -64,6 +64,8 @@ use self::values::{RightConversions, RightValues};
 /// - Subqueries that use columns from outside take another column with the same name, and forget
 ///   conditions after `HAVING`. See <https://github.com/apache/datafusion/issues/28751>.
 /// - `INTERSECT ALL` and `EXCEPT ALL` do not count equal rows, and `TABLESAMPLE` reads all rows.
+/// - `UNION` in a recursive query loses rows if several columns are texts, or several are true or
+///   false. This is an error. It still loses rows if several columns can be null.
 /// - A condition of a join is forgotten if one side of it becomes a constant, such as
 ///   `b.flag = (c.x IS NULL)` with `WHERE c.x > 0`.
 /// - `ORDER BY` with `max`, `min` or `count` as a window function does not sort, and neither do some
@@ -122,6 +124,7 @@ fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     rules.insert(0, Arc::new(LeaveOutAddedGroups));
     rules.push(Arc::new(RightConversions));
     rules.push(Arc::new(RightKeys));
+    rules.push(Arc::new(RefuseLostRows));
     rules
 }
 

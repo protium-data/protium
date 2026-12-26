@@ -1,4 +1,5 @@
-//! `INTERSECT ALL` and `EXCEPT ALL`, see `src/sql/session/set_operations.rs`.
+//! `INTERSECT ALL`, `EXCEPT ALL` and `UNION` in recursive queries, see
+//! `src/sql/session/set_operations.rs`.
 //!
 //! The expected answers are those of DuckDB 2.0.1.
 
@@ -401,4 +402,37 @@ async fn other_joins_and_set_operations_have_the_plan_of_datafusion() {
         assert_eq!(table, expected, "{query}");
         assert_eq!(prepared, expected, "{query}");
     }
+}
+
+#[tokio::test]
+async fn a_recursive_union_that_can_lose_rows_is_an_error() {
+    let tables = ["CREATE TABLE links AS SELECT * FROM
+        (VALUES ('x', 'a', 'b'), ('x', 'b', 'a'), ('x', 'a', 'a')) links(net, start, stop)"];
+    let [ours, plain] = sessions(&tables).await;
+    let reachable = |start: &str| {
+        format!(
+            "WITH RECURSIVE paths AS (SELECT {start} FROM links UNION
+                SELECT p.net, p.start, l.stop FROM paths p JOIN links l ON p.stop = l.start)
+            SELECT count(*) FROM paths"
+        )
+    };
+    let texts = reachable("net, start, stop");
+    assert_eq!(rows(&plain, &texts).await, ["3"], "DataFusion has no error");
+    let error = ours.sql(&texts).await.unwrap().collect().await.unwrap_err();
+    assert!(error.to_string().contains("can lose rows"), "{error}");
+    let view = |name: &str| format!("arrow_cast({name}, 'Utf8View') AS {name}");
+    let views = ["net", "start", "stop"].map(view).join(", ");
+    assert_eq!(rows(&ours, &reachable(&views)).await, ["4"]);
+
+    // A text and a flag cannot change places, but two flags can.
+    let query = |flag: &str| {
+        format!(
+            "WITH RECURSIVE r AS (SELECT * FROM (VALUES (1, {flag}, true), (1, 'y', false)) t(a, b, c)
+                UNION SELECT * FROM r WHERE a > 9) SELECT count(*) FROM r"
+        )
+    };
+    assert_eq!(rows(&ours, &query("'x'")).await, ["2"]);
+    let query = query("false").replace("'y'", "true");
+    let error = ours.sql(&query).await.unwrap().collect().await.unwrap_err();
+    assert!(error.to_string().contains("can lose rows"), "{error}");
 }

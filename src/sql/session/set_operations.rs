@@ -1,9 +1,11 @@
-//! `INTERSECT ALL` and `EXCEPT ALL` that count equal rows.
+//! `INTERSECT ALL` and `EXCEPT ALL` that count equal rows, and `UNION` in recursive queries.
 
 use std::sync::Arc;
 
+use ::datafusion::arrow::datatypes::DataType;
+use ::datafusion::common::config::ConfigOptions;
 use ::datafusion::common::tree_node::Transformed;
-use ::datafusion::common::{Column, ExprSchema, NullEquality, UnnestOptions};
+use ::datafusion::common::{Column, ExprSchema, NullEquality, UnnestOptions, plan_err};
 use ::datafusion::error::Result as DfResult;
 use ::datafusion::functions::expr_fn::coalesce;
 use ::datafusion::functions_aggregate::expr_fn::{array_agg, count};
@@ -13,7 +15,9 @@ use ::datafusion::logical_expr::{
     cast, col, lit, when,
 };
 use ::datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
-use ::datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use ::datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
+
+use super::any_part;
 
 /// How many copies of a row are made at once.
 const CHUNK: i64 = 8192;
@@ -202,4 +206,45 @@ fn is_column(mut key: &Expr, column: &Column) -> bool {
         key = &cast.expr;
     }
     matches!(key, Expr::Column(it) if it == column)
+}
+
+/// Refuses a `UNION` in a recursive query that can lose rows.
+///
+/// DataFusion numbers the different rows, and drops a new one if its number is not the largest so
+/// far. That happens after two rows with the same hash value. The one of a row with several texts
+/// does not depend on their order: `('x', 'a', 'b')` and `('x', 'b', 'a')` have the same. Nor does
+/// it for nulls, but nobody knows before whether a column has them: `(1, NULL, 2)` and
+/// `(1, 2, NULL)` still lose rows.
+#[derive(Debug)]
+pub(super) struct RefuseLostRows;
+
+impl AnalyzerRule for RefuseLostRows {
+    fn name(&self) -> &str {
+        "refuse_lost_rows"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> DfResult<LogicalPlan> {
+        if any_part(&plan, can_lose_rows)? {
+            return plan_err!(
+                "UNION in a recursive query can lose rows if several columns are texts, or several \
+                 are true or false. Use UNION ALL, or arrow_cast(column, 'Utf8View') for all texts \
+                 if they are never null"
+            );
+        }
+        Ok(plan)
+    }
+}
+
+fn can_lose_rows(plan: &LogicalPlan) -> bool {
+    let LogicalPlan::RecursiveQuery(query) = plan else {
+        return false;
+    };
+    // The order counts for numbers, times and views, and between the first column and the others.
+    let ignores_order = |data_type: &&DataType| {
+        !data_type.is_primitive() && !matches!(data_type, DataType::Utf8View | DataType::BinaryView)
+    };
+    let others = query.schema.fields().iter().skip(1);
+    let others = others.map(|it| it.data_type()).filter(ignores_order);
+    let (flags, texts): (Vec<_>, Vec<_>) = others.partition(|it| **it == DataType::Boolean);
+    query.is_distinct && (flags.len() > 1 || texts.len() > 1)
 }
