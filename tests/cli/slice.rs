@@ -218,3 +218,13 @@ fn slice_writes_into_a_pipe() {
     let piped = slice(&source, Path::new("/dev/stdout"), "id,name").success();
     assert_eq!(piped.get_output().stdout, std::fs::read(&file).unwrap());
 }
+
+#[test]
+fn output_names_can_be_as_long_as_the_system_allows() {
+    let dir = TempDir::new().unwrap();
+    let source = write_3col(&dir);
+    let output = dir.path().join("x".repeat(247) + ".protium");
+    slice(&source, &output, "id").success();
+    slice(&source, &output, "name").success();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}

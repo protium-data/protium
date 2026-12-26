@@ -489,8 +489,10 @@ impl Output {
         let replaceable =
             !is_open(&target) && std::fs::metadata(&target).map_or(true, |m| m.is_file());
         let temporary = target.file_name().filter(|_| replaceable).map(|name| {
-            let name = name.to_string_lossy();
-            target.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
+            // The name can be as long as the system allows, so nothing can be added to it.
+            let hash = blake3::hash(name.as_encoded_bytes()).to_hex();
+            let process = std::process::id();
+            target.with_file_name(format!(".protium-{}-{process}.tmp", &hash[..16]))
         });
         Self {
             path: path.to_owned(),
