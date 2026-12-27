@@ -361,13 +361,14 @@ impl TableProvider for ProtiumTableProvider {
         // Column names without a table, as in the filters.
         let names = DFSchema::try_from(table.as_ref().clone())?;
         for filter in filters {
-            if has_escaped_pattern(filter)? {
-                continue;
-            }
+            let has_escaped_pattern = has_escaped_pattern(filter)?;
             let Ok(filter) = create_physical_expr(filter, &names, state.execution_props()) else {
                 continue;
             };
             conditions.extend(Condition::new(Arc::clone(&filter), table));
+            if has_escaped_pattern {
+                continue;
+            }
             let can_match = PruningPredicate::try_new(filter, Arc::clone(table))
                 .and_then(|predicate| predicate.prune(&self.pruning_stats));
             if let Ok(can_match) = can_match {
