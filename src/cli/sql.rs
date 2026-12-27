@@ -31,11 +31,14 @@ fn parse_table_arg(raw: &str) -> anyhow::Result<TableArg> {
         && !Path::new(raw).exists()
     {
         let name = name.trim();
+        // As in SQL, the quotes around a name are not a part of it.
+        let quoted = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
+        let name = quoted.map_or(name.to_owned(), |name| name.replace("\"\"", "\""));
         if name.is_empty() {
             bail!("table arg '{raw}': empty name before '='");
         }
         return Ok(TableArg {
-            name: name.to_owned(),
+            name,
             path: PathBuf::from(path.trim()),
         });
     }

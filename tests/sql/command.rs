@@ -449,6 +449,9 @@ fn sql_table_name_is_the_name_of_the_file() {
         ("\"day-1\"", "day-1.protium"),
         ("Cells", "Cells=x.protium"),
         ("\"4G.cells\"", "4G.cells=x.protium"),
+        // As in a query.
+        ("\"4G.cells\"", "\"4G.cells\"=x.protium"),
+        ("\"4G \"\"cells\"\"\"", "\"4G \"\"cells\"\"\"=x.protium"),
     ] {
         let query = format!("SELECT count(*) FROM {table}");
         assert_eq!(number_from(&dir, &query, &[argument]), "7", "{argument}");
