@@ -489,6 +489,10 @@ pub fn delete_temporary_files() {
     if let Ok(files) = TEMPORARY_FILES.try_lock() {
         for file in files.iter() {
             let _ = std::fs::remove_file(file);
+            // `COPY` writes a large result under this name first.
+            let mut part = file.clone().into_os_string();
+            part.push("#1");
+            let _ = std::fs::remove_file(part);
         }
     }
 }
