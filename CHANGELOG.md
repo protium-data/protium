@@ -77,6 +77,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   benchmarks. They are in the repository, not in the package.
 
 ### Fixed
+- The CLI keeps the exact values of typed floats and rejects changes of time zone
+  when converting Avro and Parquet with a schema.
 - Python rejects masked NumPy arrays instead of storing the values hidden by the mask.
 - Python checks nested types and time zones before writing a table with a saved schema.
 - The Arrow reader rejects a decimal scale that would change the value.
