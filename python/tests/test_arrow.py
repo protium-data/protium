@@ -670,6 +670,20 @@ def test_slices_of_nested_structs(tmp_path):
             assert result.schema == part.schema
 
 
+def test_values_that_no_row_has_do_not_matter(tmp_path):
+    """A list that is null can have items, and a slice comes with those of the whole table."""
+    items = pa.array([1, 2, None, None], pa.int64())
+    mask = pa.array([False, True, False])
+    item = pa.field("item", pa.int64(), nullable=False)
+    offsets = pa.array([0, 2, 3, 4], pa.int32())
+    lists = pa.ListArray.from_arrays(offsets, items, type=pa.list_(item), mask=mask)
+    path = str(tmp_path / "hidden.protium")
+    pyprotium.write_table(path, pa.table({"l": lists}).slice(0, 2))
+    assert pyprotium.read_table(path)["l"].to_pylist() == [[1, 2], None]
+    with pytest.raises(ValueError, match="null"):
+        pyprotium.write_table(path, pa.table({"l": lists}))
+
+
 def test_nested_dictionary_without_values(tmp_path):
     # The rows still have an index, which refers to nothing.
     lists = pa.array([[None], []], pa.list_(pa.dictionary(pa.uint32(), pa.string())))
@@ -706,8 +720,8 @@ def test_uuids_come_back(tmp_path):
 
 
 @pytest.mark.parametrize("codes, offsets, error", [
-    ([5, 6], [0, 0], "got 6 at index 1"),
-    ([5, 7], [0, 1], "within the length of the child"),
+    ([5, 6], [0, 0], "number 6"),
+    ([5, 7], [0, 1], "out of bounds"),
 ])
 def test_unions_whose_rows_have_no_value_are_errors(tmp_path, codes, offsets, error):
     """pyarrow creates such unions without looking at them."""

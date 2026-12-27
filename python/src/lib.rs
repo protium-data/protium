@@ -29,7 +29,7 @@ use arrow::compute::concat;
 use arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
 };
-use arrow::pyarrow::{FromPyArrow, ToPyArrow};
+use arrow::pyarrow::{FromPyArrow, FromPyArrowUnchecked, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyImportError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -126,7 +126,15 @@ fn array_to_column_data(_py: Python<'_>, arr: &Bound<'_, PyAny>) -> PyResult<Col
     // Flatten to a contiguous 1-D array via `np.asarray(arr).ravel()`.
     // We call `ravel()` on whatever shape was passed so callers can pass
     // 1-D arrays directly and we tolerate higher-dimensional ones.
-    let flat = arr.call_method0("ravel")?;
+    let mut flat = arr.call_method0("ravel")?;
+    // The numbers after a header of a few bytes, for example, can be at any address.
+    if !flat
+        .getattr("flags")?
+        .getattr("aligned")?
+        .extract::<bool>()?
+    {
+        flat = flat.call_method0("copy")?;
+    }
 
     macro_rules! extract_vec {
         ($T:ty, $variant:ident) => {{
@@ -563,9 +571,16 @@ fn logical_column_to_python(py: Python<'_>, col: LogicalColumn) -> PyResult<Py<P
 // Public API — Arrow / pandas interop
 // ---------------------------------------------------------------------------
 
-/// Import a `pyarrow.RecordBatch`. Arrow checks the values, which pyarrow does not.
+/// Import a `pyarrow.RecordBatch`.
+///
+/// `RecordBatch::from_pyarrow_bound` also checks the values in lists and structs that no row has.
+/// A slice of a table comes with those of the whole table, so writing it in slices would take
+/// very long. And it refuses nulls there, which are valid.
 fn import_batch(batch: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
-    RecordBatch::from_pyarrow_bound(batch).map_err(|e| {
+    // SAFETY: the arrays of pyarrow have the parts that their types need. `from_arrow_array`
+    // checks the values of the rows.
+    let batch_of_rust = unsafe { RecordBatch::from_pyarrow_bound_unchecked(batch) };
+    batch_of_rust.map_err(|e| {
         let py = batch.py();
         if e.is_instance_of::<PyTypeError>(py) {
             return e;

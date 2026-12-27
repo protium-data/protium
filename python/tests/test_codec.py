@@ -122,6 +122,13 @@ def test_compress_list_i64():
     np.testing.assert_array_equal(np.array(lst, dtype=np.int64), out)
 
 
+def test_compress_numbers_after_a_header():
+    """Their address is no multiple of their size."""
+    numbers = np.arange(4.0)
+    arr = np.frombuffer(b"HEAD!" + numbers.tobytes(), np.float64, offset=5)
+    np.testing.assert_array_equal(numbers, _roundtrip(arr))
+
+
 def test_compress_list_f64():
     lst = [0.5, 1.5, 2.5, 3.5]
     buf = pyprotium.compress(lst, dtype="f64")
