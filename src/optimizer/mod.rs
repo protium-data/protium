@@ -65,6 +65,8 @@ const MAX_CANDIDATES: usize = 8;
 /// For any `(target, column)` pair that already matches — or that the optimizer
 /// could not have promoted — the column is returned unchanged.
 ///
+/// Returns an error if struct fields or union variants do not match by name and position.
+///
 /// A column does not know its unit of time, time zone or decimal scale, so a difference
 /// between those and `target` goes unnoticed here. Compare the types first if they can
 /// differ.
@@ -105,6 +107,12 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
             }
         }
         (LogicalType::Struct { fields: tfields }, LogicalColumn::Struct { fields: cfields }) => {
+            let names = cfields.iter().map(|(name, _)| name);
+            if !names.eq(tfields.iter().map(|f| &f.name)) {
+                return Err(ProtiumError::Format(
+                    "struct fields do not match the schema".into(),
+                ));
+            }
             let mut new_fields = Vec::with_capacity(cfields.len());
             for ((name, col), fs) in cfields.into_iter().zip(tfields.iter()) {
                 new_fields.push((name, reshape_to_schema_type(col, &fs.logical_type)?));
@@ -125,6 +133,12 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
             values: Box::new(reshape_to_schema_type(*values, value)?),
         },
         (LogicalType::Union { variants: tv }, LogicalColumn::Union { tags, variants: cv }) => {
+            let names = cv.iter().map(|(name, _)| name);
+            if !names.eq(tv.iter().map(|(name, _)| name)) {
+                return Err(ProtiumError::Format(
+                    "union variants do not match the schema".into(),
+                ));
+            }
             let mut new_variants = Vec::with_capacity(cv.len());
             for ((name, col), (_, vt)) in cv.into_iter().zip(tv.iter()) {
                 new_variants.push((name, reshape_to_schema_type(col, vt)?));

@@ -1834,3 +1834,25 @@ fn zstd_level_only_where_it_pays() {
     assert_eq!(data(&schema, "text"), [level(5)]);
     assert_eq!(data(&schema, "noise"), [level(5)]);
 }
+
+#[test]
+fn reshaping_cannot_drop_fields_or_variants() {
+    let a = LogicalColumn::Bool(vec![true]);
+    let b = LogicalColumn::Bool(vec![false]);
+    let column = LogicalColumn::Struct {
+        fields: vec![("a".into(), a.clone()), ("b".into(), b.clone())],
+    };
+    let target = LogicalType::Struct {
+        fields: vec![FieldSpec::new("a", LogicalType::Bool, vec![])],
+    };
+    assert!(reshape_to_schema_type(column, &target).is_err());
+
+    let column = LogicalColumn::Union {
+        tags: vec![0, 1],
+        variants: vec![("a".into(), a), ("b".into(), b)],
+    };
+    let target = LogicalType::Union {
+        variants: vec![("a".into(), LogicalType::Bool)],
+    };
+    assert!(reshape_to_schema_type(column, &target).is_err());
+}
