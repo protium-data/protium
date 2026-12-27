@@ -5,12 +5,14 @@
 //! → `hits_1`). Override with `name=path.protium` syntax.
 
 use std::collections::HashMap;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::TableReference;
+use datafusion::common::config::ConfigNonZeroUsize;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
@@ -97,11 +99,32 @@ fn without_advice(error: DataFusionError) -> anyhow::Error {
     anyhow::Error::msg(lines.collect::<Vec<_>>().join("\n"))
 }
 
+/// Bytes of the stack for planning. DataFusion does that with functions that call themselves for
+/// every part of a query. Programs write queries with a thousand of them, such as a long `UNION`,
+/// for which the 8 MB of the main thread are too few.
+const STACK_SIZE: usize = 64 << 20;
+
+/// How many expressions and subqueries can be inside of each other. The default of 51 is for
+/// smaller stacks, and allows only 24 subqueries in `FROM`, because each of them counts twice.
+const MAX_DEPTH: usize = 100;
+
 /// Run a SQL query against one or more `.protium` files.
 ///
 /// Parses the file list, registers each file as a DataFusion table, executes
 /// the query, and pretty-prints the results to stdout.
 pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("sql".into())
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, || run_query(query, files))
+            .context("starting a thread for the query")?
+            .join()
+            .unwrap_or_else(|panic| resume_unwind(panic))
+    })
+}
+
+fn run_query(query: &str, files: &[String]) -> anyhow::Result<()> {
     // 1. Parse all file args.
     let table_args: Vec<TableArg> = files
         .iter()
@@ -130,7 +153,9 @@ pub fn run(query: &str, files: &[String]) -> anyhow::Result<()> {
     // column names, and the lowercased form would never match. The user can
     // still force lowercase by writing `"event_time"` explicitly.
     let mut config = SessionConfig::new();
-    config.options_mut().sql_parser.enable_ident_normalization = false;
+    let options = &mut config.options_mut().sql_parser;
+    options.enable_ident_normalization = false;
+    options.recursion_limit = ConfigNonZeroUsize::try_new(MAX_DEPTH)?;
     let ctx = session_context(config);
     let schema_in_catalog = |_: &_| {
         Err(ProtiumError::Format(

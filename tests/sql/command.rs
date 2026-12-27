@@ -798,3 +798,20 @@ fn sql_explains_files_with_their_schema_in_a_catalog() {
     let rows = number_from(&dir, "SELECT count(*) FROM copy", &["copy.protium"]);
     assert_eq!(rows, "2");
 }
+
+#[test]
+fn sql_runs_deep_and_long_queries() {
+    let file = write_id_file(3);
+    let table = format!("t={}", file.path().display());
+    let deep = format!(
+        "SELECT count(*) FROM {}t{}",
+        "(SELECT * FROM ".repeat(40),
+        ")".repeat(40)
+    );
+    let parts: Vec<_> = (0..1500).map(|i| format!("SELECT {i} AS k")).collect();
+    let long = format!("SELECT count(*) FROM ({})", parts.join(" UNION ALL "));
+    for (query, count) in [(deep, "| 3 "), (long, "| 1500 ")] {
+        let command = protium_cmd().args(["sql", &query, &table]).assert();
+        command.success().stdout(predicate::str::contains(count));
+    }
+}
