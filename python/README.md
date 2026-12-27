@@ -111,7 +111,7 @@ need.
 
 For SQL, see the [DuckDB
 extension](https://github.com/protium-data/protium/blob/main/duckdb/README.md) and [`protium
-sql`](https://github.com/protium-data/protium/blob/main/docs/CLI.md#sql).
+sql`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#sql).
 
 ## Types
 

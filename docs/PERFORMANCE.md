@@ -72,7 +72,7 @@ Rust library, those in the next section by pyarrow.
 - lz4 instead of zstd makes the files 37 to 38 % larger. Here most columns are texts and
   small integers.
 - Stripes of 10,000 rows cost 5 to 8 %. In return, queries can skip more.
-- With [`--catalog`](CLI.md#catalog) a file is about 1 KB smaller, because the schema is stored
+- With [`--catalog`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#catalog) a file is about 1 KB smaller, because the schema is stored
   elsewhere.
 
 ## Against Parquet
@@ -456,7 +456,7 @@ into Arrow with one thread:
   | DTU 4G | 5 | 7 | 8 | 22 | 4 | 5 | 5 |
 
   Wheels of the Python package contain both libraries and choose by the CPU. For other builds,
-  see the [command line guide](CLI.md#faster-builds-for-x86-64).
+  see the [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#faster-builds-for-x86-64).
 - Protium was developed with some of these tables too: it knows the times of UCC, such as
   `2017.12.14_17.49.58`, and Vienna's columns that describe a cell were an example for storing
   columns that repeat together as one table.

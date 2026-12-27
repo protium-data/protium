@@ -43,13 +43,3 @@ jobs:
         with:
           name: ${{ matrix.target }}
           path: fuzz/artifacts
-
-  queries:
-    name: queries
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --all-features --test sql -- random_queries joins_and_orders
-        env:
-          ARBTEST_BUDGET_MS: 600000

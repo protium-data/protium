@@ -15,7 +15,7 @@
 #                  target/donext/full/ first, then benchmark.
 #   max_rows       per-file row cap (default 100000; keeps optimize-schema fast).
 #
-# Requires: release protium (cargo build --release --features cli), zstd, and
+# Requires: release protium (bash scripts/build-cli.sh --no-default-features), zstd, and
 #           optionally python3 + fastavro for the avro rows. CC BY 4.0 dataset:
 #           https://doi.org/10.17877/TUDODATA-2026-T6MYPO
 #

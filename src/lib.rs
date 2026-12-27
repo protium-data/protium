@@ -2,7 +2,7 @@
 #![warn(rustdoc::broken_intra_doc_links)]
 #![warn(rustdoc::private_intra_doc_links)]
 // Safety-first: no panicking unwrap/expect/panic in library code. Scoped to the
-// library crate (and the binary, in main.rs) on purpose — integration tests,
+// library crate on purpose — integration tests,
 // examples, and benches are separate crates that don't inherit this, so test
 // code may unwrap freely. clippy.toml's allow-*-in-tests covers the inline
 // `#[cfg(test)]` modules within src/. Restructure to fallible/Option handling
@@ -33,9 +33,7 @@
 //! | `schema-json` | `schema::json` | JSON and NDJSON files |
 //! | `schema-parquet` | `schema::parquet` | Parquet files |
 //! | `schema-asn1` | `schema::asn1` | Records in BER and DER, with the ASN.1 modules that describe them |
-//! | `cli` | — | Enables the `protium` binary |
 //! | `arrow` | `arrow` | Arrow `ArrayRef` ↔ `LogicalColumn` bridge |
-//! | `datafusion` | `sql` | DataFusion `TableProvider` for `.protium` files |
 
 /// Arrow `ArrayRef` ↔ [`crate::LogicalColumn`] bridge.
 ///
@@ -68,12 +66,6 @@ pub mod optimizer;
 ///
 /// Each adapter is behind its own feature flag (`schema-avro`, `schema-csv`, etc.).
 pub mod schema;
-/// DataFusion SQL query support for `.protium` files.
-///
-/// Feature gate: `datafusion`. See [`crate::sql::ProtiumTableProvider`].
-#[cfg(feature = "datafusion")]
-pub mod sql;
-
 // Convenience re-exports.
 pub use codec::{
     TypedCodec, compress, compress_with, compress_with_pipeline, decompress,
@@ -95,7 +87,7 @@ pub use core::{
 };
 
 /// `cargo test --all-features --doc` compiles and runs the examples of the documents.
-#[cfg(all(doctest, feature = "schema-parquet", feature = "datafusion"))]
+#[cfg(all(doctest, feature = "schema-parquet", feature = "arrow"))]
 mod documents {
     #[doc = include_str!("../README.md")]
     mod readme {}

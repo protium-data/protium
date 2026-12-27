@@ -146,5 +146,5 @@ elif [[ -x "$PROTIUM" ]]; then
     "$PROTIUM" convert "$ROOT/hits_1.parquet" -o "$ROOT/hits_1.protium"
 else
     echo "No hits_1.protium, because there is no $PROTIUM."
-    echo "Build it (cargo build --release --features cli) and run this again."
+    echo "Build it (bash scripts/build-cli.sh --no-default-features) and run this again."
 fi

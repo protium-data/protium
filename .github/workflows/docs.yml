@@ -5,9 +5,9 @@ name: Documents
 on:
   push:
     branches: [main]
-    paths: ["**.md", "docs/**", ".github/workflows/docs.yml"]
+    paths: ["**.md", "docs/**", "scripts/build-cli.sh", ".github/workflows/docs.yml"]
   pull_request:
-    paths: ["**.md", "docs/**", ".github/workflows/docs.yml"]
+    paths: ["**.md", "docs/**", "scripts/build-cli.sh", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 # The same as in ci.yml, so that its cache can be used.
@@ -47,5 +47,8 @@ jobs:
       - name: Programs in the README and the library guide
         run: cargo test --all-features --doc
 
-      - name: Commands in the README and the command line guide, and links
+      - name: Links and paths in the documents
         run: cargo test --all-features --test documents
+
+      - name: Commands in the library README
+        run: bash scripts/build-cli.sh --check-readme

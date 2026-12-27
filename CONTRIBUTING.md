@@ -8,11 +8,12 @@ Please open an issue before a larger change, so that we can agree on it before y
 
 ## Set up
 
-You need Rust 1.95 or later, on Linux or macOS. Without SQL, 1.88 is enough.
+You need Rust 1.88 or later on Linux or macOS. The [CLI](https://github.com/protium-data/protium-cli) and
+the [DataFusion provider](https://github.com/protium-data/protium-datafusion) have their own repositories.
 
 ```bash
 git clone https://github.com/protium-data/protium && cd protium
-cargo build --features cli,datafusion       # the program is target/debug/protium
+cargo build --all-features
 ```
 
 | Folder | What is in it |
@@ -21,13 +22,12 @@ cargo build --features cli,datafusion       # the program is target/debug/protiu
 | `src/coders/` | The coders, one file for each |
 | `src/schema/` | CSV, JSON, Parquet, Avro and ASN.1 |
 | `src/optimizer/` | Chooses encodings by measuring |
-| `src/arrow/`, `src/sql/` | Arrow, and SQL with DataFusion |
+| `src/arrow/` | Conversion to and from Arrow |
 | `src/codec/`, `src/catalog/` | `compress` and `decompress`; schemas outside of the files |
-| `src/main.rs`, `src/cli/` | The program `protium`. The library does not contain it |
 | `tests/`, `benches/`, `examples/` | Tests, benchmarks, examples |
 | `python/`, `duckdb/` | The Python package and the DuckDB extension, each a crate of its own |
 | `data/` | Two small tables of real measurements for tests |
-| `scripts/` | Downloads, comparisons with other formats, and releases |
+| `scripts/` | Downloads, comparisons with other formats, and a build of the CLI with the local library |
 | `docs/` | The documents |
 | `fuzz/` | [Programs that try random inputs](#fuzzing) |
 | `website/` | The [web page](https://protium-data.github.io/protium/): the first page, and `docs/` as a book. `python3 website/build.py` builds it |
@@ -43,16 +43,6 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo build --no-default-features
 ```
-
-Most of the time goes into DataFusion. While you do not work on SQL, leave it out, together with the
-tests that need it:
-
-```bash
-cargo test --features cli,arrow
-```
-
-With debug information, the test programs need more than 16 GB in `target/`. If you set
-`CARGO_PROFILE_DEV_DEBUG=0`, as GitHub does, about 6 GB are enough.
 
 The tests of one topic, or some of them:
 
@@ -86,8 +76,6 @@ tries them every week.
   file needs a line there. `tests/common/` has code for several programs, and `tests/fixtures/` has
   data.
 - `tests/coders/roundtrip.rs` and `tests/file_format/roundtrip.rs` are good examples to start from.
-- `tests/sql/pruning_equivalence.rs` runs queries with and without statistics. Extend it if a new
-  type or condition can skip data.
 - `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release --all-features` runs some of the tests
   on real data. `scripts/fetch-fixtures.sh` downloads the file.
 
@@ -120,26 +108,20 @@ An input that fails is kept in `fuzz/artifacts/`. `cargo +nightly fuzz tmin -s n
 looks for a shorter one that fails too, and `cargo +nightly fuzz run -s none columns <file>` runs
 it alone. The fix gets an ordinary test in `tests/`, which is easier to read.
 
-`tests/sql/random_queries.rs` and the last test in `tests/sql/dynamic_filters.rs` compare random SQL
-queries of a file with those of a table in memory. They take a few seconds of every test run, and ten
-minutes each twice a week. If one fails, it prints a number, which `arbtest(…).seed(…)` tries again.
-`ARBTEST_BUDGET_MS=60000` lets it run for a minute.
-
 ### Documents
 
 The examples in the documents are tested too:
 
 ```bash
 cargo test --all-features --doc               # the Rust programs in the README and the library guide
-cargo test --all-features --test documents    # commands, options and links
+cargo test --all-features --test documents    # links, paths and test files
+bash scripts/build-cli.sh --check-readme      # commands in the README
 ```
 
-The second one runs the `console` blocks of the README and the command line guide, and compares what
-the commands print. In such a block, `$ ` starts a command, `> ` continues it, and the other lines
-are its output. Blocks with `bash`, `python` and `sql` are not tested, so try them yourself. Only
-those with `python` in `python/README.md` are: the tests of the Python package run them.
+The [CLI tests](https://github.com/protium-data/protium-cli/tree/main/tests) check the command line examples and options.
+The Python tests run the examples in [python/README.md](python/README.md).
 
-For pull requests that change only documents, GitHub runs only these two. A change in `docs/` also
+For pull requests that change only documents, GitHub runs these checks. A change in `docs/` also
 builds the web page, and a change of `python/README.md` runs all tests.
 
 Please write simple English and short sentences. Numbers need the data, the settings and the
@@ -218,7 +200,6 @@ These print tables, and also write them into `target/`:
 | `compression_report` | Coders with gzip, lz4, zstd and pcodec on 12 generated columns: size, and speed in both directions |
 | `format_comparison_report` | The size of files with Parquet, Avro, CSV and JSON |
 | `avro_5g_mr_report` | Nested measurement reports with Avro |
-| `sqlite_comparison_report` | Queries with SQLite |
 | `starrocks_report` | Coders with those of StarRocks |
 
 ```bash
@@ -227,25 +208,9 @@ cargo bench --all-features --bench compression_report
 
 ## Make a release
 
-[release.yml](.github/workflows/release.yml) builds the program for Linux and macOS, each on x86-64
-and ARM, and tests it there:
-
-1. Start the workflow by hand on GitHub. This is a trial, in which only the page of the run gets the
-   archives. A pull request that changes the workflow or its scripts does the same.
-2. Set the version in `Cargo.toml`, `Cargo.lock` and the changelog. For the first release with
-   archives, also show the hidden texts about them in `README.md` and `docs/CLI.md`.
-3. Push the tag, which starts the workflow again:
-
-   ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
-
-4. Now the page of the [releases](https://github.com/protium-data/protium/releases) has a draft
-   with all archives, which only those see who can write to the repository. Read it, and publish it.
-   If the workflow ran more than once for a tag, delete the older drafts.
-5. `cargo publish` brings the library to crates.io. This is the last step, because `cargo binstall`
-   looks there for the newest version, and then for its archives.
+Check the version in `Cargo.toml`, `Cargo.lock` and the changelog. Run `cargo publish --dry-run`
+before publishing the library. The [CLI release guide](https://github.com/protium-data/protium-cli/blob/main/CONTRIBUTING.md#make-a-release)
+describes the program archives.
 
 [python/PACKAGING.md](python/PACKAGING.md) says how the Python package gets to PyPI.
 

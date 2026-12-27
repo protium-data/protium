@@ -22,7 +22,7 @@ Run all commands in the root of the repository. No path is fixed: the data can b
 
 ```bash
 git clone https://github.com/protium-data/protium && cd protium
-cargo build --release --features cli,datafusion
+bash scripts/build-cli.sh
 
 # Two tables of 4G measurements are in the repository:
 target/release/protium convert data/ucc-4g.parquet -o ucc.protium --optimize
@@ -96,7 +96,7 @@ DoNext/static/{cell,latency}_data.csv
 ## 3. Set up
 
 ```bash
-cargo build --release --features cli,datafusion
+bash scripts/build-cli.sh
 
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r scripts/requirements.txt         # pyarrow, Vortex, …: the measured versions
@@ -183,7 +183,7 @@ The times are for an Apple M1 Max, without building.
 
 | In `PERFORMANCE.md` | Command | Time |
 |---|---|---:|
-| [All formats on web analytics](PERFORMANCE.md#all-formats-on-web-analytics) | `PROTIUM_REPORT_MAX_ROWS=100000 cargo bench --features cli --bench format_comparison_report` | 50 s |
+| [All formats on web analytics](PERFORMANCE.md#all-formats-on-web-analytics) | `PROTIUM_REPORT_MAX_ROWS=100000 cargo bench --features schema-avro,schema-parquet --bench format_comparison_report` | 50 s |
 | [Against Parquet](PERFORMANCE.md#against-parquet) | `python3 scripts/vortex_comparison.py parquet "$DONEXT"` | 8 s |
 | [Column by column](PERFORMANCE.md#column-by-column) | `python3 scripts/column_sizes.py "$DONEXT/H-Bahn/cell_data.csv"` | 2 s |
 | [Without pcodec](PERFORMANCE.md#without-pcodec) | see [section 8](#8-without-pcodec) | 18 s each |
@@ -238,7 +238,7 @@ its files are not Protium files.
 git clone . ../protium-without-pcodec && cd ../protium-without-pcodec
 git checkout v0.1.0 -- src python Cargo.toml    # the patch belongs to this version
 git apply scripts/without-pcodec.patch
-cargo build --release --features cli
+bash scripts/build-cli.sh --no-default-features
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r scripts/requirements.txt
 (cd python && maturin develop --release)

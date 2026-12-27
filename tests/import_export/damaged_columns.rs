@@ -1,6 +1,14 @@
 //! Columns that do not fit their type are errors, and never other values.
 
-#![cfg(any(feature = "arrow", feature = "cli"))]
+#![cfg(any(
+    feature = "arrow",
+    all(
+        feature = "schema-csv",
+        feature = "schema-json",
+        feature = "schema-parquet",
+        feature = "schema-avro"
+    )
+))]
 
 #[path = "../common/damaged.rs"]
 mod damaged;
@@ -28,7 +36,12 @@ fn damaged_columns_are_no_arrow_arrays() {
 }
 
 #[test]
-#[cfg(feature = "cli")]
+#[cfg(all(
+    feature = "schema-csv",
+    feature = "schema-json",
+    feature = "schema-parquet",
+    feature = "schema-avro"
+))]
 fn damaged_columns_are_not_exported() {
     use protium::schema::{csv::write_csv, json::write_json, parquet::write_parquet, write_avro};
     use protium::{LogicalColumn, LogicalType};

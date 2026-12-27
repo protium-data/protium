@@ -18,14 +18,15 @@ scripts. They are not in the package on crates.io.
 | [`column_sizes.py`](#column_sizespy) | Compares every column of a table with Parquet |
 | [`without-pcodec.patch`](#without-pcodecpatch) | Replaces pcodec, to measure what it contributes |
 | [`csv_to_avro.py`](#csv_to_avropy) | Writes a CSV file as Avro, for `donext_benchmark.sh` |
-| [`smoke-test.sh`](#smoke-testsh) | Checks that a program works on this computer |
-| [`pack_release.py`](#pack_releasepy) | Packs the program for a release |
 
-Most of them need the program and some Python packages. `requirements.txt` names the versions
+The script `build-cli.sh` fetches a fixed revision of the CLI and builds it with the local
+library. This lets the benchmarks measure changes in this checkout.
+
+Most scripts need the program and some Python packages. `requirements.txt` names the versions
 that were measured:
 
 ```bash
-cargo build --release --features cli,datafusion
+bash scripts/build-cli.sh
 pip install -r scripts/requirements.txt
 ```
 
@@ -49,10 +50,10 @@ same machine, compiler, [build flags](../docs/BENCHMARKS.md#3-set-up) and number
 for both runs. Record the commit and settings with each report.
 
 ```bash
-cargo build --locked --release --features cli,datafusion
+bash scripts/build-cli.sh
 python3 scripts/refactor_baseline.py > target/before.json
 # After the change, build again with the same options.
-cargo build --locked --release --features cli,datafusion
+bash scripts/build-cli.sh
 python3 scripts/refactor_baseline.py --compare target/before.json > target/after.json
 ```
 
@@ -60,7 +61,7 @@ The script imports the [DTU and UCC tables](../data/README.md) from Parquet, CSV
 It also converts one integer column to double precision and counts rows with a filter in SQL.
 It checks each output file with `verify`. A change in the input or output bytes, catalog schema
 hash or query result stops the comparison. A matching result only shows that the two builds
-agree. The tests in [measurements.rs](../tests/measurements.rs) check values against the input.
+agree. The tests in [measurements.rs](https://github.com/protium-data/protium-cli/blob/main/tests/measurements.rs) check values against the input.
 
 Each command runs once to warm up, then five times. The report gives medians for elapsed time,
 CPU time and peak resident memory, including startup. Change the sample count with `--runs`
@@ -193,21 +194,6 @@ protium infer-schema data.csv --out data.schema.json
 python3 scripts/csv_to_avro.py data.csv data.schema.json <output prefix> ','
 ```
 
-## `smoke-test.sh`
+## Release scripts
 
-Converts a table, verifies the file, asks it with SQL, and converts it back to the same CSV. Every
-program of a release has passed this on its system:
-
-```bash
-scripts/smoke-test.sh target/release/protium
-```
-
-## `pack_release.py`
-
-Packs `target/release/protium` with the README and all licenses, also those of the dependencies.
-[release.yml](../.github/workflows/release.yml) uses it. The argument is the name that Rust has for
-the system:
-
-```bash
-python3 scripts/pack_release.py x86_64-unknown-linux-gnu      # target/protium-….tar.gz
-```
+The [CLI repository](https://github.com/protium-data/protium-cli) builds and checks the release archives.

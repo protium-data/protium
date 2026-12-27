@@ -6,13 +6,11 @@ rust-version = "1.88"
 # `benches/datasets.rs` is a part of the others and no program.
 autobenches = false
 license = "MIT"
-description = "Columnar compression framework with a typed coder pipeline, JSON-driven schemas, a versioned .protium file format, and a DataFusion TableProvider for SQL queries on .protium files."
+description = "Columnar compression with typed pipelines, schemas and a versioned .protium file format."
 readme = "README.md"
 repository = "https://github.com/protium-data/protium"
-keywords = ["compression", "columnar", "parquet", "datafusion", "arrow"]
+keywords = ["compression", "columnar", "parquet", "arrow"]
 categories = ["compression", "encoding", "database-implementations"]
-# The crate is the library and the program. The Python package and the DuckDB extension are
-# not on crates.io.
 exclude = [
     ".github/",
     "/data/",
@@ -20,7 +18,6 @@ exclude = [
     "/fuzz/",
     "/python/",
     "/scripts/",
-    "/tests/measurements.rs",
     "/website/",
 ]
 
@@ -28,18 +25,12 @@ exclude = [
 [package.metadata.docs.rs]
 all-features = true
 
-# `cargo binstall` finds the archives of our releases without settings. Other builds of the program
-# lack its features.
-[package.metadata.binstall]
-disabled-strategies = ["quick-install", "compile"]
-
 # `cargo fuzz` sets it.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [features]
 default = ["schema-avro"]
-cli = ["dep:clap", "dep:anyhow", "schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"]
 schema-avro = ["dep:apache-avro"]
 # Objects have their fields in the order of the file or of the schema, not of the alphabet.
 schema-csv = ["dep:csv", "serde_json/preserve_order"]
@@ -47,8 +38,6 @@ schema-json = ["serde_json/preserve_order"]
 schema-asn1 = []
 schema-parquet = ["dep:parquet"]
 arrow = ["dep:arrow", "dep:bytes", "dep:memmap2", "dep:zerocopy"]
-# SQL with DataFusion: `protium::sql::ProtiumTableProvider`.
-datafusion = ["arrow", "dep:datafusion", "dep:async-trait", "dep:futures-core", "dep:tokio", "dep:url"]
 
 [dependencies]
 blake3 = "1"
@@ -70,8 +59,6 @@ snap = "1"
 thiserror = "2"
 unicode-normalization = "0.1"
 zstd = "0.13"
-clap = { version = "4", features = ["derive"], optional = true }
-anyhow = { version = "1", optional = true }
 csv = { version = "1", optional = true }
 # Before 60.2, pages of lists that have values could be marked as pages with only nulls.
 parquet = { version = "60.2", default-features = false, features = ["snap", "zstd", "lz4"], optional = true }
@@ -81,82 +68,20 @@ arrow = { version = "60.2", default-features = false, optional = true }
 bytes = { version = "1.9", optional = true }
 memmap2 = { version = "0.9.5", optional = true }
 zerocopy = { version = "0.8", default-features = false, optional = true }
-async-trait = { version = "0.1", optional = true }
-futures-core = { version = "0.3", default-features = false, optional = true }
-# Runs the queries of `protium sql`.
-tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
-# DataFusion names files by URLs.
-url = { version = "2", optional = true }
-# The version of Arrow must be the one that DataFusion needs. Cargo.lock has Arrow 60.2, because
-# 60.3 rounds times before 1970 down and DataFusion 56 expects that it rounds towards 1970.
-datafusion = { version = "56", default-features = false, features = [
-    "nested_expressions",
-    "string_expressions",
-    "datetime_expressions",
-    "encoding_expressions",
-    "regex_expressions",
-    "crypto_expressions",
-    "unicode_expressions",
-    "sql",
-], optional = true }
 
 [dev-dependencies]
+# The CSV example in docs/LIBRARY.md reads Arrow batches.
+arrow = { version = "60.2", default-features = false, features = ["csv"] }
 arbitrary = { version = "1.4", features = ["derive"] }
 arbtest = "0.3"
 criterion = { version = "0.5", features = ["html_reports"] }
 flate2 = "1"
 parquet = { version = "60.2", default-features = false, features = ["snap", "zstd", "lz4"] }
 tempfile = "3"
-assert_cmd = "2"
-predicates = "3"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-
-# One unit instead of 16 makes the program a third smaller and up to 12 % faster, and takes no
-# longer to build. Cargo uses this for the CLI only, not for programs that depend on this crate.
-[profile.release]
-codegen-units = 1
-strip = true
-# After a panic the program ends, so it needs no code that cleans up: 11 MB less with SQL. `main`
-# deletes the temporary files. Tests need that code, so `cargo test --release` compiles all crates
-# twice.
-panic = "abort"
-
-# These crates plan a query and never see its rows. With small instead of fast code the program has
-# 10 MB less, and queries take as long as before.
-[profile.release.package]
-datafusion.opt-level = "s"
-datafusion-catalog.opt-level = "s"
-datafusion-catalog-listing.opt-level = "s"
-datafusion-datasource.opt-level = "s"
-datafusion-expr.opt-level = "s"
-datafusion-optimizer.opt-level = "s"
-datafusion-physical-optimizer.opt-level = "s"
-datafusion-pruning.opt-level = "s"
-datafusion-sql.opt-level = "s"
-sqlparser.opt-level = "s"
 
 # The unit tests do not know the options of criterion, so `cargo bench` leaves them out.
 [lib]
 bench = false
-
-[[bin]]
-name = "protium"
-path = "src/main.rs"
-required-features = ["cli"]
-bench = false
-
-[[example]]
-name = "datafusion_smoke"
-required-features = ["datafusion"]
-
-[[test]]
-name = "cli"
-required-features = ["cli"]
-
-[[test]]
-name = "sql"
-required-features = ["datafusion"]
 
 [[bench]]
 name = "coders"
@@ -188,12 +113,7 @@ harness = false
 [[bench]]
 name = "format_comparison_report"
 harness = false
-required-features = ["cli"]
-
-[[bench]]
-name = "sqlite_comparison_report"
-harness = false
-required-features = ["datafusion"]
+required-features = ["schema-avro", "schema-parquet"]
 
 [[bench]]
 name = "starrocks_report"

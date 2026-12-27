@@ -48,7 +48,7 @@ echo "duckdb:    $(duckdb --version)"
 # Always run cargo: it returns at once when nothing changed, and testing an old
 # binary would hide failures.
 echo "--- Building protium CLI and extension (may take a minute on first run)..."
-(cd "${REPO_ROOT}" && cargo build --release --features cli)
+bash "${REPO_ROOT}/scripts/build-cli.sh" --no-default-features
 (cd "${DUCKDB_DIR}" && cargo build --release)
 
 # ---- 3. Package the extension if it changed ---------------------------------

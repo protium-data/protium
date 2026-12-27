@@ -8,6 +8,11 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 
 ## [Unreleased]
 
+The CLI and SQL provider now have their own repositories. Install
+[protium-cli](https://github.com/protium-data/protium-cli) to get the `protium` program. For SQL, replace
+`protium::sql` with [protium_datafusion](https://github.com/protium-data/protium-datafusion) and remove the `datafusion`
+and `cli` features from the `protium` dependency.
+
 ### Changed
 - Reading takes 5 to 15 % less CPU time with default encodings (nine tables). Bits are unpacked
   faster, and the pages of a column are decoded into one buffer. The files stay the same.
@@ -29,7 +34,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   crates too needs the same main versions. SQL has `FILTER (WHERE …)` and `QUALIFY` now, UUIDs
   can be written as `X'…'`, and conditions such as `cell > 9.5` can skip stripes too. `0.0` and
   `-0.0` are equal, as in other databases. The guide lists some queries that
-  [have wrong results](docs/CLI.md#queries-with-wrong-results) in this version. SQL needs Rust 1.95
+  [have wrong results](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results) in this version. SQL needs Rust 1.95
   to compile, everything else still 1.88.
 - `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
   than Arrow allows.
@@ -57,7 +62,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Readers can select disjoint row ranges in a stripe and check a list of values against
   the equality filters of a column across all stripes.
 - Releases have the program for Linux and macOS, on x86-64 and ARM, so nobody needs Rust to use it.
-  [`docs/CLI.md`](docs/CLI.md#install) says how to install it.
+  [`docs/CLI.md`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#install) says how to install it.
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which can read about 20 %
   faster, depending on the data. `import pyprotium` chooses the right one.
 - The guides say how to compile the CLI and your own programs for CPUs with AVX2.

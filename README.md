@@ -44,7 +44,7 @@ Reading a whole table takes about as much CPU time as with Parquet, or a little 
 |---|---:|---:|
 | Apple M1 Max, six tables | 0.7 to 1.1 | 0.9 to 1.4 |
 | x86-64 server, median of eight other tables | 1.2 | 1.6 |
-| the same, [built for AVX2](docs/CLI.md#faster-builds-for-x86-64) | 1.0 | 1.3 |
+| the same, [built for AVX2](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#faster-builds-for-x86-64) | 1.0 | 1.3 |
 
 Writing takes 1.0 to 1.8 times as long as with Parquet. [PERFORMANCE.md](docs/PERFORMANCE.md) has
 all numbers, and [BENCHMARKS.md](docs/BENCHMARKS.md) shows how to get them yourself.
@@ -59,14 +59,10 @@ all numbers, and [BENCHMARKS.md](docs/BENCHMARKS.md) shows how to get them yours
 
 ## Command line
 
-<!-- For the first release with archives, instead of the next sentence:
-[Download](docs/CLI.md#install) the program for Linux or macOS, or let Cargo build it from its
-source code. That needs [Rust](https://rustup.rs) 1.95 or later, and takes a few minutes: -->
-Cargo builds the program from its source code. This needs [Rust](https://rustup.rs) 1.95 or later,
-and takes a few minutes:
+The [CLI](https://github.com/protium-data/protium-cli) needs Rust 1.95 or later with SQL. To install it, run
 
 ```bash
-cargo install protium --locked --features cli,datafusion
+cargo install --locked --git https://github.com/protium-data/protium-cli.git protium-cli
 ```
 
 ```console
@@ -94,7 +90,7 @@ wrote 'events.parquet'
 ```
 
 `protium convert --optimize` measures the encodings for even smaller files, and `protium stats`
-shows what every column needs. More in the [command line guide](docs/CLI.md).
+shows what every column needs. More in the [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md).
 
 ## Python
 
@@ -174,7 +170,7 @@ SELECT event_type, count(*) FROM read_protium('events.protium') GROUP BY event_t
 
 | Document | For |
 |---|---|
-| [Command line guide](docs/CLI.md) | Converting, schemas, SQL, and all options of `protium` |
+| [Command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md) | Converting, schemas, SQL, and all options of `protium` |
 | [Library guide](docs/LIBRARY.md) | The Rust library, with complete programs. [docs.rs](https://docs.rs/protium) has every function |
 | [Python package](python/README.md) | `pyprotium` |
 | [DuckDB extension](duckdb/README.md) | `read_protium` |
