@@ -24,6 +24,7 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use super::dynamic::{Best, Watch};
 use crate::arrow::file_column_to_arrow;
 use crate::core::file::ProtiumReader;
+use crate::core::schema::LogicalType;
 
 /// What the rows of a query must meet, or a part of it.
 #[derive(Debug, Clone)]
@@ -131,6 +132,13 @@ impl<R: Read + Seek> Stripe<R> {
         start..self.rows.min(start + self.page_rows)
     }
 
+    fn has_dictionary(&self, column: usize) -> bool {
+        match &self.reader.schema().columns[column].logical_type {
+            LogicalType::Nullable { inner } => matches!(**inner, LogicalType::Dictionary { .. }),
+            logical_type => matches!(logical_type, LogicalType::Dictionary { .. }),
+        }
+    }
+
     fn read(&mut self, column: usize, pages: &[usize]) -> DfResult<ArrayRef> {
         let ranges: Vec<_> = pages.iter().map(|&page| self.rows_of(page)).collect();
         let values = self.reader.read_ranges(column, self.number, &ranges);
@@ -142,12 +150,24 @@ impl<R: Read + Seek> Stripe<R> {
     }
 }
 
+/// Some of the rows that match, and which of them also meet some conditions.
+#[derive(Clone)]
+struct Sample {
+    /// Where these rows are in the arrays.
+    rows: UInt32Array,
+    matches: BooleanArray,
+}
+
 /// Some pages of a stripe.
 #[derive(Clone)]
 struct Pages {
     numbers: Vec<usize>,
     /// Which rows of these pages meet the conditions that were checked.
     matches: BooleanArray,
+    /// Conditions that were not checked, because they rule out none of the pages.
+    unchecked: Vec<Condition>,
+    /// What `unchecked` says about some rows.
+    sample: Option<Sample>,
     /// The columns that were read. They have the rows of these pages.
     arrays: HashMap<usize, ArrayRef>,
     /// What it said when the rows were checked the last time.
@@ -205,48 +225,104 @@ impl Pages {
             for array in self.arrays.values_mut() {
                 *array = keep.filter(array)?;
             }
-            self.matches = keep.filter(&self.matches)?.as_boolean().clone();
+            self.set_matches(keep.filter(&self.matches)?.as_boolean().clone());
             self.numbers = kept;
         }
         Ok(())
     }
 
-    /// Look for the rows that also meet `condition`, if that can save reading some pages.
+    fn set_matches(&mut self, matches: BooleanArray) {
+        self.matches = matches;
+        self.sample = None;
+    }
+
+    /// Leave out the rows that do not meet `condition`, if that can rule out a page. Otherwise
+    /// it `stays`, because together with the next conditions it can.
     fn check<R: Read + Seek>(
         &mut self,
         stripe: &mut Stripe<R>,
         condition: &Condition,
+        stays: bool,
     ) -> DfResult<()> {
-        let arrays = self.columns(stripe, &condition.columns)?;
+        self.columns(stripe, &condition.columns)?;
         // Rows that cannot be checked here may match.
-        if let Ok(true) = self.is_met_by_few(stripe, condition, &arrays)
-            && let Ok(matches) = condition.check(arrays, self.matches.len())
-        {
-            self.matches = and(&self.matches, &matches)?;
+        if let Ok(sample) = self.sample_with(condition) {
+            let rules_out = self.can_rule_out_a_page(stripe, &sample);
+            if rules_out || stays {
+                self.unchecked.push(condition.clone());
+                self.sample = Some(sample);
+            }
+            if rules_out {
+                self.check_all()?;
+            }
         }
         Ok(())
     }
 
-    /// Whether some page has only few rows that meet a condition, as far as one row in 16
-    /// tells. Pages with a match have to be read. If a quarter of the rows match everywhere,
-    /// further conditions will not rule out whole pages either.
-    fn is_met_by_few<R: Read + Seek>(
-        &self,
-        stripe: &Stripe<R>,
-        condition: &Condition,
-        arrays: &[ArrayRef],
-    ) -> DfResult<bool> {
-        const EVERY: usize = 16;
-        let rows: UInt32Array = (0..self.matches.len() as u32)
-            .step_by(EVERY)
-            .map(Some)
-            .collect();
-        let some = arrays.iter().map(|array| take(array, &rows, None));
-        let matches = condition.check(some.collect::<Result<_, _>>()?, rows.len())?;
-        Ok(self.places(stripe).iter().any(|(rows, _)| {
-            let (start, end) = (rows.start.div_ceil(EVERY), rows.end.div_ceil(EVERY));
-            matches.slice(start, end - start).true_count() * 4 <= end - start
-        }))
+    /// Leave out the rows that do not meet a condition which was not checked yet.
+    fn check_all(&mut self) -> DfResult<()> {
+        for condition in std::mem::take(&mut self.unchecked) {
+            if let Ok(matches) = condition.check(self.known(&condition), self.matches.len()) {
+                self.set_matches(and(&self.matches, &matches)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The columns of a condition, which were all read.
+    fn known(&self, condition: &Condition) -> Vec<ArrayRef> {
+        let columns = condition.columns.iter();
+        columns.map(|c| Arc::clone(&self.arrays[c])).collect()
+    }
+
+    /// One row in 16, and whether it matches and meets the conditions, also `condition`.
+    fn sample_with(&self, condition: &Condition) -> DfResult<Sample> {
+        let mut sample = match &self.sample {
+            Some(sample) => sample.clone(),
+            None => {
+                let rows = (0..self.matches.len() as u32).step_by(16);
+                let rows = rows.collect::<Vec<_>>().into();
+                let matches = take(&self.matches, &rows, None)?.as_boolean().clone();
+                let mut sample = Sample { rows, matches };
+                for condition in &self.unchecked {
+                    self.check_sample(&mut sample, condition)?;
+                }
+                sample
+            }
+        };
+        self.check_sample(&mut sample, condition)?;
+        Ok(sample)
+    }
+
+    fn check_sample(&self, sample: &mut Sample, condition: &Condition) -> DfResult<()> {
+        let some = self.known(condition).into_iter();
+        let some = some.map(|array| take(&array, &sample.rows, None));
+        let matches = condition.check(some.collect::<Result<_, _>>()?, sample.rows.len())?;
+        sample.matches = and(&sample.matches, &matches)?;
+        Ok(())
+    }
+
+    /// Whether less than a quarter of the rows meet the conditions that were not checked.
+    fn is_met_by_few(&self) -> bool {
+        let few = |s: &Sample| s.matches.true_count() * 4 < s.matches.len();
+        !self.unchecked.is_empty() && self.sample.as_ref().is_none_or(few)
+    }
+
+    /// Whether there can be a page where no row matches. One where a row of the sample does has
+    /// to be read.
+    fn can_rule_out_a_page<R: Read + Seek>(&self, stripe: &Stripe<R>, sample: &Sample) -> bool {
+        let places = self.places(stripe).into_iter();
+        let mut places = places.filter(|(_, matches)| *matches > 0);
+        places.any(|(rows, _)| {
+            let place = |row: usize| {
+                sample
+                    .rows
+                    .values()
+                    .partition_point(|&r| (r as usize) < row)
+            };
+            let (start, end) = (place(rows.start), place(rows.end));
+            sample.matches.slice(start, end - start).true_count() == 0
+        })
     }
 
     /// Look for the rows that are still needed, if the dynamic filter has changed, and if that
@@ -266,7 +342,7 @@ impl Pages {
         let is_other = |c: &usize| !condition.columns.contains(c) && !self.arrays.contains_key(c);
         // The operator checks the rows itself.
         if columns.iter().any(is_other) {
-            self.check(stripe, condition)?;
+            self.check(stripe, condition, false)?;
         }
         Ok(())
     }
@@ -367,6 +443,8 @@ impl<R: Read + Seek> WantedRows<R> {
             pages: Pages {
                 numbers: (0..stripe.pages()).collect(),
                 matches: vec![true; rows].into(),
+                unchecked: Vec::new(),
+                sample: None,
                 arrays: HashMap::new(),
                 dynamic_filter,
             },
@@ -374,8 +452,8 @@ impl<R: Read + Seek> WantedRows<R> {
         }
     }
 
-    /// Leave out rows that do not meet the conditions. They are checked in this order, and only
-    /// if that can save reading some pages of `columns` afterwards.
+    /// Leave out rows that do not meet the conditions, if that can save reading some pages of
+    /// `columns` afterwards. They are checked in this order.
     pub(super) fn check(&mut self, conditions: &[Condition], columns: &[usize]) -> DfResult<()> {
         for (i, condition) in conditions.iter().enumerate() {
             self.pages.columns(&mut self.stripe, &condition.columns)?;
@@ -386,7 +464,7 @@ impl<R: Read + Seek> WantedRows<R> {
             if is_last && self.pages.has(columns) {
                 break;
             }
-            self.pages.check(&mut self.stripe, condition)?;
+            self.pages.check(&mut self.stripe, condition, true)?;
             if self.pages.matches.true_count() == 0 {
                 break;
             }
@@ -427,16 +505,26 @@ impl<R: Read + Seek> WantedRows<R> {
             self.pages.check_again(&mut self.stripe, columns)?;
             if let Some(best) = best {
                 self.pages.columns(&mut self.stripe, &[best.column])?;
+                // Only the values of rows that match count. If many do, most values are theirs.
+                if self.pages.is_met_by_few() {
+                    self.pages.check_all()?;
+                }
             }
+            // Every page needs the whole dictionary, so it is read once for all of them.
+            let has_dictionary = |column: &usize| self.stripe.has_dictionary(*column);
+            let shared: Vec<_> = columns.iter().copied().filter(has_dictionary).collect();
+            self.pages.columns(&mut self.stripe, &shared)?;
+            self.stripe.reader.keep_distinct_rows();
         }
         let mut pages = self.pages.clone();
         let mut chosen = vec![true; pages.matches.len()].into();
         // If all columns have been read now, nothing is saved by leaving pages for later.
         if is_divided(&pages) {
             chosen = pages.choose(&self.stripe, best, count)?;
-            pages.matches = and(&pages.matches, &chosen)?;
+            pages.set_matches(and(&pages.matches, &chosen)?);
         }
-        self.pages.matches = and_not(&self.pages.matches, &chosen)?;
+        let matches = and_not(&self.pages.matches, &chosen)?;
+        self.pages.set_matches(matches);
         pages.read(&mut self.stripe, columns, schema)
     }
 }

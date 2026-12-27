@@ -11,7 +11,8 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
 use ::datafusion::common::Column as ColumnName;
 use ::datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -151,6 +152,8 @@ pub(super) struct DynamicFilter {
     best: Option<Best>,
     table: SchemaRef,
     statistics: Arc<ProtiumPruningStatistics>,
+    /// How many stripes have been opened.
+    opened: AtomicUsize,
     last: Mutex<Arc<Needed>>,
 }
 
@@ -164,7 +167,11 @@ pub(super) struct Needed {
     /// What rows must meet.
     pub(super) condition: Option<Condition>,
     /// Which stripes can have such rows, if the statistics tell.
-    stripes: Option<Vec<bool>>,
+    stripes: Option<Arc<Vec<bool>>>,
+    /// How many stripes had been opened when the statistics were asked for the last time.
+    asked_after: Option<usize>,
+    /// Whether the filter has changed since then.
+    is_old: bool,
     /// Which rows make the condition stricter.
     pub(super) best: Option<Best>,
 }
@@ -181,25 +188,47 @@ impl DynamicFilter {
             best,
             table,
             statistics,
+            opened: AtomicUsize::new(0),
             last: Mutex::default(),
         }
+    }
+
+    /// Say that a stripe is being opened.
+    pub(super) fn add_opened(&self) {
+        self.opened.fetch_add(1, Relaxed);
     }
 
     pub(super) fn expression(&self) -> &Arc<dyn PhysicalExpr> {
         &self.filter
     }
 
-    /// What the filter says now.
-    fn needed(&self) -> DfResult<Arc<Needed>> {
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+    /// What the filter says now. If somebody else is looking, this can be what it said `before`,
+    /// which stays right, because it only gets stricter.
+    fn needed(&self, before: &Arc<Needed>) -> DfResult<Arc<Needed>> {
+        let mut last = match self.last.try_lock() {
+            Err(TryLockError::WouldBlock) if before.condition.is_some() => {
+                return Ok(Arc::clone(before));
+            }
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Ok(last) => last,
+            Err(_) => self.last.lock().unwrap_or_else(PoisonError::into_inner),
+        };
         let generation = snapshot_generation(&self.filter);
-        if generation != last.generation {
-            *last = Arc::new(self.look(generation)?);
+        if generation != last.generation || last.is_old && self.can_ask(&last) {
+            *last = Arc::new(self.look(generation, &last)?);
         }
         Ok(Arc::clone(&last))
     }
 
-    fn look(&self, generation: u64) -> DfResult<Needed> {
+    /// Whether to ask the statistics again. That takes time for every stripe of the file, so with
+    /// many of them only when twice as many have been opened.
+    fn can_ask(&self, last: &Needed) -> bool {
+        const FEW: usize = 64;
+        let is_time = |after: usize| self.opened.load(Relaxed) >= 2 * after;
+        self.statistics.num_containers() <= FEW || last.asked_after.is_none_or(is_time)
+    }
+
+    fn look(&self, generation: u64, last: &Needed) -> DfResult<Needed> {
         let filter = snapshot_physical_expr(Arc::clone(&self.filter))?;
         let mut needed = Needed {
             generation,
@@ -208,7 +237,15 @@ impl DynamicFilter {
             ..Needed::default()
         };
         if !needed.is_waiting {
-            needed.stripes = can_match(&filter, &self.table, &self.statistics);
+            if self.can_ask(last) {
+                needed.asked_after = Some(self.opened.load(Relaxed));
+                needed.stripes = can_match(&filter, &self.table, &self.statistics).map(Arc::new);
+            } else {
+                // This stays right, too.
+                needed.asked_after = last.asked_after;
+                needed.stripes = last.stripes.clone();
+                needed.is_old = true;
+            }
             needed.best = self.best.or(Best::of_filter(&filter, &self.table));
             needed.condition = Some(Condition::new(filter, &self.table)?);
         }
@@ -222,11 +259,12 @@ fn is_true(filter: &Arc<dyn PhysicalExpr>) -> bool {
     literal.is_some_and(|l| *l.value() == ScalarValue::Boolean(Some(true)))
 }
 
-/// Whether a filter changes while the query runs, and is right.
+/// Whether a filter on the fields of `schema` changes while the query runs, and is right.
 ///
 /// DataFusion 56 mixes up the columns if a key is a part of another one, as in
-/// `ORDER BY a * b, a`: <https://github.com/apache/datafusion/issues/26029>.
-pub(super) fn is_usable(filter: &Arc<dyn PhysicalExpr>) -> bool {
+/// `ORDER BY a * b, a`: <https://github.com/apache/datafusion/issues/26029>. And in lists and
+/// structs `max` takes a null for the largest value, but the filter for the smallest one.
+pub(super) fn is_usable(filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     let mut is_dynamic = false;
     let is_wrong = filter.exists(|e| {
         if !e.is::<DynamicFilterPhysicalExpr>() {
@@ -235,6 +273,9 @@ pub(super) fn is_usable(filter: &Arc<dyn PhysicalExpr>) -> bool {
         is_dynamic = true;
         let keys = e.children();
         for key in &keys {
+            if key.data_type(schema)?.is_nested() {
+                return Ok(true);
+            }
             for other in keys.iter().filter(|other| *other != key) {
                 if other.exists(|part| Ok(part == *key))? {
                     return Ok(true);
@@ -249,7 +290,7 @@ pub(super) fn is_usable(filter: &Arc<dyn PhysicalExpr>) -> bool {
 /// With the part that is used, after the query.
 impl fmt::Display for DynamicFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let needed = self.needed();
+        let needed = self.needed(&Arc::default());
         match needed.as_ref().map(|needed| &needed.condition) {
             Ok(Some(condition)) => write!(f, "DynamicFilter [ {condition} ]"),
             _ => write!(f, "DynamicFilter [ empty ]"),
@@ -284,10 +325,83 @@ impl Watch {
         let Some(filter) = &self.filter else {
             return Ok(false);
         };
-        if snapshot_generation(&filter.filter) == self.needed.generation {
+        let before = self.needed.generation;
+        if snapshot_generation(&filter.filter) == before && !self.needed.is_old {
             return Ok(false);
         }
-        self.needed = filter.needed()?;
-        Ok(true)
+        self.needed = filter.needed(&self.needed)?;
+        Ok(self.needed.generation != before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use ::datafusion::physical_expr::expressions::lit;
+    use tempfile::NamedTempFile;
+
+    use super::*;
+    use crate::schema::encodings::default_encodings;
+    use crate::sql::ProtiumTableProvider;
+    use crate::{
+        CoderRegistry, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumWriter,
+    };
+
+    /// A filter on a file with the numbers from 0, one in every stripe.
+    fn watch(stripes: i64) -> (NamedTempFile, Arc<DynamicFilterPhysicalExpr>, Watch) {
+        let file = NamedTempFile::new().unwrap();
+        let i64 = LogicalType::Primitive {
+            data_type: DataType::I64,
+        };
+        let column = ColumnSpec::new("x", i64.clone(), default_encodings(&i64));
+        let schema = crate::Schema::new(vec![column]);
+        let output = File::create(file.path()).unwrap();
+        let mut writer = ProtiumWriter::new(output, schema, &CoderRegistry::default()).unwrap();
+        for number in 0..stripes {
+            let numbers = LogicalColumn::Primitive(ColumnData::I64(vec![number]));
+            writer.write_column("x", numbers).unwrap();
+            writer.finish_stripe().unwrap();
+        }
+        writer.finish().unwrap();
+        let provider = ProtiumTableProvider::try_new(file.path()).unwrap();
+        let table = Arc::clone(provider.arrow_schema());
+        let x = Arc::new(Column::new("x", 0));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![x], lit(true)));
+        let statistics = Arc::clone(&provider.pruning_stats);
+        let dynamic = DynamicFilter::new(Arc::clone(&filter) as _, None, table, statistics);
+        (file, filter, Watch::new(Some(Arc::new(dynamic))))
+    }
+
+    #[test]
+    fn statistics_of_many_stripes_are_not_asked_after_every_change() {
+        for (stripes, are_few) in [(64, true), (65, false)] {
+            let (_file, filter, mut watch) = watch(stripes);
+            let limit = |limit: i64| {
+                let x = Arc::new(Column::new("x", 0));
+                let condition = BinaryExpr::new(x, Operator::Lt, lit(limit));
+                filter.update(Arc::new(condition)).unwrap();
+            };
+            let open = |watch: &Watch, count| {
+                (0..count).for_each(|_| watch.filter.as_ref().unwrap().add_opened());
+            };
+            assert!(watch.update().unwrap() && watch.needed.is_waiting);
+            open(&watch, 3);
+            limit(20);
+            assert!(watch.update().unwrap());
+            assert!(watch.needed.can_match(19) && !watch.needed.can_match(20));
+
+            // The condition is always the new one.
+            open(&watch, 2);
+            limit(10);
+            assert!(watch.update().unwrap());
+            let condition = watch.needed.condition.as_ref().unwrap();
+            assert_eq!(condition.to_string(), "x@0 < 10");
+            assert_eq!(watch.needed.can_match(15), !are_few);
+
+            open(&watch, 1);
+            assert!(!watch.update().unwrap());
+            assert!(watch.needed.can_match(9) && !watch.needed.can_match(15));
+        }
     }
 }

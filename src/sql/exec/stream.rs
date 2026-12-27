@@ -146,6 +146,9 @@ impl Stripes {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let rows = scan.metadata.stripe_rows(stripe) as usize;
         let rows = rows.min(self.missing);
+        if let Some(filter) = &scan.dynamic_filter {
+            filter.add_opened();
+        }
         let filter = Watch::new(scan.dynamic_filter.clone());
         let mut rows = WantedRows::new(reader, stripe, rows, &scan.table, filter);
         rows.check(&scan.conditions, &scan.columns)?;

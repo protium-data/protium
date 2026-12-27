@@ -48,6 +48,14 @@ pub struct ProtiumReader<R: Read + Seek> {
     meta: Arc<MetadataInner>,
     /// Row numbers of column groups, which all columns of a group need.
     row_numbers: HashMap<RowNumbersKey, Arc<Vec<u32>>>,
+    /// Distinct rows of column groups, for every stripe and column. `None` if they are not kept.
+    distinct_rows: Option<HashMap<(usize, usize), DistinctPages>>,
+}
+
+/// Some pages of the distinct rows that a column has in a group.
+struct DistinctPages {
+    pages: Vec<usize>,
+    values: LogicalColumn,
 }
 
 /// Which row numbers: those of a stripe, of a group in it, and of some pages.
@@ -380,6 +388,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         Ok(Self {
             inner,
             row_numbers: HashMap::new(),
+            distinct_rows: None,
             meta: Arc::new(MetadataInner {
                 schema,
                 pipelines,
@@ -422,6 +431,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
         Ok(Self {
             inner,
             row_numbers: HashMap::new(),
+            distinct_rows: None,
             meta: metadata.0,
         })
     }
@@ -1135,16 +1145,37 @@ impl<R: Read + Seek> ProtiumReader<R> {
             // Without any row, a page tells the type.
             needed[0] |= ids.is_empty();
         }
-        let pages: Vec<usize> = (0..page_count).filter(|&page| needed[page]).collect();
-        let stored = (stored_rows, page_rows);
-        let table = self.read_pages(col_idx, stripe_idx, location, stored, &pages, stored_rows)?;
+        let mut pages: Vec<usize> = (0..page_count).filter(|&page| needed[page]).collect();
+        let place = (stripe_idx, col_idx);
+        let known = self
+            .distinct_rows
+            .as_mut()
+            .and_then(|kept| kept.remove(&place));
+        let table = match known {
+            Some(known) if pages.iter().all(|p| known.pages.binary_search(p).is_ok()) => {
+                pages = known.pages;
+                known.values
+            }
+            other => {
+                // If the rows before needed other pages, the next ones will too.
+                if other.is_some() {
+                    pages = (0..page_count).collect();
+                }
+                let stored = (stored_rows, page_rows);
+                self.read_pages(col_idx, stripe_idx, location, stored, &pages, stored_rows)?
+            }
+        };
         if pages.len() < page_count {
             // How many rows are left out before every page.
             let mut skipped = vec![0; page_count];
             let mut missing = 0usize;
-            for (page, &needed) in needed.iter().enumerate() {
-                skipped[page] = missing;
-                missing += if needed { 0 } else { page_rows };
+            for (page, skipped) in skipped.iter_mut().enumerate() {
+                *skipped = missing;
+                missing += if pages.binary_search(&page).is_ok() {
+                    0
+                } else {
+                    page_rows
+                };
             }
             let of_table = ids.iter().map(|&id| {
                 let id = id as usize;
@@ -1152,7 +1183,19 @@ impl<R: Read + Seek> ProtiumReader<R> {
             });
             ids = Arc::new(of_table.collect());
         }
-        take_rows(&table, &ids)
+        let rows = take_rows(&table, &ids);
+        if let Some(kept) = &mut self.distinct_rows {
+            let values = table;
+            kept.insert(place, DistinctPages { pages, values });
+        }
+        rows
+    }
+
+    /// Keep the distinct rows of column groups that are read from now on. They are read once for
+    /// all rows of a stripe, also if these are read in several steps.
+    #[cfg(feature = "datafusion")]
+    pub(crate) fn keep_distinct_rows(&mut self) {
+        self.distinct_rows.get_or_insert_default();
     }
 
     /// Read a column of numbers in a whole stripe into `out`, which must have room for its rows.

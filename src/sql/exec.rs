@@ -326,7 +326,8 @@ impl ExecutionPlan for ProtiumExec {
         if phase == FilterPushdownPhase::Pre || self.limit.is_some() || has_joins {
             return Ok(answer);
         }
-        let filters = filters.into_iter().filter(dynamic::is_usable);
+        let filters = filters.into_iter();
+        let filters = filters.filter(|filter| dynamic::is_usable(filter, &self.schema));
         let filters = filters.map(|filter| reassign_expr_columns(filter, &self.table));
         let Some(filter) = conjunction_opt(filters.collect::<DfResult<Vec<_>>>()?) else {
             return Ok(answer);

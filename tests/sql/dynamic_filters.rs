@@ -8,9 +8,10 @@ use std::sync::Arc;
 use arbtest::arbitrary::{Result, Unstructured};
 use arbtest::arbtest;
 use datafusion::arrow::array::{
-    ArrayRef, DictionaryArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+    ArrayRef, DictionaryArray, Float64Array, Int64Array, ListArray, StringArray,
+    TimestampMillisecondArray,
 };
-use datafusion::arrow::datatypes::UInt32Type;
+use datafusion::arrow::datatypes::{Int64Type, UInt32Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::datasource::MemTable;
@@ -25,14 +26,24 @@ use datafusion::physical_plan::{ExecutionPlan, SortOrderPushdownResult, collect,
 use datafusion::prelude::{SessionConfig, SessionContext};
 use protium::arrow::{from_arrow_array, schema_from_arrow};
 use protium::sql::{ProtiumExec, ProtiumTableProvider, session_context};
-use protium::{CoderRegistry, ProtiumWriter};
+use protium::{CoderRegistry, ProtiumReader, ProtiumWriter};
 use tempfile::TempDir;
 
 use super::table::below;
 
 /// Write a file with a stripe for each of `stripes`.
 fn write(path: &Path, page_rows: usize, stripes: &[RecordBatch]) {
+    write_with_groups(path, page_rows, stripes, vec![]);
+}
+
+fn write_with_groups(
+    path: &Path,
+    page_rows: usize,
+    stripes: &[RecordBatch],
+    groups: Vec<Vec<String>>,
+) {
     let schema = schema_from_arrow(&stripes[0].schema()).unwrap();
+    let schema = schema.with_column_groups(groups);
     let file = File::create(path).unwrap();
     let mut writer = ProtiumWriter::new(file, schema.clone(), &CoderRegistry::default())
         .unwrap()
@@ -266,6 +277,39 @@ fn an_order_with_a_limit_finds_all_rows() {
     }
 }
 
+/// Of columns that repeat together, a file has only the distinct rows. The steps need different
+/// ones of them.
+#[test]
+fn an_order_with_a_limit_finds_all_rows_of_column_groups() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("t.protium");
+    let numbers: Vec<i64> = (0..2_000).map(|row| row * 37 % 2_000).collect();
+    let text = |number: i64| format!("text {}", number * number % 101);
+    let stripe = |numbers: &[i64]| {
+        let texts = |end: &str| {
+            let texts = numbers.iter().map(|&number| Some(text(number) + end));
+            Arc::new(texts.collect::<StringArray>()) as ArrayRef
+        };
+        let numbers = Arc::new(Int64Array::from(numbers.to_vec())) as ArrayRef;
+        let columns = [("a", numbers), ("b", texts("")), ("c", texts("!"))];
+        RecordBatch::try_from_iter(columns).unwrap()
+    };
+    let stripes: Vec<_> = numbers.chunks(1_000).map(stripe).collect();
+    write_with_groups(&path, 20, &stripes, vec![vec!["b".into(), "c".into()]]);
+    let reader = ProtiumReader::new(File::open(&path).unwrap(), &CoderRegistry::default());
+    assert_eq!(reader.unwrap().stripe_column_groups(1).len(), 1);
+    let context = context(1, &[("t", &path)]);
+    for limit in [1, 5, 20, 500] {
+        for condition in ["true", "b <> 'text 0'"] {
+            let query = format!("SELECT a, b, c FROM t WHERE {condition} ORDER BY a LIMIT {limit}");
+            let found = one_thread().block_on(rows(&context, &query)).unwrap();
+            let wanted = (0..2_000).filter(|a| condition == "true" || a % 101 != 0);
+            let expected = wanted.map(|a| format!("{a}|{0}|{0}!", text(a))).take(limit);
+            assert!(found.iter().cloned().eq(expected), "{query}: {found:?}");
+        }
+    }
+}
+
 /// `UNION ALL` converts the column of one of the files, because only the other one has nulls.
 #[test]
 fn an_order_of_two_files_reads_the_best_pages_only() {
@@ -292,13 +336,24 @@ fn conditions_that_many_rows_meet_are_not_checked_twice() {
     let folder = TempDir::new().unwrap();
     let path = folder.path().join("t.protium");
     let column = || Arc::new(Int64Array::from_iter(0..1_000)) as ArrayRef;
-    let rows = RecordBatch::try_from_iter([("id", column()), ("n", column())]);
-    write(&path, 200, &[rows.unwrap()]);
+    // Every number, in no order.
+    let mixed = Arc::new(Int64Array::from_iter((0..1_000).map(|id| id * 377 % 1_000)));
+    let rows = [("id", column()), ("n", column()), ("mixed", mixed as _)];
+    write(&path, 200, &[RecordBatch::try_from_iter(rows).unwrap()]);
     let context = context(1, &[("t", &path)]);
     for (condition, matches, rows_read) in [
-        ("id % 5 = 3", 200, 200),
+        ("id % 5 = 3", 200, 1_000),
         ("id % 5 <> 3", 800, 1_000),
         ("id % 5 <> 3 AND id % 50 = 7", 20, 20),
+        // Half of the rows meet each of them, but hardly any both.
+        ("mixed BETWEEN 500 AND 501", 2, 2),
+        ("mixed > 499 AND id < 1000 AND mixed + 1 < 503", 2, 2),
+        // The first one fails for some rows, and counts as if all rows meet it.
+        (
+            "(1000 / (id - 5) < 0 AND id > 5 OR id <> 5) AND id = 7",
+            1,
+            1,
+        ),
         // Only some pages have few such rows.
         ("(id < 400 OR id % 100 = 99)", 406, 406),
     ] {
@@ -332,6 +387,28 @@ fn aggregates_find_the_smallest_and_the_largest_values() {
             assert_eq!(found, [expected], "{query}, {partitions} partitions");
         }
     }
+}
+
+/// `max` takes a null in a list for the largest value.
+#[test]
+fn aggregates_of_lists_find_the_largest_value() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("t.protium");
+    let stripe = |list: Vec<Option<i64>>| {
+        let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([Some(list)]);
+        let one = Int64Array::from(vec![1]);
+        let columns = [
+            ("l", Arc::new(lists) as ArrayRef),
+            ("z", Arc::new(one) as _),
+        ];
+        RecordBatch::try_from_iter_with_nullable(columns.map(|(n, c)| (n, c, true))).unwrap()
+    };
+    let lists = (0..9).map(|i| vec![Some(i)]).chain([vec![None]]);
+    write(&path, 10, &lists.map(stripe).collect::<Vec<_>>());
+    let context = context(1, &[("t", &path)]);
+    let query = "SELECT max(l) FILTER (WHERE z = 1), min(l) FILTER (WHERE z = 1) FROM t";
+    let found = one_thread().block_on(rows(&context, query)).unwrap();
+    assert_eq!(found, ["[]|[0]"]);
 }
 
 /// An aggregate says which value is the best so far.
