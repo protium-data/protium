@@ -17,6 +17,7 @@ exclude = [
     ".github/",
     "/data/",
     "/duckdb/",
+    "/fuzz/",
     "/python/",
     "/scripts/",
     "/tests/measurements.rs",
@@ -26,6 +27,10 @@ exclude = [
 # docs.rs shows the optional modules too.
 [package.metadata.docs.rs]
 all-features = true
+
+# `cargo fuzz` sets it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [features]
 default = ["schema-avro"]

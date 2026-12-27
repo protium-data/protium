@@ -134,6 +134,10 @@ fn check_crc32c(bytes: &[u8], stored: u32) -> std::result::Result<(), u32> {
     if damage::ignores_checksums() {
         return Ok(());
     }
+    // A fuzzer cannot guess checksums.
+    if cfg!(fuzzing) {
+        return Ok(());
+    }
     match crc32c::crc32c(bytes) {
         actual if actual == stored => Ok(()),
         actual => Err(actual),

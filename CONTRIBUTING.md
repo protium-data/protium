@@ -28,6 +28,7 @@ cargo build --features cli,datafusion       # the program is target/debug/protiu
 | `data/` | Two small tables of real measurements for tests |
 | `scripts/` | Downloads and comparisons with other formats |
 | `docs/` | The documents |
+| `fuzz/` | [Programs that try random inputs](#fuzzing) |
 | `website/` | The [web page](https://protium-data.github.io/protium/): the first page, and `docs/` as a book. `python3 website/build.py` builds it |
 
 ## Check a change
@@ -76,6 +77,40 @@ tries them every week.
   type or condition can skip data.
 - `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release --all-features` runs some of the tests
   on real data. `scripts/fetch-fixtures.sh` downloads the file.
+
+### Fuzzing
+
+The programs in `fuzz/` try random inputs, millions of them, and stop at the first one that makes
+the library panic, that needs too much time or memory, or whose values are not the same after
+writing and reading:
+
+| Target | What it tries |
+|---|---|
+| `columns` | Columns of any types and with any values, in several stripes: reading all or some rows, projections, Arrow, statistics and filters |
+| `file` | Any schema, metadata and data in a file |
+| `coders` | Coders after each other, and damaged bytes |
+| `optimize` | Encodings that the optimizer has chosen, for other data |
+| `exports` | Writing JSON, CSV, Avro and Parquet, and reading it again |
+| `texts` | Any text as CSV, JSON or an Avro schema |
+| `asn1` | ASN.1 modules, and records in BER |
+
+They need a nightly Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz). GitHub runs
+all of them twice a week.
+
+```bash
+cargo install cargo-fuzz
+cargo +nightly run --manifest-path fuzz/Cargo.toml --example seeds   # inputs to start with
+cargo +nightly fuzz run -s none columns -- -max_total_time=60 -rss_limit_mb=2048
+```
+
+An input that fails is kept in `fuzz/artifacts/`. `cargo +nightly fuzz tmin -s none columns <file>`
+looks for a shorter one that fails too, and `cargo +nightly fuzz run -s none columns <file>` runs
+it alone. The fix gets an ordinary test in `tests/`, which is easier to read.
+
+`tests/sql/random_queries.rs` and the last test in `tests/sql/dynamic_filters.rs` compare random SQL
+queries of a file with those of a table in memory. They take a few seconds of every test run, and ten
+minutes each twice a week. If one fails, it prints a number, which `arbtest(…).seed(…)` tries again.
+`ARBTEST_BUDGET_MS=60000` lets it run for a minute.
 
 ### Documents
 

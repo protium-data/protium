@@ -1,0 +1,55 @@
+name: Fuzzing
+
+# Tries random inputs for longer than the tests of a pull request do. "Fuzzing" in
+# CONTRIBUTING.md says what to do with one that fails.
+on:
+  schedule:
+    - cron: "23 3 * * 0,3"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [asn1, coders, columns, exports, file, optimize, texts]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      # Every run goes on with the inputs that the one before has kept. GitHub deletes caches
+      # after a week.
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+
+      - run: cargo run --manifest-path fuzz/Cargo.toml --example seeds
+      - run: >
+          cargo fuzz run -s none ${{ matrix.target }} --
+          -max_total_time=600 -rss_limit_mb=2048 -timeout=20
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ${{ matrix.target }}
+          path: fuzz/artifacts
+
+  queries:
+    name: queries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --all-features --test sql -- random_queries joins_and_orders
+        env:
+          ARBTEST_BUDGET_MS: 600000
