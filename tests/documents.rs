@@ -1,6 +1,6 @@
 //! The documents agree with the program: the `console` examples print what the documents show,
-//! `docs/CLI.md` describes the commands and options that there are, and links point to something.
-//! And no file of the tests is forgotten.
+//! `docs/CLI.md` describes the commands and options that there are, and links and paths point to
+//! something. And no file of the tests is forgotten.
 //!
 //! The Rust examples are documentation tests, see the end of `src/lib.rs`.
 #![cfg(all(feature = "cli", feature = "datafusion"))]
@@ -226,7 +226,7 @@ fn the_command_line_guide_describes_the_commands_and_options_that_there_are() {
     );
 }
 
-// --- Links ------------------------------------------------------------------
+// --- Links and paths --------------------------------------------------------
 
 /// The part of a link that GitHub makes from a heading.
 fn anchor(heading: &str) -> String {
@@ -293,6 +293,48 @@ fn links_between_the_documents_point_to_a_file_and_a_heading() {
         }
     }
     assert!(broken.is_empty(), "{broken:#?}");
+}
+
+/// The words in code blocks and between backticks.
+fn words_in_code(document: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for (index, part) in document.split("```").enumerate() {
+        if index % 2 == 1 {
+            words.extend(part.split_whitespace());
+        } else {
+            let marks = part.split('`').skip(1).step_by(2);
+            words.extend(marks.flat_map(str::split_whitespace));
+        }
+    }
+    words
+}
+
+#[test]
+fn the_paths_in_the_instructions_for_contributors_exist() {
+    /// What programs create, and names of branches.
+    const OTHERS: [&str; 4] = [
+        "target/",
+        "fuzz/artifacts/",
+        "fix/empty-stripes",
+        "docs/python-examples",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The published package does not have all of them.
+    if !root.join(".github").exists() {
+        return;
+    }
+    let mut missing = Vec::new();
+    for document in ["AGENTS.md", "CONTRIBUTING.md"] {
+        let text = read(document);
+        let words = words_in_code(&text).into_iter();
+        for path in words.map(|word| word.trim_matches(['(', ')', ',', ';'])) {
+            let other = path.contains("://") || OTHERS.iter().any(|other| path.starts_with(other));
+            if path.contains('/') && !other && !root.join(path).exists() {
+                missing.push(format!("{document}: {path}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
 }
 
 // --- Tests ------------------------------------------------------------------
