@@ -40,8 +40,8 @@ use crate::core::slices::{Slice, SliceColumn};
 ///
 /// The `hint` parameter provides the target Protium `LogicalType`, which is
 /// used to guide the conversion (e.g., to distinguish `Dictionary`
-/// from `Primitive` or `Utf8` values). Decimal scales must agree. Cast the array
-/// before calling this function if the scale needs to change.
+/// from `Primitive` or `Utf8` values). Decimal scales, time zones, struct field names
+/// and union variant names must agree. Cast the array first to change its scale.
 ///
 /// # Inverse direction note
 ///
@@ -153,14 +153,18 @@ fn leaf(
         ) => LC::Date64 {
             values: numbers::<Date64Type>(array, present)?,
         },
-        (A::Timestamp(_, _), LT::Datetime { unit, .. }) => LC::Datetime {
-            values: match unit {
-                TimeUnit::Seconds => numbers::<TimestampSecondType>(array, present)?,
-                TimeUnit::Millis => numbers::<TimestampMillisecondType>(array, present)?,
-                TimeUnit::Micros => numbers::<TimestampMicrosecondType>(array, present)?,
-                TimeUnit::Nanos => numbers::<TimestampNanosecondType>(array, present)?,
-            },
-        },
+        (A::Timestamp(_, zone), LT::Datetime { unit, timezone })
+            if zone.as_deref() == timezone.as_deref() =>
+        {
+            LC::Datetime {
+                values: match unit {
+                    TimeUnit::Seconds => numbers::<TimestampSecondType>(array, present)?,
+                    TimeUnit::Millis => numbers::<TimestampMillisecondType>(array, present)?,
+                    TimeUnit::Micros => numbers::<TimestampMicrosecondType>(array, present)?,
+                    TimeUnit::Nanos => numbers::<TimestampNanosecondType>(array, present)?,
+                },
+            }
+        }
         (A::Time32(_) | A::Time64(_), LT::Time { unit }) => LC::Time {
             values: match unit {
                 TimeUnit::Seconds => widened(numbers::<Time32SecondType>(array, present)?),
@@ -345,6 +349,13 @@ fn from_arrow_struct(array: &ArrayRef, spec_fields: &[FieldSpec]) -> Result<Logi
 
     let mut fields = Vec::with_capacity(spec_fields.len());
     for (i, spec) in spec_fields.iter().enumerate() {
+        let actual = arr.fields()[i].name();
+        if actual != &spec.name {
+            return Err(ProtiumError::Format(format!(
+                "from_arrow_struct: expected field '{}', got '{actual}'",
+                spec.name
+            )));
+        }
         let col_arr = arr.column(i);
         let col = from_arrow_inner(col_arr, &spec.logical_type)?;
         fields.push((spec.name.clone(), col));
@@ -389,7 +400,14 @@ fn from_arrow_union(
     }
     let mut tags = vec![0; arr.len()];
     let mut variants = Vec::with_capacity(spec_variants.len());
-    for ((tag, (id, _)), (v_name, v_lt)) in (0u8..).zip(union_fields.iter()).zip(spec_variants) {
+    for ((tag, (id, field)), (v_name, v_lt)) in (0u8..).zip(union_fields.iter()).zip(spec_variants)
+    {
+        if field.name() != v_name {
+            return Err(ProtiumError::Format(format!(
+                "from_arrow_union: expected variant '{v_name}', got '{}'",
+                field.name()
+            )));
+        }
         let mut rows = Vec::new();
         for ((row_tag, row_id), offset) in tags.iter_mut().zip(arr.type_ids()).zip(offsets) {
             if *row_id == id {

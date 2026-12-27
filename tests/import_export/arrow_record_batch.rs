@@ -1153,3 +1153,60 @@ fn decimal_hints_cannot_move_the_decimal_point() {
     assert!(from_arrow_array(&a, &small(2)).is_ok());
     assert!(from_arrow_array(&b, &large(2)).is_ok());
 }
+
+#[test]
+fn hints_cannot_change_the_time_zone() {
+    use arrow::array::TimestampMillisecondArray;
+    let times: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![12]).with_timezone("UTC"));
+    let hint = |zone| LogicalType::Datetime {
+        unit: protium::TimeUnit::Millis,
+        timezone: zone,
+    };
+    assert!(from_arrow_array(&times, &hint(Some("UTC".into()))).is_ok());
+    assert!(from_arrow_array(&times, &hint(None)).is_err());
+    assert!(from_arrow_array(&times, &hint(Some("Asia/Qatar".into()))).is_err());
+}
+
+#[test]
+fn hints_cannot_swap_struct_fields_of_the_same_type() {
+    let fields = ["first", "last"].map(|name| Field::new(name, DataType::Int64, false));
+    let array: ArrayRef = Arc::new(StructArray::new(
+        fields.to_vec().into(),
+        vec![ints(&[Some(1)]), ints(&[Some(2)])],
+        None,
+    ));
+    let lt = LogicalType::Primitive {
+        data_type: HDataType::I64,
+    };
+    let fields =
+        ["last", "first"].map(|name| FieldSpec::new(name, lt.clone(), default_encodings(&lt)));
+    let hint = LogicalType::Struct {
+        fields: fields.to_vec(),
+    };
+    assert!(from_arrow_array(&array, &hint).is_err());
+}
+
+#[test]
+fn hints_cannot_swap_union_variant_names() {
+    let number = LogicalType::Primitive {
+        data_type: HDataType::I64,
+    };
+    let ty = |a: &str, b: &str| LogicalType::Union {
+        variants: vec![(a.into(), number.clone()), (b.into(), number.clone())],
+    };
+    let column = LogicalColumn::Union {
+        tags: vec![0, 1],
+        variants: vec![
+            (
+                "up".into(),
+                LogicalColumn::Primitive(ColumnData::I64(vec![1])),
+            ),
+            (
+                "down".into(),
+                LogicalColumn::Primitive(ColumnData::I64(vec![2])),
+            ),
+        ],
+    };
+    let array = to_arrow_array(column, &ty("up", "down")).unwrap();
+    assert!(from_arrow_array(&array, &ty("down", "up")).is_err());
+}
