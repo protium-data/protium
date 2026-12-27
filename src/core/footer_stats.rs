@@ -33,6 +33,11 @@ pub(super) const STATS_TRUNCATE_BYTES: usize = 256;
 /// Most distinct values a [`ContainmentFilter::DistinctSet`] holds.
 pub(super) const MAX_DISTINCT_SET_SIZE: usize = 256;
 
+/// How many values of a leaf there must be for each one in its
+/// [`ContainmentFilter::DistinctSet`]. With few rows, larger sets would take nearly as much
+/// space as the data, and skipping so little data saves hardly any time.
+pub(super) const VALUES_PER_DISTINCT: usize = 16;
+
 /// Most string or binary bytes a [`ContainmentFilter::DistinctSet`] holds. The
 /// sets live in the footer, which every reader loads, so long values must not
 /// inflate it.
@@ -232,10 +237,10 @@ impl PhysicalColumnStats {
 /// `WHERE col IN (...)` can skip stripes.
 ///
 /// The writer records a `DistinctSet` for every column that has few distinct
-/// values in a stripe, and stores it in the footer. A `Bloom` filter for columns
-/// with more values is written only on request
-/// ([`crate::ProtiumWriter::with_bloom_filters`]) and is stored outside the footer,
-/// so readers that do not use it do not load it.
+/// values in a stripe: at most 256, and at most one for every 16 rows. It is
+/// stored in the footer. A `Bloom` filter for columns with more values is written
+/// only on request ([`crate::ProtiumWriter::with_bloom_filters`]) and is stored
+/// outside the footer, so readers that do not use it do not load it.
 ///
 /// # False negatives
 ///
@@ -244,7 +249,7 @@ impl PhysicalColumnStats {
 /// is present it will always be reported as `might_contain = true`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContainmentFilter {
-    /// Exact set of distinct values.  Used when cardinality ≤ 256.
+    /// Exact set of distinct values.
     /// Lookup is `O(N)` where N ≤ 256.  Zero false positives or false negatives.
     DistinctSet(Vec<MinMaxValue>),
     /// Probabilistic membership filter.
@@ -439,10 +444,37 @@ fn used_entries<'a>(
 // Per-column filter computation
 // ---------------------------------------------------------------------------
 
+/// Which filter a leaf can get.
+#[derive(Clone, Copy)]
+struct FilterLimits {
+    /// The most distinct values of an exact set.
+    distinct: usize,
+    /// Whether a leaf with more of them gets a Bloom filter.
+    bloom: bool,
+    /// Whether these are the limits for the entries of a dictionary, which stand for more rows.
+    of_entries: bool,
+}
+
+impl FilterLimits {
+    /// The limits for a leaf with a number of `values`.
+    fn new(values: usize, bloom: bool) -> Self {
+        let distinct = match bloom {
+            // A Bloom filter for so few values is often larger, and says less.
+            true => MAX_DISTINCT_SET_SIZE,
+            false => (values / VALUES_PER_DISTINCT).min(MAX_DISTINCT_SET_SIZE),
+        };
+        Self {
+            distinct,
+            bloom,
+            of_entries: false,
+        }
+    }
+}
+
 /// Build the filter for one physical column of one stripe.
 ///
-/// Few distinct values give an exact set. More give a Bloom filter if `bloom` is
-/// set, and otherwise nothing, in which case the rest of `values` is not read.
+/// Few distinct values give an exact set. More give a Bloom filter if `limits`
+/// allow it, and otherwise nothing, in which case the rest of `values` is not read.
 ///
 /// `K` is what the values are compared by. `text_len` tells how many bytes a value
 /// takes in a set, beyond a fixed size.
@@ -450,7 +482,7 @@ fn build_filter<K: Copy + Eq + Hash>(
     mut values: impl Iterator<Item = K>,
     text_len: impl Fn(K) -> usize,
     to_value: impl Fn(K) -> MinMaxValue,
-    bloom: bool,
+    limits: FilterLimits,
 ) -> Option<ContainmentFilter> {
     let mut set: HashSet<K> = HashSet::default();
     let mut text_bytes = 0;
@@ -465,8 +497,8 @@ fn build_filter<K: Copy + Eq + Hash>(
             continue;
         }
         text_bytes += text_len(v);
-        if set.len() > MAX_DISTINCT_SET_SIZE || text_bytes > MAX_DISTINCT_SET_BYTES {
-            if !bloom {
+        if set.len() > limits.distinct || text_bytes > MAX_DISTINCT_SET_BYTES {
+            if !limits.bloom {
                 return None;
             }
             let hash = |v: K| murmur64(&min_max_value_to_hash_bytes(&to_value(v)));
@@ -488,9 +520,9 @@ fn build_filter<K: Copy + Eq + Hash>(
 fn build_number_filter<K: Copy + Eq + Hash>(
     values: impl Iterator<Item = K>,
     to_value: impl Fn(K) -> MinMaxValue,
-    bloom: bool,
+    limits: FilterLimits,
 ) -> Option<ContainmentFilter> {
-    build_filter(values, |_| 0, to_value, bloom)
+    build_filter(values, |_| 0, to_value, limits)
 }
 
 /// [`build_filter`] for floats, told apart by their bits. NaN and infinities are left
@@ -498,12 +530,12 @@ fn build_number_filter<K: Copy + Eq + Hash>(
 fn build_float_filter<F: TotalOrder>(
     values: &[F],
     to_value: impl Fn(F) -> MinMaxValue,
-    bloom: bool,
+    limits: FilterLimits,
 ) -> Option<ContainmentFilter> {
     build_number_filter(
         values.iter().filter(|x| x.finite()).map(|x| x.to_key()),
         |key| to_value(F::from_key(key)),
-        bloom,
+        limits,
     )
 }
 
@@ -660,20 +692,23 @@ pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> Ordering {
 /// Compute a `ContainmentFilter` from a `ColumnData` leaf.
 ///
 /// Returns `None` for `Bytes` leaves (no typed values to hash) or empty slices.
-fn compute_filter_for_column_data(data: &ColumnData, bloom: bool) -> Option<ContainmentFilter> {
+fn compute_filter_for_column_data(
+    data: &ColumnData,
+    limits: FilterLimits,
+) -> Option<ContainmentFilter> {
     use MinMaxValue as V;
     match data {
-        ColumnData::I8(v) => build_number_filter(v.iter().copied(), V::I8, bloom),
-        ColumnData::I16(v) => build_number_filter(v.iter().copied(), V::I16, bloom),
-        ColumnData::I32(v) => build_number_filter(v.iter().copied(), V::I32, bloom),
-        ColumnData::I64(v) => build_number_filter(v.iter().copied(), V::I64, bloom),
-        ColumnData::U8(v) => build_number_filter(v.iter().copied(), V::U8, bloom),
-        ColumnData::U16(v) => build_number_filter(v.iter().copied(), V::U16, bloom),
-        ColumnData::U32(v) => build_number_filter(v.iter().copied(), V::U32, bloom),
-        ColumnData::U64(v) => build_number_filter(v.iter().copied(), V::U64, bloom),
-        ColumnData::F16(v) => build_float_filter(v, |x| V::F16(x.to_f32()), bloom),
-        ColumnData::F32(v) => build_float_filter(v, V::F32, bloom),
-        ColumnData::F64(v) => build_float_filter(v, V::F64, bloom),
+        ColumnData::I8(v) => build_number_filter(v.iter().copied(), V::I8, limits),
+        ColumnData::I16(v) => build_number_filter(v.iter().copied(), V::I16, limits),
+        ColumnData::I32(v) => build_number_filter(v.iter().copied(), V::I32, limits),
+        ColumnData::I64(v) => build_number_filter(v.iter().copied(), V::I64, limits),
+        ColumnData::U8(v) => build_number_filter(v.iter().copied(), V::U8, limits),
+        ColumnData::U16(v) => build_number_filter(v.iter().copied(), V::U16, limits),
+        ColumnData::U32(v) => build_number_filter(v.iter().copied(), V::U32, limits),
+        ColumnData::U64(v) => build_number_filter(v.iter().copied(), V::U64, limits),
+        ColumnData::F16(v) => build_float_filter(v, |x| V::F16(x.to_f32()), limits),
+        ColumnData::F32(v) => build_float_filter(v, V::F32, limits),
+        ColumnData::F64(v) => build_float_filter(v, V::F64, limits),
         ColumnData::Bytes(_) => None,
     }
 }
@@ -689,10 +724,26 @@ pub(super) fn compute_filters_for_logical_column(
     lt: &LogicalType,
     bloom: bool,
 ) -> Vec<Option<ContainmentFilter>> {
+    leaf_filters(data, lt, FilterLimits::new(data.row_count(), bloom))
+}
+
+fn leaf_filters(
+    data: &LogicalColumn,
+    lt: &LogicalType,
+    limits: FilterLimits,
+) -> Vec<Option<ContainmentFilter>> {
+    // The columns in lists, maps, unions and columns with nulls have their own number of values.
+    let inside = |column: &LogicalColumn, lt: &LogicalType| {
+        let limits = match limits.of_entries {
+            true => limits,
+            false => FilterLimits::new(column.row_count(), limits.bloom),
+        };
+        leaf_filters(column, lt, limits)
+    };
     match (data, lt) {
         // --- Primitive leaf ---
         (LogicalColumn::Primitive(d), _) => {
-            vec![compute_filter_for_column_data(d, bloom)]
+            vec![compute_filter_for_column_data(d, limits)]
         }
         // --- Utf8 ---
         (LogicalColumn::Utf8(strings), LogicalType::Utf8) => {
@@ -701,7 +752,7 @@ pub(super) fn compute_filters_for_logical_column(
                 strings.iter(),
                 str::len,
                 |s| MinMaxValue::Utf8(s.to_owned()),
-                bloom,
+                limits,
             );
             vec![None, filter]
         }
@@ -712,7 +763,7 @@ pub(super) fn compute_filters_for_logical_column(
                 blobs.iter(),
                 <[u8]>::len,
                 |b| MinMaxValue::Binary(b.to_vec()),
-                bloom,
+                limits,
             );
             vec![None, filter]
         }
@@ -724,10 +775,14 @@ pub(super) fn compute_filters_for_logical_column(
             },
             LogicalType::Dictionary { inner },
         ) => {
-            // Delegate to the inner column's filter computation, then append
-            // None for the trailing indices leaf.
+            // The dictionary has every value once, but stands for all rows. None is for the
+            // trailing indices leaf.
+            let limits = FilterLimits {
+                of_entries: true,
+                ..limits
+            };
             let mut result = match used_entries(dictionary, indices) {
-                Some(entries) => compute_filters_for_logical_column(&entries, inner, bloom),
+                Some(entries) => leaf_filters(&entries, inner, limits),
                 None => vec![None; inner.physical_fields().len()],
             };
             result.push(None); // indices leaf: no filter
@@ -742,31 +797,27 @@ pub(super) fn compute_filters_for_logical_column(
         ) => {
             let mut result = Vec::new();
             for ((_, col), spec) in col_fields.iter().zip(spec_fields.iter()) {
-                result.extend(compute_filters_for_logical_column(
-                    col,
-                    &spec.logical_type,
-                    bloom,
-                ));
+                result.extend(leaf_filters(col, &spec.logical_type, limits));
             }
             result
         }
         // --- List: lengths + inner ---
         (LogicalColumn::List { values, .. }, LogicalType::List { inner }) => {
             let mut result = vec![None]; // lengths
-            result.extend(compute_filters_for_logical_column(values, inner, bloom));
+            result.extend(inside(values, inner));
             result
         }
         // --- Map: lengths + keys + values ---
         (LogicalColumn::Map { keys, values, .. }, LogicalType::Map { key, value }) => {
             let mut result = vec![None]; // lengths
-            result.extend(compute_filters_for_logical_column(keys, key, bloom));
-            result.extend(compute_filters_for_logical_column(values, value, bloom));
+            result.extend(inside(keys, key));
+            result.extend(inside(values, value));
             result
         }
         // --- Nullable (recursive): present + inner ---
         (LogicalColumn::Nullable { value, .. }, LogicalType::Nullable { inner }) => {
             let mut result = vec![None]; // present bitmap
-            result.extend(compute_filters_for_logical_column(value, inner, bloom));
+            result.extend(inside(value, inner));
             result
         }
         // --- Union: tag + per-variant ---
@@ -781,7 +832,7 @@ pub(super) fn compute_filters_for_logical_column(
         ) => {
             let mut result = vec![None]; // tag
             for ((_, col), (_, spec_lt)) in col_variants.iter().zip(spec_variants.iter()) {
-                result.extend(compute_filters_for_logical_column(col, spec_lt, bloom));
+                result.extend(inside(col, spec_lt));
             }
             result
         }
@@ -794,12 +845,12 @@ pub(super) fn compute_filters_for_logical_column(
         // --- Date32 ---
         (LogicalColumn::Date32 { values }, _) => {
             let values = values.iter().copied();
-            vec![build_number_filter(values, MinMaxValue::I32, bloom)]
+            vec![build_number_filter(values, MinMaxValue::I32, limits)]
         }
         // --- Date64 ---
         (LogicalColumn::Date64 { values }, _) => {
             let values = values.iter().copied();
-            vec![build_number_filter(values, MinMaxValue::I64, bloom)]
+            vec![build_number_filter(values, MinMaxValue::I64, limits)]
         }
         // --- Datetime ---
         (
@@ -809,11 +860,11 @@ pub(super) fn compute_filters_for_logical_column(
             _,
         ) => {
             let values = values.iter().copied();
-            vec![build_number_filter(values, MinMaxValue::I64, bloom)]
+            vec![build_number_filter(values, MinMaxValue::I64, limits)]
         }
         (LogicalColumn::Uuid(values), _) => {
             let values = values.iter().copied();
-            vec![build_number_filter(values, MinMaxValue::Uuid, bloom)]
+            vec![build_number_filter(values, MinMaxValue::Uuid, limits)]
         }
         // Fallback: no filters.
         _ => lt.physical_fields().iter().map(|_| None).collect(),
@@ -1047,6 +1098,59 @@ pub(super) fn compute_stats_for_logical_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::coder::DataType;
+
+    #[test]
+    fn a_set_needs_sixteen_values_for_each_entry() {
+        let number = LogicalType::Primitive {
+            data_type: DataType::I64,
+        };
+        let numbers = |count: usize, different: usize| {
+            let values = (0..count).map(|i| (i % different) as i64).collect();
+            ColumnData::I64(values)
+        };
+        // The size of the set of a leaf, or 0 without one.
+        let size = |data: LogicalColumn, lt: &LogicalType, leaf: usize| {
+            match &compute_filters_for_logical_column(&data, lt, false)[leaf] {
+                Some(ContainmentFilter::DistinctSet(values)) => values.len(),
+                Some(ContainmentFilter::Bloom { .. }) => panic!("nobody asked for a Bloom filter"),
+                None => 0,
+            }
+        };
+        for (rows, different, stored) in [
+            (15, 1, 0),
+            (16, 1, 1),
+            (100, 6, 6),
+            (100, 7, 0),
+            (4095, 256, 0),
+            (4096, 256, 256),
+            (100_000, 257, 0),
+        ] {
+            let column = LogicalColumn::Primitive(numbers(rows, different));
+            assert_eq!(size(column, &number, 0), stored, "{different} in {rows}");
+        }
+
+        // A dictionary has every value once, but its rows count.
+        let lt = LogicalType::Dictionary {
+            inner: Box::new(number.clone()),
+        };
+        for (rows, stored) in [(63, 0), (64, 4)] {
+            let column = LogicalColumn::dict_encode_primitive(numbers(rows, 4)).unwrap();
+            assert_eq!(size(column, &lt, 0), stored, "{rows} rows");
+        }
+
+        // Of a column with nulls, only the values that are there count.
+        let lt = LogicalType::Nullable {
+            inner: Box::new(number.clone()),
+        };
+        for (values, stored) in [(63, 0), (64, 4)] {
+            let column = LogicalColumn::Nullable {
+                present: (0..1000).map(|row| row < values).collect(),
+                value: Box::new(LogicalColumn::Primitive(numbers(values, 4))),
+            };
+            assert_eq!(size(column, &lt, 1), stored, "{values} values");
+        }
+    }
 
     /// Verify `mmv_cmp` for `Decimal128`: same precision/scale → compare by value.
     #[test]

@@ -5,6 +5,7 @@
 
 use std::io::Cursor;
 
+use protium::schema::encodings::default_encodings;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, DateUnit,
     FieldSpec, LogicalColumn, LogicalType, MinMaxValue, ProtiumError, ProtiumReader, ProtiumWriter,
@@ -102,6 +103,58 @@ fn only_requested_columns_get_bloom_filters() {
     assert_eq!(h0, h1);
     assert_eq!(b0 + bloom_bytes, b1);
     assert!(f1 - f0 < 200, "footer grew from {f0} to {f1}");
+}
+
+/// The filters of a file with one column and one stripe.
+fn filters_of(lt: LogicalType, values: LogicalColumn, bloom: bool) -> Vec<bool> {
+    let encodings = default_encodings(&lt);
+    let schema = Schema::new(vec![ColumnSpec::new("x", lt, encodings)]);
+    let registry = CoderRegistry::default();
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    if bloom {
+        writer = writer.with_bloom_filters(&["x"]).unwrap();
+    }
+    writer.write_column("x", values).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let filters = open(&bytes).stripe_column_filter(0, "x").unwrap();
+    let is_set = |f| matches!(f, ContainmentFilter::DistinctSet(set) if set.len() == 100);
+    filters.into_iter().flatten().map(is_set).collect()
+}
+
+/// All values say more than a Bloom filter, and are often smaller.
+#[test]
+fn few_values_are_stored_instead_of_a_bloom_filter() {
+    let values = LogicalColumn::Primitive(ColumnData::I64((0..1000).map(|i| i % 100).collect()));
+    assert_eq!(filters_of(i64_type(), values.clone(), true), [true]);
+    assert!(filters_of(i64_type(), values, false).is_empty());
+}
+
+#[test]
+fn entries_of_a_dictionary_stand_for_all_rows() {
+    let entries = LogicalColumn::Primitive(ColumnData::I64((0..100).collect()));
+    let nullable = LogicalType::Nullable {
+        inner: Box::new(i64_type()),
+    };
+    for (inner, entries) in [
+        (i64_type(), entries.clone()),
+        (
+            nullable,
+            LogicalColumn::Nullable {
+                present: (0..101).map(|i| i < 100).collect(),
+                value: Box::new(entries),
+            },
+        ),
+    ] {
+        let count = entries.row_count() as u32;
+        let values = LogicalColumn::Dictionary {
+            dictionary: Box::new(entries),
+            indices: (0..2000).map(|row| row % count).collect(),
+        };
+        let lt = LogicalType::Dictionary {
+            inner: Box::new(inner),
+        };
+        assert_eq!(filters_of(lt.clone(), values, false), [true], "{lt:?}");
+    }
 }
 
 #[test]
@@ -279,9 +332,11 @@ fn values_of_every_type_are_found() {
     // Long, and with the same start.
     let blob = |n: i64| [&[7; 400][..], &n.to_be_bytes()].concat();
     let ints = |count: i64| (0..count).map(|n| n * 5 - 100);
+    // A set needs 16 rows for each of its values.
+    let rows = |count: i64| ints(count).flat_map(|n| [n; 16]);
     let columns = |count: i64| {
-        let values: Vec<i64> = ints(count).collect();
-        let dates = ints(count).map(|n| n as i32).collect();
+        let values: Vec<i64> = rows(count).collect();
+        let dates = rows(count).map(|n| n as i32).collect();
         let datetime = LT::Datetime {
             unit,
             timezone: timezone.clone(),
@@ -308,8 +363,8 @@ fn values_of_every_type_are_found() {
                 },
             ),
             (LT::Duration { unit }, LC::Duration { values }),
-            (LT::Uuid, LC::Uuid(ints(count).map(|n| n as u128).collect())),
-            (LT::Binary, LC::binary(ints(count).map(blob)).unwrap()),
+            (LT::Uuid, LC::Uuid(rows(count).map(|n| n as u128).collect())),
+            (LT::Binary, LC::binary(rows(count).map(blob)).unwrap()),
         ]
     };
     let value = |column: usize, value: i64| match column {

@@ -272,9 +272,8 @@ fn main() -> protium::Result<()> {
 
 Write large data in **stripes**: only the rows of one stripe must be in memory. The command line
 program uses 131,072 rows, which is `protium::DEFAULT_STRIPE_ROWS`. A stripe needs some thousand
-rows to save space: for two 5G tables, files with 10,000 rows per stripe were about as large as with
-the default, but 14 and 22 % larger with 1,000 rows, and about three times as large with 100. So
-collect small batches before you end a stripe.
+rows to save space: 11 5G tables got 3 % larger with 10,000 rows per stripe, 17 % with 1,000, and
+83 % with 100 (medians). So collect small batches before you end a stripe.
 
 ```rust
 use protium::{
@@ -482,10 +481,11 @@ With Arrow, [`read_batches`](#arrow) starts the threads itself.
 
 ## Skip data that cannot match
 
-Every stripe has the smallest and the largest value of its columns. If a column has at most 256
-different values in a stripe (and at most 8 KB of text), all of them are stored too, except for
-booleans and decimals. `with_bloom_filters` adds a filter for columns with more values that are
-looked up one by one, such as user IDs. It costs about 1.2 bytes per different value and stripe.
+Every stripe has the smallest and the largest value of its columns. If a column has few different
+values in a stripe, all of them are stored too: at most 256, at most one for every 16 rows, and up
+to 8 KB of text. Booleans and decimals have no such sets. `with_bloom_filters` adds a filter for
+columns with more values that are looked up one by one, such as user IDs. It costs about 1.2 bytes
+per different value and stripe.
 
 ```rust
 use protium::{
@@ -792,10 +792,6 @@ fn main() -> protium::Result<()> {
 For SQL, `ProtiumTableProvider::try_new_with_catalog(path, catalog.resolver())?` opens such a file.
 If the schemas are somewhere else, such as in a database, `ProtiumWriter::with_catalog_ref` writes a
 file with a hash, and the resolver can be any function from a hash to a schema.
-
-**Files with a few hundred rows** are much smaller without the [values that are stored to skip
-data](#skip-data-that-cannot-match): `with_filters_disabled()` of the writer leaves them out. In
-three 5G tables, this saved 45 to 53 % in files with 100 or 200 rows, and 5 to 11 % with 1,000 rows.
 
 ## Single arrays
 

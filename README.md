@@ -159,8 +159,8 @@ SELECT event_type, count(*) FROM read_protium('events.protium') GROUP BY event_t
 ## When not to use Protium
 
 - **Many small files.** Protium needs rows to save space. Files with 100 rows of the DoNext tables
-  are about twice as large as the same CSV with zstd. With 500 rows most of them are smaller, and
-  with 1,000 rows all, by 15 to 55 %. So collect small batches into larger files, or
+  are about as large as the same CSV with zstd. With 1,000 rows they are 23 to 55 % smaller, and
+  with 100,000 rows even more. So collect small batches into larger files, or
   [compress them with zstd](docs/PERFORMANCE.md#many-small-files).
 - **Data that changes.** A file is written once. Rows cannot be added or changed later.
 - **Files for everybody.** Most tools for data read Parquet. Protium files need Protium's own
