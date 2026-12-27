@@ -324,8 +324,8 @@ fn check_end(text: &str, at: usize, first_line: usize, reason: &str) -> Result<(
 /// its text.
 ///
 /// serde_json makes floats of fractions, and of integers that are too large for
-/// 64 bits. Here, integers that lose digits by that become strings, and so do fractions where
-/// type `lt` has decimals.
+/// 64 bits. Keep the text of integers that lose digits and of nonzero numbers that
+/// underflow to zero. Decimal columns also need the exact digits of fractions.
 fn parse_record(json: &str, lt: &LogicalType) -> serde_json::Result<(Value, usize)> {
     let read = |json: &str| {
         let mut parser = serde_json::Deserializer::from_str(json);
@@ -334,8 +334,12 @@ fn parse_record(json: &str, lt: &LogicalType) -> serde_json::Result<(Value, usiz
     };
     let (mut value, len) = read(json)?;
     let json = &json[..len];
-    if has_large_float(&value)
-        && let Some(quoted) = quote_numbers(json, is_large_integer)
+    let needs_text = |number: &str| {
+        is_large_integer(number)
+            || (number.contains(['.', 'e', 'E']) && number.parse::<f64>() == Ok(0.0))
+    };
+    if may_need_text(&value)
+        && let Some(quoted) = quote_numbers(json, needs_text)
     {
         value = read(&quoted)?.0;
     }
@@ -404,11 +408,11 @@ fn has_decimals(lt: &LogicalType) -> bool {
     }
 }
 
-fn has_large_float(value: &Value) -> bool {
+fn may_need_text(value: &Value) -> bool {
     match value {
-        Value::Number(n) => is_large_float(n),
-        Value::Array(items) => items.iter().any(has_large_float),
-        Value::Object(fields) => fields.values().any(has_large_float),
+        Value::Number(n) => is_large_float(n) || (n.is_f64() && n.as_f64() == Some(0.0)),
+        Value::Array(items) => items.iter().any(may_need_text),
+        Value::Object(fields) => fields.values().any(may_need_text),
         _ => false,
     }
 }
