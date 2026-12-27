@@ -1,6 +1,7 @@
 # What cargo, maturin, Python and the DuckDB scripts write
 target/
 python/dist/
+website/build/
 *.duckdb_extension
 *.so
 __pycache__/

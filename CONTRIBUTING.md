@@ -28,6 +28,7 @@ cargo build --features cli,datafusion       # the program is target/debug/protiu
 | `data/` | Two small tables of real measurements for tests |
 | `scripts/` | Downloads and comparisons with other formats |
 | `docs/` | The documents |
+| `website/` | The [web page](https://protium-data.github.io/protium/): the first page, and `docs/` as a book. `python3 website/build.py` builds it |
 
 ## Check a change
 

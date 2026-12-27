@@ -98,6 +98,59 @@ written by pyarrow with one row group:
 "Encodings chosen by size" is the smallest of dictionary, plain, delta and byte stream
 split for every column of the Parquet file, and Protium's optimizer.
 
+### Column by column
+
+Where the difference comes from: the bytes of every column of `H-Bahn/cell_data`, the table in the
+middle of the results, with zstd-3 and default encodings:
+
+| kind | column | Parquet, bytes | Protium, bytes |
+|---|---|---:|---:|
+| time | `timestamp` | 314,967 | 29,195 |
+| position and motion | `bearing` | 467,462 | 226,480 |
+| position and motion | `longitude` | 454,193 | 148,968 |
+| position and motion | `latitude` | 433,701 | 146,637 |
+| position and motion | `altitude` | 337,555 | 164,058 |
+| position and motion | `location_accuracy` | 215,079 | 123,638 |
+| position and motion | `velocity_accuracy` | 214,495 | 125,864 |
+| position and motion | `velocity` | 207,463 | 139,441 |
+| position and motion | `bearing_accuracy` | 47,338 | 19,657 |
+| radio signal | `tx_power` | 60,861 | 50,680 |
+| radio signal | `rsrp` | 58,509 | 44,644 |
+| radio signal | `ss_sinr` | 57,496 | 43,929 |
+| radio signal | `rssi` | 51,766 | 39,447 |
+| radio signal | `lte_mcs` | 49,074 | 44,680 |
+| radio signal | `sinr` | 48,528 | 36,333 |
+| radio signal | `rsrq` | 46,546 | 37,567 |
+| radio signal | `nr_mcs` | 45,784 | 41,355 |
+| radio signal | `ss_rsrp` | 42,428 | 33,254 |
+| radio signal | `cqi` | 40,041 | 44,151 |
+| radio signal | `ta` | 25,976 | 18,720 |
+| radio signal | `nr_ri` | 12,781 | 10,421 |
+| radio signal | `ss_rsrq` | 11,948 | 9,704 |
+| radio signal | `lte_ri` | 9,406 | 8,530 |
+| cell and device | `physical_cellid` | 24,125 | 24,211 |
+| cell and device | `cell_index` | 23,140 | 39,568 |
+| cell and device | `earfcn` | 9,823 | 9,063 |
+| cell and device | `primary_bandwidth` | 6,697 | 6,047 |
+| cell and device | `ul_bandwidth` | 6,652 | 5,986 |
+| cell and device | `mcc` | 3,019 | 2,576 |
+| cell and device | `MNO` | 2,880 | 2,860 |
+| cell and device | `device` | 723 | 1,185 |
+| cell and device | `tracking_area_code` | 574 | 275 |
+| cell and device | `network` | 238 | 21 |
+| cell and device | `cellbandwidths` | 238 | 21 |
+
+- **Position and motion** take 71 % of the Parquet file. These are decimal numbers. Protium stores
+  their digits instead of binary fractions, and needs less than half.
+- **The time** is in whole seconds, with small steps between the rows. Protium needs a tenth.
+- **The radio signal** is made of small whole numbers, 17 % smaller in Protium.
+- **The cell and the device** seldom change from row to row, so they need little in both files.
+  Parquet is smaller in some of these columns. With `--optimize`, Protium stores six of them, which
+  repeat together, as one table: in 17 instead of 66 KB. Parquet needs 52 KB for these.
+
+Equal parts of columns, such as the same nulls, are stored once but counted for every column here.
+That is why the sum is 1 % larger than the file.
+
 ### Without pcodec
 
 Parquet does not have pcodec. To see what that means, every use of

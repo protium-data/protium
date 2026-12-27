@@ -10,6 +10,7 @@
 
 **Small files for structured data, queryable with SQL.** Protium is a columnar file format,
 `.protium`, with a command line program, a Rust library, a Python package and a DuckDB extension.
+The [web page](https://protium-data.github.io/protium/) shows in pictures where the space goes.
 
 - 🗜️ **Small.** An encoding for every column, chosen by measuring if you like.
 - 🔎 **Queryable.** SQL through DataFusion. Filters skip the parts of a file that cannot match, and
