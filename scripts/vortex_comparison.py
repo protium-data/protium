@@ -40,7 +40,7 @@ PROTIUM_PARQUET_PATH names, if it is set.
 
 Requires: pip install -r scripts/requirements.txt, plus pyprotium built
 from python/ in this repository. `small`, `parquet` and `parquet-speed` also need the
-protium CLI (cargo build --release --features cli, or PROTIUM_BIN).
+protium CLI (bash scripts/build-cli.sh --no-default-features, or PROTIUM_BIN).
 """
 import concurrent.futures
 import glob

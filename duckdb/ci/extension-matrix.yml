@@ -54,7 +54,7 @@ jobs:
           fi
 
       - name: Install protium CLI (for smoke.sh fixtures)
-        run: cargo build --release --features cli
+        run: bash scripts/build-cli.sh --no-default-features
 
       - name: Build + package extension
         env:

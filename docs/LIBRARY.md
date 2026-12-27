@@ -29,7 +29,7 @@ shows how, with complete programs: the tests of the project compile and run all 
 protium = "0.1"
 ```
 
-The crate needs Rust 1.88 or later, and 1.95 for `datafusion`. What you do not use can be left out
+The crate needs Rust 1.88 or later. What you do not use can be left out
 with cargo features:
 
 | Feature | What it adds | Crates to compile |
@@ -41,11 +41,8 @@ with cargo features:
 | `schema-json` | `protium::schema::json`: finds the types of a JSON file, writes JSON | 50 |
 | `schema-asn1` | `protium::schema::asn1`: ASN.1 modules, and records in BER and DER | 46 |
 | `arrow` | `protium::arrow`: Arrow arrays and record batches, reading with several threads | 86 |
-| `datafusion` | `protium::sql`: SQL queries. Turns on `arrow` | 239 |
-| `cli` | The program `protium`. A library does not need it | 112 |
 
-Protium uses `arrow` 60 and `datafusion` 56. A program that uses these crates too needs the same
-main versions in its own `Cargo.toml`.
+Protium uses Arrow 60. Use the same major version for arrays that you pass to Protium.
 
 ### Faster builds for x86-64
 
@@ -395,7 +392,7 @@ fn main() -> protium::Result<()> {
 
 `optimize_files` finds one schema for several files. `Optimizer::with_terminal("lz4")` uses `lz4` or
 `snappy` instead of `zstd`, and `with_zstd_level(15)` sets the level for all columns. On the command
-line this is [`protium optimize-schema`](CLI.md#optimize-schema).
+line this is [`protium optimize-schema`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#optimize-schema).
 
 `Schema::with_column_groups` names **columns that repeat together** by hand, such as the name, the
 address and the position of a site. Their different rows are stored once per stripe, with a number
@@ -609,62 +606,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## SQL
 
-This needs the feature `datafusion`, and `datafusion` 56 and `tokio` in your own `Cargo.toml`:
-
-```toml
-[dependencies]
-protium = { version = "0.1", features = ["datafusion"] }
-datafusion = { version = "56", default-features = false }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-```
-
-A file becomes a table of a DataFusion session. Queries read only the columns that they need, and
-skip stripes and pages where no row can match.
-
-If you have times before 1970, also add `arrow-cast = "=60.2.0"`. The next version rounds such times
-in another way than DataFusion 56 expects, and a condition that converts them to a larger unit, for
-example to seconds, does not find all rows.
-
-```rust
-use datafusion::prelude::SessionConfig;
-use protium::schema::encodings::default_encodings;
-use protium::sql::{ProtiumTableProvider, create_logical_plan, session_context};
-use protium::{CoderRegistry, ColumnSpec, LogicalColumn, LogicalType, ProtiumWriter, Schema};
-use std::fs::File;
-use std::sync::Arc;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let encodings = default_encodings(&LogicalType::Utf8);
-    let schema = Schema::new(vec![ColumnSpec::new("State", LogicalType::Utf8, encodings)]);
-    let path = std::env::temp_dir().join("sql.protium");
-    let mut writer =
-        ProtiumWriter::new(File::create(&path)?, schema, &CoderRegistry::default())?;
-    writer.write_column("State", LogicalColumn::utf8(["ok", "failed", "ok"])?)?;
-    writer.finish()?;
-
-    // Without this option, `State` in a query means `state`.
-    let config = SessionConfig::new()
-        .set_bool("datafusion.sql_parser.enable_ident_normalization", false);
-    let context = session_context(config);
-    context.register_table("events", Arc::new(ProtiumTableProvider::try_new(&path)?))?;
-    let query = "SELECT State, count(*) AS n FROM events GROUP BY State ORDER BY n";
-    let plan = create_logical_plan(&context.state(), query).await?;
-    context.execute_logical_plan(plan).await?.show().await?;
-    Ok(())
-}
-```
-
-Use `session_context` instead of `SessionContext::new_with_config`, and `create_logical_plan` instead
-of `SessionContext::sql`. DataFusion 56 has some errors that give wrong answers, and these functions
-avoid them: the first does not use the parts that have them, and the second corrects joins with
-`USING` and some forms of `ORDER BY`. The [command line guide](CLI.md#queries-with-wrong-results)
-lists others that cannot be avoided in this way. It also says
-[which conditions can skip data](CLI.md#why-queries-are-fast).
-
-In other sessions, `ORDER BY` with `LIMIT`, `min` and `max` read rows that they do not need. For them
-the option `optimizer.enable_join_dynamic_filter_pushdown` must be off: with it, queries with several
-joins can wait for ever.
+[protium-datafusion](https://github.com/protium-data/protium-datafusion) lets DataFusion query a file as a table. Its
+[example](https://github.com/protium-data/protium-datafusion#run-a-query) shows how to register a file and run a query with
+`ProtiumTableProvider`, `session_context` and `create_logical_plan`. Use these functions
+to avoid known errors in DataFusion. The [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results)
+describes the remaining limits.
 
 ## Parquet, Avro, CSV, JSON and ASN.1
 
@@ -773,7 +719,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 order. The stored bytes are copied as they are, so nothing is decoded or encoded again. The
 checksums are compared, and stripes, statistics and filters stay. `Schema::project` does the same
 for a schema alone, and `LogicalColumn::slice` takes some rows of a column in memory. On the command
-line this is [`protium slice`](CLI.md#slice).
+line this is [`protium slice`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#slice).
 
 ## One schema for many small files
 

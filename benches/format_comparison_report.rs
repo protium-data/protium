@@ -33,7 +33,7 @@
 //! External formats are verified non-empty (the writer did not error).
 //!
 //! Run:
-//!   cargo bench --features cli --bench format_comparison_report
+//!   cargo bench --features schema-avro,schema-parquet --bench format_comparison_report
 //!
 //! Output: stdout + target/format-comparison.md
 
@@ -1542,7 +1542,7 @@ fn write_protium(schema: Schema, dataset: &FlatDataset, label: &str) -> ProtiumM
 ///
 /// Uses `LogicalColumn::slice` to chop each column into chunks, calling
 /// `ProtiumWriter::finish_stripe` between chunks (same pattern as
-/// `src/cli/convert.rs::write_multistripe`).  Round-trip is verified by
+/// the Protium CLI).  Round-trip is verified by
 /// reading each stripe back with `read_column_at_stripe` and concatenating.
 fn write_protium_multistripe(
     schema: Schema,

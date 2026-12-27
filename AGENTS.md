@@ -21,9 +21,9 @@ rules for the code. This file only adds what is easy to get wrong.
   to the same place.
 - **Skipping:** `PruningStatistics::contained` returns null for "might contain". `true` means
   "contains nothing else", and loses rows if that is wrong.
-- **SQL corrections:** `src/sql/session/` avoids errors of DataFusion. Its tests also check that
-  DataFusion alone is wrong. If one fails after an update because DataFusion is right now, remove
-  the correction.
+- **SQL corrections:** The [DataFusion provider](https://github.com/protium-data/protium-datafusion)
+  tests the errors that its corrections avoid. Remove a correction once DataFusion itself
+  gives the right answer.
 
 ## Review guidelines
 

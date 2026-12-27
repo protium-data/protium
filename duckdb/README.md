@@ -40,10 +40,10 @@ After that, `LOAD protium_duckdb;` is enough, from every folder.
 - It reads only the columns that a query needs.
 - **It reads all rows of them.** DuckDB does not tell extensions of this kind what is in `WHERE`,
   and filters the rows afterwards. To find a few rows in a large file, use [`protium
-  sql`](../docs/CLI.md#sql), which skips the parts that cannot match.
+  sql`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#sql), which skips the parts that cannot match.
 - Every call reads one local file. For several files, use `UNION ALL`. Patterns such as `*.protium`,
   addresses, and `SELECT * FROM 'events.protium'` do not work.
-- Files that were written [with `--catalog`](../docs/CLI.md#catalog) need the directory with the
+- Files that were written [with `--catalog`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#catalog) need the directory with the
   schemas: `read_protium('events.protium', catalog := 'schemas')`.
 - It does not write `.protium` files. `protium convert` makes them from CSV, JSON, Parquet and Avro.
 

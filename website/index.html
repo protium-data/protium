@@ -53,7 +53,7 @@
 
 <section class="start">
   <h2>Try it on your own table</h2>
-  <pre><code>cargo install protium --locked --features cli,datafusion
+  <pre><code>cargo install --locked --git https://github.com/protium-data/protium-cli.git protium-cli
 
 protium convert events.csv -o events.protium
 protium stats events.protium

@@ -26,7 +26,7 @@
 #              Recommended: 100000 — keeps `optimize-schema` fast.
 #   delimiter  optional — CSV field delimiter (default: ';' for DoNext).
 #
-# Requires: a release `protium` binary (cargo build --release --features cli),
+# Requires: a release `protium` binary (bash scripts/build-cli.sh --no-default-features),
 #           zstd on PATH, and optionally python3 + fastavro for the Avro rows.
 #
 set -euo pipefail
@@ -36,7 +36,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROTIUM="${PROTIUM_BIN:-$ROOT/target/release/protium}"
 if [[ ! -x "$PROTIUM" ]]; then
     echo "protium binary not found at $PROTIUM" >&2
-    echo "build it:  cargo build --release --features cli" >&2
+    echo "build it:  bash scripts/build-cli.sh --no-default-features" >&2
     echo "or set PROTIUM_BIN=/path/to/protium" >&2
     exit 1
 fi

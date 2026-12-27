@@ -8,7 +8,7 @@ queries are run 10 times and the median counts.
 Usage:
   python3 scripts/clickbench.py <hits_1.parquet>
 
-Requires: cargo build --release --features cli,datafusion (or PROTIUM_BIN).
+Requires: bash scripts/build-cli.sh (or PROTIUM_BIN).
 Needs no Python packages, 400 MB of disk space for a while, and runs on Linux and macOS.
 """
 import os

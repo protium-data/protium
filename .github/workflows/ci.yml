@@ -13,7 +13,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  # The test programs that use DataFusion are large. With debug information they
+  # The test programs are large. With debug information they
   # fill the disk of the Linux runners.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
@@ -55,7 +55,7 @@ jobs:
             ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-
 
       # Smoke check: feature gating is sound — default-features-off must compile.
-      # Doesn't run tests because most are gated on schema-* / arrow / datafusion.
+      # Doesn't run tests because most are gated on schema-* / arrow.
       # `--locked` fails if Cargo.toml was changed and Cargo.lock was not.
       - name: cargo build --no-default-features
         run: cargo build --no-default-features --locked --verbose
@@ -67,8 +67,6 @@ jobs:
             cargo check --no-default-features --features "$feature"
           done
 
-      # Full test suite. --all-features pulls in datafusion + arrow + every
-      # schema adapter.
       - name: cargo test --all-features
         run: cargo test --all-features --verbose
 
@@ -78,26 +76,14 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   oldest-rust:
-    name: Rust ${{ matrix.rust }}
+    name: Rust 1.88
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # The version that Cargo.toml promises in `rust-version`.
-          - rust: "1.88"
-            features: cli,arrow
-          # DataFusion needs a later one.
-          - rust: "1.95"
-            features: cli,datafusion
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ matrix.rust }}
-
-      - run: cargo check --features ${{ matrix.features }} --locked
+          toolchain: "1.88"
+      - run: cargo check --all-features --locked
 
   bindings:
     name: Bindings (python + duckdb)
@@ -193,7 +179,7 @@ jobs:
             target
           key: ubuntu-latest-cargo-report-${{ hashFiles('**/Cargo.lock') }}
       - name: Run format-comparison report (synthetic dataset)
-        run: cargo bench --features cli --bench format_comparison_report
+        run: cargo bench --features schema-avro,schema-parquet --bench format_comparison_report
       - name: Upload report artifact
         uses: actions/upload-artifact@v4
         with:

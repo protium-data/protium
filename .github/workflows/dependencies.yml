@@ -20,5 +20,4 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo update --verbose
-      # Arrow 60.3 and DataFusion 56 do not round times before 1970 in the same way.
-      - run: cargo test --all-features -- --skip times_before_1970
+      - run: cargo test --all-features
