@@ -4,6 +4,7 @@ Problems, questions and ideas are welcome as
 [issues](https://github.com/protium-data/protium/issues). For a wrong result or a file that cannot
 be read, add the command or the code, the message, and if you can a small file that shows it.
 Please open an issue before a larger change, so that we can agree on it before you spend your time.
+[SECURITY.md](SECURITY.md) says how to report a vulnerability.
 
 ## Set up
 
@@ -43,6 +44,16 @@ cargo test --all-features
 cargo build --no-default-features
 ```
 
+Most of the time goes into DataFusion. While you do not work on SQL, leave it out, together with the
+tests that need it:
+
+```bash
+cargo test --features cli,arrow
+```
+
+With debug information, the test programs need more than 16 GB in `target/`. If you set
+`CARGO_PROFILE_DEV_DEBUG=0`, as GitHub does, about 6 GB are enough.
+
 The tests of one topic, or some of them:
 
 ```bash
@@ -54,7 +65,7 @@ After a change of the library, also check the Python package and the DuckDB exte
 [python/README.md](python/README.md) and [duckdb/README.md](duckdb/README.md) say what they need:
 
 ```bash
-pip install blake3 crc32c lz4 "pcodec>=1.1" python-snappy zstandard   # for tests/format_reader.py
+pip install pytest blake3 crc32c lz4 "pcodec>=1.1" python-snappy zstandard
 (cd python && maturin develop && pytest tests)
 bash duckdb/smoke.sh
 ```
@@ -70,8 +81,10 @@ tries them every week.
 - Every fix and every new feature gets a test that fails without it.
 - Test with no rows, with one row, with nulls, with equal values, and with the smallest and the
   largest values of a type.
-- Every folder in `tests/` is one program for one topic, such as `tests/types/`. Its `main.rs` names
-  the files, so a new file needs a line there.
+- Every file in `tests/`, such as `tests/optimizer.rs`, and every folder with a `main.rs`, such as
+  `tests/types/`, is one program for one topic. `main.rs` names the files of its folder, so a new
+  file needs a line there. `tests/common/` has code for several programs, and `tests/fixtures/` has
+  data.
 - `tests/coders/roundtrip.rs` and `tests/file_format/roundtrip.rs` are good examples to start from.
 - `tests/sql/pruning_equivalence.rs` runs queries with and without statistics. Extend it if a new
   type or condition can skip data.
@@ -123,8 +136,11 @@ cargo test --all-features --test documents    # commands, options and links
 
 The second one runs the `console` blocks of the README and the command line guide, and compares what
 the commands print. In such a block, `$ ` starts a command, `> ` continues it, and the other lines
-are its output. Blocks with `bash`, `python` and `sql` are not tested, so try them yourself. For
-pull requests that change only documents, GitHub runs only these two.
+are its output. Blocks with `bash`, `python` and `sql` are not tested, so try them yourself. Only
+those with `python` in `python/README.md` are: the tests of the Python package run them.
+
+For pull requests that change only documents, GitHub runs only these two. A change in `docs/` also
+builds the web page, and a change of `python/README.md` runs all tests.
 
 Please write simple English and short sentences. Numbers need the data, the settings and the
 command that they come from; [the benchmark guide](docs/BENCHMARKS.md) has the rules.
@@ -185,7 +201,7 @@ For single coders and pipelines, there are benchmarks with [criterion](https://d
 generated columns:
 
 ```bash
-cargo bench                                   # all, some minutes
+cargo bench --all-features                    # all, also those in the table below
 cargo bench --bench pipelines -- timestamps   # one group
 cargo bench --bench coders --bench pipelines --bench slice -- --quick   # a few seconds
 ```
@@ -231,6 +247,11 @@ and ARM, and tests it there:
 ## Pull requests
 
 - One topic per pull request, with a short text that says what it changes and why.
+- The title is like `fix: keep empty stripes`. The first word is `feat`, `fix`, `perf`, `refactor`,
+  `test`, `docs`, `build`, `ci` or `chore`. All commits of a pull request become one on `main`,
+  which has the title as its message.
+- You can use AI tools. Read and test what they write before you open the pull request: you should
+  be able to explain every change. [AGENTS.md](AGENTS.md) has the instructions for them.
 - Changes that users notice get a line in [CHANGELOG.md](CHANGELOG.md).
 - Names of branches are like `fix/empty-stripes` or `docs/python-examples`.
 
