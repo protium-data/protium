@@ -170,6 +170,11 @@ harness = false
 name = "slice"
 harness = false
 
+[[bench]]
+name = "schema"
+harness = false
+required-features = ["schema-parquet"]
+
 # These print tables.
 [[bench]]
 name = "avro_5g_mr_report"
