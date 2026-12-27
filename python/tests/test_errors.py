@@ -111,3 +111,12 @@ def test_read_protium_corrupt_file_raises(tmp_path):
         f.write(b"\x00" * 64)
     with pytest.raises(ValueError):
         pyprotium.read_protium(path)
+
+
+def test_masked_values_are_not_stored_as_numbers(tmp_path):
+    values = np.ma.array([1, 2], mask=[False, True])
+    with pytest.raises(TypeError, match="mask"):
+        pyprotium.compress(values)
+    for dtype in [int, bool]:
+        with pytest.raises(TypeError, match="mask"):
+            pyprotium.write_protium(tmp_path / "x.protium", {"v": values.astype(dtype)})

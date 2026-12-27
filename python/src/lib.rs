@@ -113,6 +113,18 @@ fn infer_dtype_from_numpy(descr: &str) -> PyResult<DataType> {
 // Numpy array → ColumnData
 // ---------------------------------------------------------------------------
 
+/// A masked array exposes the hidden values through its data buffer.
+fn flat_array<'py>(arr: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if arr.hasattr("mask")?
+        && arr.is_instance(&arr.py().import("numpy.ma")?.getattr("MaskedArray")?)?
+    {
+        return Err(PyTypeError::new_err(
+            "masked arrays are not supported. Use write_table with an Arrow array for nulls",
+        ));
+    }
+    arr.call_method0("ravel")
+}
+
 /// Extract a `ColumnData` from a numpy ndarray `PyAny`.
 ///
 /// Reads the numpy dtype string to pick the matching variant, then copies the
@@ -123,10 +135,7 @@ fn array_to_column_data(_py: Python<'_>, arr: &Bound<'_, PyAny>) -> PyResult<Col
     let dtype_str: String = arr.getattr("dtype")?.getattr("str")?.extract()?;
     let data_type = infer_dtype_from_numpy(&dtype_str)?;
 
-    // Flatten to a contiguous 1-D array via `np.asarray(arr).ravel()`.
-    // We call `ravel()` on whatever shape was passed so callers can pass
-    // 1-D arrays directly and we tolerate higher-dimensional ones.
-    let mut flat = arr.call_method0("ravel")?;
+    let mut flat = flat_array(arr)?;
     // The numbers after a header of a few bytes, for example, can be at any address.
     if !flat
         .getattr("flags")?
@@ -306,7 +315,7 @@ fn extract_logical_column(
             .extract::<String>()?
             == "b"
         {
-            let flat: PyReadonlyArray1<bool> = value.call_method0("ravel")?.extract()?;
+            let flat: PyReadonlyArray1<bool> = flat_array(value)?.extract()?;
             let col = LogicalColumn::Bool(flat.as_slice()?.to_vec());
             let spec = ColumnSpec::bool("__placeholder__", vec![CoderSpec::new("pcodec")]);
             return Ok((col, spec));
