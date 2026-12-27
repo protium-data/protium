@@ -24,7 +24,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   they read them, instead of loading the whole file first. For a CSV file of 455 MB,
   `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
   still loaded as a whole. In Rust, use `CsvInferrer::add_reader` and `JsonInferrer::add_reader`.
-- The CLI is smaller: 92 instead of 114 MB with SQL, and 8 MB without.
+- The CLI is smaller: 71 instead of 114 MB with SQL, and 8 MB without.
 - The crate uses Arrow 60 and DataFusion 56 instead of 55 and 47. A program that uses these
   crates too needs the same main versions. SQL has `FILTER (WHERE …)` and `QUALIFY` now, UUIDs
   can be written as `X'…'`, and conditions such as `cell > 9.5` can skip stripes too. `0.0` and
@@ -52,6 +52,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   [`docs/LIBRARY.md`](docs/LIBRARY.md) the library. The help of the program is easier to read.
 
 ### Added
+- Releases have the program for Linux and macOS, on x86-64 and ARM, so nobody needs Rust to use it.
+  [`docs/CLI.md`](docs/CLI.md#install) says how to install it.
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which can read about 20 %
   faster, depending on the data. `import pyprotium` chooses the right one.
 - The guides say how to compile the CLI and your own programs for CPUs with AVX2.

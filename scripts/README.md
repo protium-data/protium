@@ -1,8 +1,9 @@
 # Scripts
 
-Downloads and measurements. The [benchmark guide](../docs/BENCHMARKS.md) says in which order to use
-them, and which table of the [performance report](../docs/PERFORMANCE.md) each of them makes. This
-page describes the single scripts. They are not in the package on crates.io.
+Downloads and measurements, and at the end two scripts for releases. The
+[benchmark guide](../docs/BENCHMARKS.md) says in which order to measure, and which script makes
+which table of the [performance report](../docs/PERFORMANCE.md). This page describes the single
+scripts. They are not in the package on crates.io.
 
 | Script | What it does |
 |---|---|
@@ -16,6 +17,8 @@ page describes the single scripts. They are not in the package on crates.io.
 | [`column_sizes.py`](#column_sizespy) | Compares every column of a table with Parquet |
 | [`without-pcodec.patch`](#without-pcodecpatch) | Replaces pcodec, to measure what it contributes |
 | [`csv_to_avro.py`](#csv_to_avropy) | Writes a CSV file as Avro, for `donext_benchmark.sh` |
+| [`smoke-test.sh`](#smoke-testsh) | Checks that a program works on this computer |
+| [`pack_release.py`](#pack_releasepy) | Packs the program for a release |
 
 Most of them need the program and some Python packages. `requirements.txt` names the versions
 that were measured:
@@ -159,4 +162,23 @@ Protium schema:
 ```bash
 protium infer-schema data.csv --out data.schema.json
 python3 scripts/csv_to_avro.py data.csv data.schema.json <output prefix> ','
+```
+
+## `smoke-test.sh`
+
+Converts a table, verifies the file, asks it with SQL, and converts it back to the same CSV. Every
+program of a release has passed this on its system:
+
+```bash
+scripts/smoke-test.sh target/release/protium
+```
+
+## `pack_release.py`
+
+Packs `target/release/protium` with the README and all licenses, also those of the dependencies.
+[release.yml](../.github/workflows/release.yml) uses it. The argument is the name that Rust has for
+the system:
+
+```bash
+python3 scripts/pack_release.py x86_64-unknown-linux-gnu      # target/protium-….tar.gz
 ```

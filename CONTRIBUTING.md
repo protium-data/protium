@@ -26,7 +26,7 @@ cargo build --features cli,datafusion       # the program is target/debug/protiu
 | `tests/`, `benches/`, `examples/` | Tests, benchmarks, examples |
 | `python/`, `duckdb/` | The Python package and the DuckDB extension, each a crate of its own |
 | `data/` | Two small tables of real measurements for tests |
-| `scripts/` | Downloads and comparisons with other formats |
+| `scripts/` | Downloads, comparisons with other formats, and releases |
 | `docs/` | The documents |
 | `fuzz/` | [Programs that try random inputs](#fuzzing) |
 | `website/` | The [web page](https://protium-data.github.io/protium/): the first page, and `docs/` as a book. `python3 website/build.py` builds it |
@@ -203,6 +203,30 @@ These print tables, and also write them into `target/`:
 ```bash
 cargo bench --all-features --bench compression_report
 ```
+
+## Make a release
+
+[release.yml](.github/workflows/release.yml) builds the program for Linux and macOS, each on x86-64
+and ARM, and tests it there:
+
+1. Start the workflow by hand on GitHub. This is a trial, in which only the page of the run gets the
+   archives. A pull request that changes the workflow or its scripts does the same.
+2. Set the version in `Cargo.toml`, `Cargo.lock` and the changelog. For the first release with
+   archives, also show the hidden texts about them in `README.md` and `docs/CLI.md`.
+3. Push the tag, which starts the workflow again:
+
+   ```bash
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+4. Now the page of the [releases](https://github.com/protium-data/protium/releases) has a draft
+   with all archives, which only those see who can write to the repository. Read it, and publish it.
+   If the workflow ran more than once for a tag, delete the older drafts.
+5. `cargo publish` brings the library to crates.io. This is the last step, because `cargo binstall`
+   looks there for the newest version, and then for its archives.
+
+[python/PACKAGING.md](python/PACKAGING.md) says how the Python package gets to PyPI.
 
 ## Pull requests
 
