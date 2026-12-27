@@ -4,8 +4,13 @@ Write code that lets a reader tell which values a column holds, which rows a fun
 what happens if the input is wrong. Apply this guide to code you touch. Keep unrelated cleanup
 in a separate change.
 
-The [contributing guide](CONTRIBUTING.md#rules-for-the-code) covers correctness, compatibility
-and the checks to run. [FORMAT.md](docs/FORMAT.md) defines the bytes on disk.
+For Rust, follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html).
+Its library API rules apply to the Protium library. For the CLI they are recommendations.
+Skip rules specific to other projects such as Chromium.
+
+The rules here and in [CONTRIBUTING.md](CONTRIBUTING.md#rules-for-the-code) take precedence.
+In particular, keep `unsafe` out of `src/`. Outside tests, `src/` also forbids `unwrap`,
+`expect` and `panic!`. [FORMAT.md](docs/FORMAT.md) defines the bytes on disk.
 
 ## Formatting and names
 
@@ -22,10 +27,28 @@ and the checks to run. [FORMAT.md](docs/FORMAT.md) defines the bytes on disk.
 - In Python, use four spaces and `snake_case` for functions and variables. Keep the names of
   public arguments consistent across the binding, its docstrings and the examples.
 
+## The core data model
+
+Keep input parsing in `crate::schema`. The model in `crate::core::schema` must work without
+Arrow, SQL, the CLI or the bindings.
+
+| Type or operation | Responsibility |
+|---|---|
+| `Schema` | Describe the ordered columns and check their names and groups. |
+| `ColumnSpec` and `FieldSpec` | Record names, logical types and encodings. |
+| `LogicalType` | Define what values mean, including decimal scale, time unit and time zone. |
+| `LogicalColumn` | Hold values and check them against the type, including offsets, nulls and child lengths. |
+| Physical layout | Define the order of leaves and use it to split and rebuild a column. |
+| Pipeline construction | Resolve the declared encodings into coders for each leaf. |
+| Optimization | Measure candidate encodings and choose among them. |
+
+Group code that must change together. For example, keep both directions of a physical layout
+in the same module. Keep slicing and pipeline construction in separate modules. Methods on the
+same type can live in separate `impl` blocks. Use the parent module for declarations and
+re-exports.
+
 ## Functions and modules
 
-- Put a rule where the information needed to check it is available. For example, compare decimal
-  scales while both types are known. A buffer of integers alone cannot tell you the scale.
 - Keep file layout, decoding and the meaning of statistics in the library. Keep query planning
   and DataFusion types in the SQL integration. The CLI handles arguments, paths and messages.
 - Group imports from the standard library, dependencies and this crate in that order. Keep
@@ -38,6 +61,16 @@ and the checks to run. [FORMAT.md](docs/FORMAT.md) defines the bytes on disk.
   Explain a large copy in a frequently used path and [measure it](docs/BENCHMARKS.md).
 
 ## Errors and conversions
+
+Separate input parsing, type selection and value conversion. For example, let the CSV reader
+parse a timestamp and the CLI choose a wider type. Put the check for an exact conversion in
+the library. Before adding a conversion, look for the same rule in other callers. Reuse it or
+move it into a shared library function. Keep format-specific checks in the adapter.
+
+Pass both logical types when the meaning of a value can change. For example, the integer
+`123` means `1.23` at scale 2 and `12.3` at scale 1. A buffer of integers cannot tell you
+its scale. Use `reshape_to_schema_type` only for changes that preserve the values, such as
+dictionary encoding.
 
 - Follow the [error and safety rules](CONTRIBUTING.md#rules-for-the-code). Use `?` to pass an
   error up. Add the column or field where its name is known, and the file where it is opened.
@@ -70,6 +103,12 @@ test or upstream issue that tells us when we can remove it.
 
 ## What to check in review
 
+- Which module owns the new rule? Would a change to an input format now require a change to
+  the core model? Could the next caller reuse the rule without depending on the CLI or SQL?
+- If two callers promise the same conversion, test the same boundary cases through both.
+  For example, an exact conversion to milliseconds accepts 1,000 microseconds and rejects 1,001.
+- Does the change add a full scan, a copy of a column or a round trip through text? Check why
+  it is needed and [measure the cost](docs/BENCHMARKS.md) on real data.
 - Does a [regression test](CONTRIBUTING.md#tests) fail without the fix? Name it after the
   behavior, for example `widening_f32_preserves_the_value`.
 - For a conversion, compare the result with the original input, including nulls and type

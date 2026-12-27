@@ -147,8 +147,10 @@ command that they come from; [the benchmark guide](docs/BENCHMARKS.md) has the r
 
 ## Rules for the code
 
-Read the [coding style guide](STYLE.md) for naming, module boundaries, errors and examples of
-what to check in a review. The following rules apply to every change.
+We follow the Google Rust Style Guide. See [STYLE.md](STYLE.md) for the rules that take
+precedence here, [the core data model](STYLE.md#the-core-data-model) and
+[what to check in review](STYLE.md#what-to-check-in-review). The following rules apply to
+every change.
 
 - **No `unwrap`, `expect` or `panic!` in `src/`**, apart from tests. Return a `ProtiumError` that
   names the column. There is also no `unsafe` code in `src/`.
