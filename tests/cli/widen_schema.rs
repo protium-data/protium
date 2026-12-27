@@ -298,6 +298,27 @@ fn other_fields_keep_their_types() {
         "{message}"
     );
     assert!(!message.contains("a.t"), "{message}");
+
+    // Objects that are all empty fit any map.
+    let map = LogicalType::Map {
+        key: Box::new(LogicalType::Utf8),
+        value: Box::new(primitive(DataType::I64)),
+    };
+    let fields = vec![
+        field("m", map.clone()),
+        field("x", primitive(DataType::I64)),
+    ];
+    let lt = LogicalType::Struct { fields };
+    let json = Schema::new(vec![ColumnSpec::new("a", lt, vec![])]).to_json();
+    std::fs::write(dir.path().join("s.json"), json.unwrap()).unwrap();
+    write(&dir, "d.json", "{\"a\":{\"m\":{},\"x\":0.5}}\n");
+    let args = ["convert", "d.json", "-o", "x.protium", "--schema", "s.json"];
+    let message = ok(&dir, &args);
+    assert!(!message.contains("a.m"), "{message}");
+    let stored = self::schema(&dir.path().join("x.protium"));
+    let fields = vec![field("m", map), field("x", primitive(DataType::F64))];
+    let want = LogicalType::Struct { fields };
+    assert_eq!(stored.columns[0].logical_type, want);
     ok(&dir, &["convert", "x.protium", "-o", "back.json"]);
     assert_eq!(read(&dir, "back.json"), read(&dir, "d.json"));
 }
@@ -604,7 +625,9 @@ fn decimals_have_at_most_the_digits_of_their_type() {
         // An identifier, as in columns of integers.
         (decimal(5, 2), "\"007\"", None),
         (decimal(5, 2), "\"+5\"", None),
-        (decimal(5, 2), "\" 5\"", None),
+        // Spaces are not a part of it, as in columns of dates.
+        (decimal(5, 2), "\" 5\"", Some("5.00")),
+        (decimal(5, 2), "\"1.50 \"", Some("1.50")),
         // The same number as 0.
         (decimal(5, 2), "-0", Some("0.00")),
     ];

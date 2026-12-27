@@ -42,6 +42,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `ProtiumReader::compute_stripe_column_stats` for files that were written without statistics,
   and `MinMaxValue::total_cmp`.
 - `ProtiumReader::verify_column`, which reads everything that a file has about a column.
+- `LogicalColumn::validate`, which tells whether a file can have the column.
 - `LogicalColumn::empty` and `ColumnData::empty`: columns of any type without rows.
 - `Catalog::open_existing`, which does not create the directory.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
@@ -108,8 +109,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   of the values. They write all of them, and an export to Avro, which cannot, is an error.
 - `protium slice` emptied its output before it read the input. If both were the same file, the
   data was lost, and a wrong column name left an empty file. The output is replaced only when
-  the new one is complete, as `convert` does it. The message at the end goes to stderr, so
-  `-o /dev/stdout` gives a file that can be read.
+  the new one is complete, as `convert` does it, so its folder must allow new files. The
+  message at the end goes to stderr, so `-o /dev/stdout` gives a file that can be read.
 - `protium convert` replaced a write-protected output, which is an error now. If the output
   was a symbolic link to a file that does not exist yet, the link was replaced. Now `convert`
   and `slice` create that file.
@@ -156,6 +157,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   1234567.25 with 5 digits. These do not fit now: the column gets a decimal type with more
   digits and a warning, or it is an error with `--strict-schema`. The same is true for texts
   such as `007` and `+5`, which decimals changed to 7 and 5. Columns of integers never did.
+- Avro and Parquet files can have decimals with more digits than they declare. `convert` gives
+  such a column a decimal type with more digits, also without `--schema`, and a warning.
 - `convert --schema` rounded whole numbers in the decimal columns of Parquet and Avro files if
   the schema has a float for them: 9007199254740993 became 9007199254740992. These do not fit
   now, like those in columns of integers.
@@ -201,7 +204,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   columns, and said OK if they were damaged. Queries use them to skip rows.
 - `protium sql` uses the name of a file as the table name as it is. `Events.protium` was only
   found as `events`, and `cdr.sGWRecord.protium`, as `convert --split` writes it, not at all.
-  Two files with the same table name are an error that names both.
+  The names in `name=path` are used as they are too, and can have quotes as in a query. Two
+  files with the same table name are an error that names both.
 - `protium sql` opens files whose path has a `=`, such as `date=2026-01-01/part.protium`.
 - `protium sql` printed the text of an error up to three times in one line, and so did other
   commands for some errors.
@@ -230,7 +234,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Python: when `write_table` or `write_protium` failed, for example because the disk was full,
   the file that was there before was lost. Now it is replaced only when the new one is
   complete, so other programs never read half a file either. The directory must allow new
-  files for that.
+  files for that, and programs that have the old file open keep it. An empty file is written
+  to directly, such as the one of `tempfile.NamedTemporaryFile`.
 - Python: `read_protium` returned the columns in a random order. It is the order of the file.
 - Python: a path had to be a `str`. `pathlib.Path` and other `os.PathLike` objects work too.
 - Python and DuckDB: for a file that has its schema in a catalog, the error asked for a "schema

@@ -39,6 +39,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::BufReader;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -152,10 +153,10 @@ pub fn detect_format(path: &Path) -> anyhow::Result<Format> {
     }
 }
 
-/// Whether `input` can be read only once: a pipe, or what the shell gives a program below
-/// `/dev`. On macOS, everybody who opens `/dev/stdin` gets the same position in the file.
+/// Whether `input` can be read only once, like a pipe. On macOS, everybody who opens
+/// `/dev/stdin` gets the same position in the file, also if it is an ordinary one.
 pub fn reads_once(input: &Path) -> bool {
-    let of_shell = |path: &Path| path.starts_with("/dev") && !path.starts_with("/dev/shm");
+    let of_shell = |path: &Path| cfg!(target_os = "macos") && path.starts_with("/dev");
     let special = std::fs::metadata(input).is_ok_and(|m| !m.is_file() && !m.is_dir());
     special || of_shell(input) || input.canonicalize().is_ok_and(|path| of_shell(&path))
 }
@@ -341,7 +342,7 @@ pub struct RawChunk {
 pub enum Values {
     /// Text, and the texts that mean null.
     Text(StringColumn, Rc<[String]>),
-    Json(Vec<serde_json::Value>),
+    Json(JsonColumn),
     Typed(LogicalType, LogicalColumn),
     /// The input does not have the column. It has this many rows.
     Missing(usize),
@@ -357,8 +358,13 @@ impl Values {
     pub fn read(&self, lt: &LogicalType) -> anyhow::Result<LogicalColumn> {
         match self {
             Self::Text(values, nulls) => strings_to_logical_column(values, lt, nulls),
-            Self::Json(values) => json_values_to_logical_column(values, lt),
-            Self::Typed(from, column) => convert_column(column.clone(), from, lt),
+            Self::Json(values) => json_refs_to_logical_column(&values.rows(), lt),
+            Self::Typed(from, column) => {
+                let column = convert_column(column.clone(), from, lt)?;
+                // A file can have decimals with more digits than their type allows.
+                column.validate(lt)?;
+                Ok(column)
+            }
             Self::Missing(rows) => missing_column(*rows, lt),
         }
     }
@@ -377,7 +383,7 @@ impl Values {
     fn rows(&self) -> usize {
         match self {
             Self::Text(values, _) => values.len(),
-            Self::Json(values) => values.len(),
+            Self::Json(values) => values.present.len(),
             Self::Typed(_, column) => column.row_count(),
             Self::Missing(rows) => *rows,
         }
@@ -387,7 +393,7 @@ impl Values {
         let range = start..start + rows;
         Some(match self {
             Self::Text(values, nulls) => Self::Text(values.slice(range)?, Rc::clone(nulls)),
-            Self::Json(values) => Self::Json(values.get(range)?.to_vec()),
+            Self::Json(values) => Self::Json(values.slice(range)?),
             Self::Typed(lt, column) => Self::Typed(lt.clone(), column.slice(start, rows).ok()?),
             Self::Missing(_) => Self::Missing(rows),
         })
@@ -415,7 +421,7 @@ impl Values {
         }
         let text = match value {
             Self::Text(values, _) => values.get(0).map(|v| format!("{v:?}")),
-            Self::Json(values) => values.first().map(ToString::to_string),
+            Self::Json(values) => values.rows().first().map(ToString::to_string),
             Self::Typed(from, column) => as_text(&column, &from).or_else(|| as_json(column, from)),
             Self::Missing(_) => None,
         };
@@ -425,6 +431,46 @@ impl Values {
             text.push('…');
         }
         Some(format!("row {} has {text}", first_row + start + 1))
+    }
+}
+
+/// The values that JSON objects have for a column. Objects without it, or with null, need only
+/// a flag.
+#[derive(Clone, Default)]
+pub struct JsonColumn {
+    present: Vec<bool>,
+    values: Vec<serde_json::Value>,
+}
+
+impl JsonColumn {
+    /// Set the value of a row after those that have one.
+    fn set(&mut self, row: usize, value: serde_json::Value) {
+        if !value.is_null() {
+            self.present.resize(row, false);
+            self.present.push(true);
+            self.values.push(value);
+        }
+    }
+
+    /// The values of all rows.
+    fn rows(&self) -> Vec<&serde_json::Value> {
+        let mut values = self.values.iter();
+        let rows = self.present.iter().map(|&present| match present {
+            true => values.next().unwrap_or(&serde_json::Value::Null),
+            false => &serde_json::Value::Null,
+        });
+        rows.collect()
+    }
+
+    fn slice(&self, rows: Range<usize>) -> Option<Self> {
+        let count = |flags: &[bool]| flags.iter().filter(|&&present| present).count();
+        let start = count(self.present.get(..rows.start)?);
+        let present = self.present.get(rows)?;
+        let values = self.values.get(start..start + count(present))?;
+        Some(Self {
+            present: present.to_vec(),
+            values: values.to_vec(),
+        })
     }
 }
 
@@ -984,25 +1030,26 @@ fn read_json_chunks(
     chunk_rows: usize,
     on_chunk: &mut dyn FnMut(RawChunk) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<String>> {
-    use serde_json::Value;
-
     let file = std::fs::File::open(path)
         .with_context(|| format!("opening JSON file '{}'", path.display()))?;
 
     let names = schema.columns.iter().map(|spec| spec.name.as_str());
     let places: HashMap<&str, usize> = names.zip(0..).collect();
-    let empty = || vec![Vec::new(); places.len()];
-    let mut raw: Vec<Vec<Value>> = empty();
+    let empty = || vec![JsonColumn::default(); places.len()];
+    let mut raw = empty();
     let mut rows = 0;
     let mut first_row = 0;
     let mut left_out = BTreeSet::new();
-    let mut emit = |raw: Vec<Vec<Value>>, first_row| {
+    let mut emit = |mut raw: Vec<JsonColumn>, first_row, rows| {
+        for column in &mut raw {
+            // The last objects may not have it.
+            column.present.resize(rows, false);
+        }
         let columns = raw.into_iter().map(Values::Json).collect();
         on_chunk(RawChunk { first_row, columns })
     };
 
     for_each_record(BufReader::new(file), Some(schema), usize::MAX, |record| {
-        rows += 1;
         for (i, (name, value)) in record.into_iter().enumerate() {
             // Most records have their fields in the order of the columns.
             let place = match schema.columns.get(i) {
@@ -1017,14 +1064,11 @@ fn read_json_chunks(
             };
             let lt = &schema.columns[place].logical_type;
             json_fields_left_out(&value, lt, &name, &mut left_out);
-            raw[place].push(value);
+            raw[place].set(rows, value);
         }
-        for values in &mut raw {
-            // The record may not have the field.
-            values.resize(rows, Value::Null);
-        }
+        rows += 1;
         if rows == chunk_rows {
-            emit(std::mem::replace(&mut raw, empty()), first_row)?;
+            emit(std::mem::replace(&mut raw, empty()), first_row, rows)?;
             first_row += rows;
             rows = 0;
         }
@@ -1033,7 +1077,7 @@ fn read_json_chunks(
     // Flush the final partial chunk (or, for zero-row files, emit one empty
     // chunk so that load_data_for_fmt always receives at least one LoadedData).
     if rows > 0 || first_row == 0 {
-        emit(raw, first_row)?;
+        emit(raw, first_row, rows)?;
     }
     Ok(left_out.into_iter().collect())
 }
@@ -1959,6 +2003,7 @@ fn parse_decimal128_str(s: &str, precision: u8, scale: u8) -> Option<i128> {
 
 /// Like [`parse_decimal128_str`], for 256 bits.
 fn parse_decimal256_str(s: &str, precision: u8, scale: u8) -> Option<I256> {
+    let s = s.trim();
     let unsigned = s.strip_prefix('-').unwrap_or(s);
     if is_integer(unsigned) && !is_canonical(unsigned) {
         return None;
@@ -2136,6 +2181,26 @@ mod text_tests {
     use super::*;
 
     #[test]
+    fn json_columns_keep_the_rows_of_their_values() {
+        let mut column = JsonColumn::default();
+        let rows = [None, Some(1), None, None, Some(4), Some(5), None];
+        for (row, value) in rows.iter().enumerate() {
+            column.set(row, (*value).into());
+        }
+        // The last row has no value and is not known yet.
+        assert_eq!(column.present.len(), 6);
+        column.present.resize(rows.len(), false);
+        for start in 0..=rows.len() {
+            for end in start..=rows.len() {
+                let part = column.slice(start..end).unwrap();
+                let got: Vec<_> = part.rows().iter().map(|value| value.as_i64()).collect();
+                assert_eq!(got, rows[start..end], "{start}..{end}");
+            }
+        }
+        assert!(column.slice(3..8).is_none());
+    }
+
+    #[test]
     fn decimals_are_read_at_their_scale() {
         for (text, scale, want) in [
             ("12.34", 2, Some(1234)),
@@ -2200,8 +2265,9 @@ mod text_tests {
             ("00", None),
             ("-00", None),
             ("+7", None),
-            (" 7", None),
-            ("7.5 ", None),
+            (" 7", Some(700)),
+            ("7.5 ", Some(750)),
+            ("7 .5", None),
             ("1e 2", None),
         ] {
             assert_eq!(parse_decimal128_str(text, 5, 2), want, "{text:?}");

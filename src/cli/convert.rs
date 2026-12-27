@@ -387,15 +387,22 @@ fn import_to_protium(opts: ConvertOptions<'_>, from_fmt: Fmt) -> anyhow::Result<
         })?;
         Ok(left_out)
     };
-    // The types of BER records come from their ASN.1 modules, not from a sample.
-    let may_widen = schema_path.is_some() && !strict_schema && from_fmt != Fmt::Ber;
+    let replaceable = Output::new(output).replaceable();
+    let may_widen = !strict_schema
+        && match from_fmt {
+            // The types come from the ASN.1 modules, not from a sample.
+            Fmt::Ber => false,
+            // Decimals can have more digits than the file declares.
+            Fmt::Avro | Fmt::Parquet => schema_path.is_some() || replaceable,
+            _ => schema_path.is_some(),
+        };
     // To find other types, the input is read again.
     let can_widen = may_widen && !super::loader::reads_once(input);
     let widen = || {
         super::widen::widen(input, loader_fmt, &load_opts, &schema)
             .with_context(|| format!("loading data from '{}'", input.display()))
     };
-    let left_out = if can_widen && !Output::new(output).replaceable() {
+    let left_out = if can_widen && !replaceable {
         // What is written to a pipe cannot be taken back.
         import(&widen()?.unwrap_or(schema.clone()))?
     } else {
@@ -534,8 +541,14 @@ impl Output {
         if let Ok(existing) = std::fs::metadata(&self.target) {
             std::fs::set_permissions(temporary, existing.permissions())?;
         }
-        std::fs::rename(temporary, &self.target)
-            .with_context(|| format!("creating output file '{}'", self.path.display()))?;
+        let moved = match std::fs::rename(temporary, &self.target) {
+            // The file is mounted there, as containers do it. Only its content can change.
+            Err(e) if e.kind() == ErrorKind::ResourceBusy => {
+                std::fs::copy(temporary, &self.target).and_then(|_| std::fs::remove_file(temporary))
+            }
+            result => result,
+        };
+        moved.with_context(|| format!("creating output file '{}'", self.path.display()))?;
         self.temporary = None;
         Ok(())
     }

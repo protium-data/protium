@@ -189,6 +189,41 @@ fn pipes_that_have_to_be_read_twice_are_an_error() {
     }
 }
 
+/// On Linux, everybody who opens `/dev/stdin` reads an ordinary file from its start.
+#[test]
+fn files_as_standard_input_can_be_read_twice_on_linux() {
+    let dir = inputs();
+    for args in ["convert d.csv -o d.protium", "convert d.protium -o d.avro"] {
+        protium(&dir, args).assert().success();
+    }
+    for (input, args) in [
+        ("d.csv", "--from csv"),
+        ("d.csv", "--from csv --optimize"),
+        ("lines.json", "--from json"),
+        ("d.avro", "--from avro"),
+        ("d.ber", "--from ber --asn1 m.asn --type R --optimize"),
+    ] {
+        let convert = |input| format!("convert {input} -o o.protium {args}");
+        protium(&dir, &convert(input)).assert().success();
+        let expected = fs::read(dir.path().join("o.protium")).unwrap();
+        let command = protium(&dir, &convert("/dev/stdin"));
+        let result = std::process::Command::new(command.get_program())
+            .args(command.get_args())
+            .current_dir(&dir)
+            .stdin(File::open(dir.path().join(input)).unwrap())
+            .output()
+            .unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        if cfg!(target_os = "macos") {
+            assert!(error.contains("can be read only once"), "{args}: {error}");
+        } else {
+            assert!(result.status.success(), "{args}: {error}");
+            let got = fs::read(dir.path().join("o.protium")).unwrap();
+            assert!(got == expected, "{args}");
+        }
+    }
+}
+
 /// To change the types of a schema, the values are read again.
 #[test]
 fn values_from_pipes_must_fit_the_schema() {

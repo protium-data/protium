@@ -57,11 +57,19 @@ pub fn widen(
         }
         match of_input.map(|c| &c.logical_type) {
             Some(lt) if !only_nulls[i] => {
+                let mut types = Vec::new();
                 if let Some(decimal) = longest_decimal(&spec.logical_type, lt) {
-                    better.push((i, vec![decimal]));
+                    types.push(decimal);
                 } else if !is_flat(lt) {
-                    let types = [true, false].map(|trust| merge(&spec.logical_type, lt, trust));
-                    better.push((i, types.to_vec()));
+                    types.extend([true, false].map(|trust| merge(&spec.logical_type, lt, trust)));
+                }
+                // Some files have decimals with more digits than they declare.
+                let longest = with_longest_decimals(lt);
+                if longest != *lt {
+                    types.extend([lt.clone(), longest]);
+                }
+                if !types.is_empty() {
+                    better.push((i, types));
                 }
                 spec.logical_type = lt.clone();
                 spec.encodings = default_encodings(lt);
@@ -158,6 +166,54 @@ fn longest_decimal(declared: &LogicalType, found: &LogicalType) -> Option<Logica
     }
 }
 
+/// `lt` with room for as many digits as possible in all of its decimals.
+fn with_longest_decimals(lt: &LogicalType) -> LogicalType {
+    use LogicalType as T;
+    let inside = |lt: &T| Box::new(with_longest_decimals(lt));
+    match lt {
+        T::Decimal128 { scale, .. } => T::Decimal128 {
+            precision: 38,
+            scale: *scale,
+        },
+        T::Decimal256 { scale, .. } => T::Decimal256 {
+            precision: 76,
+            scale: *scale,
+        },
+        T::Nullable { inner } => T::Nullable {
+            inner: inside(inner),
+        },
+        T::Dictionary { inner } => T::Dictionary {
+            inner: inside(inner),
+        },
+        T::List { inner } => T::List {
+            inner: inside(inner),
+        },
+        T::Map { key, value } => T::Map {
+            key: inside(key),
+            value: inside(value),
+        },
+        T::Struct { fields } => {
+            let fields = fields.iter().map(|field| {
+                let lt = with_longest_decimals(&field.logical_type);
+                let encodings = default_encodings(&lt);
+                FieldSpec::new(field.name.clone(), lt, encodings)
+            });
+            T::Struct {
+                fields: fields.collect(),
+            }
+        }
+        T::Union { variants } => {
+            let variants = variants.iter();
+            T::Union {
+                variants: variants
+                    .map(|(name, lt)| (name.clone(), with_longest_decimals(lt)))
+                    .collect(),
+            }
+        }
+        lt => lt.clone(),
+    }
+}
+
 /// Describe how `to` differs from `from`.
 pub fn changed_types(from: &LogicalType, to: &LogicalType, path: &str, changes: &mut Vec<String>) {
     use LogicalType as T;
@@ -218,6 +274,8 @@ fn merge(declared: &LogicalType, found: &LogicalType, trust: bool) -> LogicalTyp
         (T::List { inner: a }, T::List { inner: b }) => T::List {
             inner: merged(a, b),
         },
+        // The type of objects that are all empty. They fit any map.
+        (T::Map { .. }, T::Map { value, .. }) if trust && **value == T::Utf8 => declared.clone(),
         (T::Map { key, value: a }, T::Map { value: b, .. }) => T::Map {
             key: key.clone(),
             value: merged(a, b),

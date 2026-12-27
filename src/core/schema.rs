@@ -1899,9 +1899,9 @@ impl LogicalColumn {
         self.check_with(lt, false)
     }
 
-    /// Like [`check`](Self::check), but also fail if a decimal has more digits than `lt`
-    /// allows.
-    pub(crate) fn check_all(&self, lt: &LogicalType) -> Result<()> {
+    /// Fail if [`ProtiumWriter::write_column`](crate::ProtiumWriter::write_column) would refuse
+    /// this for a column of type `lt`, for example because a decimal has too many digits.
+    pub fn validate(&self, lt: &LogicalType) -> Result<()> {
         self.check_with(lt, true)
     }
 

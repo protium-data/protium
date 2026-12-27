@@ -600,6 +600,71 @@ fn decimals_with_too_many_bits_for_their_type_are_an_error() {
     }
 }
 
+/// Not every program checks what it writes.
+#[test]
+fn decimals_with_more_digits_than_their_type_get_a_longer_one() {
+    let decimal = r#"{"type": "bytes", "logicalType": "decimal", "precision": 5, "scale": 2}"#;
+    let schema = format!(
+        r#"{{"type": "record", "name": "Row", "fields": [
+            {{"name": "id", "type": "long"}},
+            {{"name": "v", "type": {decimal}}},
+            {{"name": "list", "type": {{"type": "array", "items": ["null", {decimal}]}}}}]}}"#
+    );
+    let schema = apache_avro::Schema::parse_str(&schema).unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mut writer = apache_avro::Writer::new(&schema, fs::File::create(path("in.avro")).unwrap());
+    let bytes = |value: i64| AV::Decimal(value.to_be_bytes().into());
+    for (id, value) in [(1, 99_999), (2, 12_345_678)] {
+        let row = vec![
+            ("id".to_owned(), AV::Long(id)),
+            ("v".to_owned(), bytes(value)),
+            (
+                "list".to_owned(),
+                AV::Array(vec![null(0), some(1, bytes(-value))]),
+            ),
+        ];
+        writer.append(AV::Record(row)).unwrap();
+    }
+    writer.flush().unwrap();
+
+    let run = |args: &str| {
+        let mut command = protium_cmd();
+        command.current_dir(&dir).args(args.split(' ')).assert()
+    };
+    run("infer-schema in.avro --out s.json").success();
+    let rows = concat!(
+        r#"{"id":1,"v":"999.99","list":[null,"-999.99"]}"#,
+        "\n",
+        r#"{"id":2,"v":"123456.78","list":[null,"-123456.78"]}"#,
+        "\n"
+    );
+    for options in ["", " --optimize", " --schema s.json"] {
+        run(&format!("convert in.avro -o o.protium{options}"))
+            .success()
+            .stderr(
+                predicates::str::contains(
+                    "'v' is stored as Decimal128(38,2) instead of Decimal128(5,2): \
+                     row 2 has 123456.78",
+                )
+                .and(predicates::str::contains("'list' is stored as"))
+                .and(predicates::str::contains("'id'").not()),
+            );
+        convert(&path("o.protium"), &path("o.json"));
+        assert_eq!(
+            fs::read_to_string(path("o.json")).unwrap(),
+            rows,
+            "{options}"
+        );
+    }
+    run("convert in.avro -o strict.protium --schema s.json --strict-schema")
+        .failure()
+        .stderr(predicates::str::contains(
+            "'v': 123456.78 has more than 5 digits",
+        ));
+    assert!(!path("strict.protium").exists());
+}
+
 #[test]
 fn json_fields_with_nulls_numbers_and_texts_can_become_avro() {
     let dir = TempDir::new().unwrap();
