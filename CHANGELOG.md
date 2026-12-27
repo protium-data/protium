@@ -52,6 +52,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   [`docs/LIBRARY.md`](docs/LIBRARY.md) the library. The help of the program is easier to read.
 
 ### Added
+- `ColumnData::cast_exact` checks numeric conversions and `TimeUnit::convert_exact` checks time
+  units. CSV and JSON readers can use `schema::text::parse_column` for flat columns.
 - Readers can select disjoint row ranges in a stripe and check a list of values against
   the equality filters of a column across all stripes.
 - Releases have the program for Linux and macOS, on x86-64 and ARM, so nobody needs Rust to use it.
@@ -79,6 +81,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   benchmarks. They are in the repository, not in the package.
 
 ### Fixed
+- `convert --schema` accepts the smallest signed 64-bit integer as a double. It rejects
+  integers that would change value even when the float prints with the same digits.
 - Arrow imports check time zones and the order and names of struct fields and union variants.
 - JSON input keeps the text of numbers too small for a float instead of storing zero.
 - The CLI keeps the exact values of typed floats and rejects changes of time zone

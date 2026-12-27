@@ -50,6 +50,7 @@ use crate::{
 use super::columns_in_order;
 use super::encodings::default_encodings;
 use super::row_view::{JsonValue, PresenceIndex, RowView};
+use super::text::number::{is_canonical, is_in_range, is_integer};
 use super::text::{hex_encode, is_uuid};
 
 // ---------------------------------------------------------------------------
@@ -288,35 +289,6 @@ impl ColState {
 
 /// Integers up to here have an exact `f64`.
 const MAX_EXACT_F64: u64 = 1 << 53;
-
-/// Whether `value` is only digits, after an optional sign.
-fn is_integer(value: &str) -> bool {
-    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Whether an integer is written the way that numbers are printed.
-fn is_canonical(integer: &str) -> bool {
-    let digits = integer.strip_prefix('-').unwrap_or(integer);
-    integer == "0" || !digits.starts_with(['0', '+'])
-}
-
-/// Whether `float` is the number in `text`, apart from its last digits. It is not if the
-/// number is so large that the float is infinite, or so small that the float is 0.
-// Public only for the program, which is a crate of its own.
-#[doc(hidden)]
-#[inline]
-pub fn is_in_range(text: &str, float: f64) -> bool {
-    let has = |digits: std::ops::RangeInclusive<u8>| {
-        let mut number = text.bytes().take_while(|c| !matches!(c, b'e' | b'E'));
-        number.any(|c| digits.contains(&c))
-    };
-    match float {
-        f64::INFINITY | f64::NEG_INFINITY => !has(b'0'..=b'9'),
-        0.0 => !has(b'1'..=b'9'),
-        _ => true,
-    }
-}
 
 /// Infers one [`Schema`] for the rows of several CSV files.
 ///
