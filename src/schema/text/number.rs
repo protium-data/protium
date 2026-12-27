@@ -52,6 +52,24 @@ fn is_exact(text: &str, value: f64, printed: Option<&dyn Fn() -> String>) -> boo
     exact == Ok(value) || value.is_nan() || printed().parse() == exact
 }
 
+/// Keep the shortest representation unless the integer parser would reject it.
+/// For example, 2^63 as an f64 prints as 9223372036854776000. The decimal point
+/// tells the reader to interpret those digits as a floating-point literal.
+#[cfg(feature = "schema-csv")]
+pub(in crate::schema) fn csv_float<T: Copy + Into<f64> + std::fmt::Display>(value: &T) -> String {
+    let mut text = value.to_string();
+    let number = (*value).into();
+    // Below 2^24, even f32 can represent every integer. The f16 range is smaller.
+    if text == "-0"
+        || (number.abs() >= f64::from(1u32 << f32::MANTISSA_DIGITS)
+            && is_integer(&text)
+            && !is_exact(&text, number, None))
+    {
+        text.push_str(".0");
+    }
+    text
+}
+
 /// Parse a slice of string values into a [`ColumnData`] of the requested type. Values
 /// that the type would change are an error.
 pub(super) fn parse_primitive_vec(values: &StringColumn, dt: DataType) -> Result<ColumnData> {
