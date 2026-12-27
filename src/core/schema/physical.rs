@@ -95,11 +95,10 @@ impl LogicalColumn {
                 .ok_or_else(|| schema_error("internal: missing physical column part"))
         }
 
-        let fields = lt.physical_fields();
-        if parts.len() != fields.len() {
+        let expected = lt.physical_field_count();
+        if parts.len() != expected {
             return Err(schema_error(&format!(
-                "expected {} physical parts for {lt:?}, got {}",
-                fields.len(),
+                "expected {expected} physical parts for {lt:?}, got {}",
                 parts.len()
             )));
         }
@@ -133,7 +132,7 @@ impl LogicalColumn {
                 let mut it = parts.into_iter();
                 let mut result_fields = Vec::with_capacity(spec_fields.len());
                 for spec_field in spec_fields {
-                    let leaf_count = spec_field.logical_type.physical_fields().len();
+                    let leaf_count = spec_field.logical_type.physical_field_count();
                     let field_parts: Vec<ColumnData> = it.by_ref().take(leaf_count).collect();
                     if field_parts.len() != leaf_count {
                         return Err(schema_error(&format!(
@@ -158,8 +157,6 @@ impl LogicalColumn {
             }
             LogicalType::List { inner } => {
                 let mut it = parts.into_iter();
-                // ok_or_else instead of unwrap since parts.len() was only checked against
-                // physical_fields().len(), and we need to be safe if inner is empty.
                 let lengths = expect_u32(
                     it.next()
                         .ok_or_else(|| schema_error("List lengths missing"))?,
@@ -188,7 +185,7 @@ impl LogicalColumn {
                 )?;
                 let offsets = offsets(&lengths, row_count)?;
                 let entry_count = offsets.last().copied().unwrap_or(0) as usize;
-                let key_leaf_count = key.physical_fields().len();
+                let key_leaf_count = key.physical_field_count();
                 let key_parts: Vec<ColumnData> = it.by_ref().take(key_leaf_count).collect();
                 if key_parts.len() != key_leaf_count {
                     return Err(schema_error("insufficient parts for Map keys"));
@@ -255,7 +252,7 @@ impl LogicalColumn {
                 let mut result_variants = Vec::with_capacity(n_variants);
                 for (v_idx, (v_name, v_lt)) in spec_variants.iter().enumerate() {
                     let v_count = tag_bytes.iter().filter(|&&t| t as usize == v_idx).count();
-                    let leaf_count = v_lt.physical_fields().len();
+                    let leaf_count = v_lt.physical_field_count();
                     let v_parts: Vec<ColumnData> = it.by_ref().take(leaf_count).collect();
                     if v_parts.len() != leaf_count {
                         return Err(schema_error(&format!(
@@ -369,7 +366,7 @@ impl LogicalColumn {
             }
             // --- Dictionary ---
             LogicalType::Dictionary { inner } => {
-                let inner_leaf_count = inner.physical_fields().len();
+                let inner_leaf_count = inner.physical_field_count();
                 // Last part is the indices leaf.
                 let mut it = parts.into_iter();
                 let inner_parts: Vec<ColumnData> = it.by_ref().take(inner_leaf_count).collect();
@@ -440,7 +437,7 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
         LogicalType::Nullable { .. } => Ok(parts[0].len()),
         // Struct: recurse on the first field that has leaves (all fields share row count).
         LogicalType::Struct { fields } => {
-            let leaves = |field: &FieldSpec| field.logical_type.physical_fields().len();
+            let leaves = |field: &FieldSpec| field.logical_type.physical_field_count();
             let Some(field) = fields.iter().find(|&field| leaves(field) > 0) else {
                 return Ok(0);
             };

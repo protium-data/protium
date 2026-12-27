@@ -222,7 +222,7 @@ pub(crate) fn paged_leaves(lt: &LogicalType) -> Vec<bool> {
                 visit(inner, false, out);
                 out.push(paged);
             }
-            _ => out.extend(vec![paged; lt.physical_fields().len()]),
+            _ => out.extend(std::iter::repeat_n(paged, lt.physical_field_count())),
         }
     }
     let mut out = Vec::new();
