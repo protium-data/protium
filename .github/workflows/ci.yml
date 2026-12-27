@@ -78,15 +78,26 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   oldest-rust:
-    name: Rust 1.88
+    name: Rust ${{ matrix.rust }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The version that Cargo.toml promises in `rust-version`.
+          - rust: "1.88"
+            features: cli,arrow
+          # DataFusion needs a later one.
+          - rust: "1.95"
+            features: cli,datafusion
     steps:
       - uses: actions/checkout@v4
 
-      # The version that Cargo.toml promises in `rust-version`.
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
 
-      - run: cargo check --all-features --locked
+      - run: cargo check --features ${{ matrix.features }} --locked
 
   bindings:
     name: Bindings (python + duckdb)

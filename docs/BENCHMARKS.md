@@ -39,7 +39,7 @@ steps below.
 
 | | For |
 |---|---|
-| Rust 1.88 or later | everything |
+| Rust 1.95 or later | everything |
 | Python 3.12 or later | the comparisons with other formats |
 | `curl` | the downloads |
 | `zstd` (the command) | DoNext, and the comparison with `csv.zst` |

@@ -22,7 +22,13 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   they read them, instead of loading the whole file first. For a CSV file of 455 MB,
   `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
   still loaded as a whole. In Rust, use `CsvInferrer::add_reader` and `JsonInferrer::add_reader`.
-- The CLI is half as large: 58 instead of 114 MB with SQL, and 8 MB without.
+- The CLI is smaller: 92 instead of 114 MB with SQL, and 8 MB without.
+- The crate uses Arrow 60 and DataFusion 56 instead of 55 and 47. A program that uses these
+  crates too needs the same main versions. SQL has `FILTER (WHERE …)` and `QUALIFY` now, UUIDs
+  can be written as `X'…'`, and conditions such as `cell > 9.5` can skip stripes too. `0.0` and
+  `-0.0` are equal, as in other databases. The guide lists some queries that
+  [have wrong results](docs/CLI.md#queries-with-wrong-results) in this version. SQL needs Rust 1.95
+  to compile, everything else still 1.88.
 - `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
   than Arrow allows.
 - Files with few rows are smaller: by half with 100 or 200 rows, and by 5 % with 1,000 rows (medians
@@ -48,11 +54,37 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - `LogicalColumn::validate`, which tells whether a file can have the column.
 - `LogicalColumn::empty` and `ColumnData::empty`: columns of any type without rows.
 - `Catalog::open_existing`, which does not create the directory.
+- `protium::sql::session_context`, the session of `protium sql`, which avoids errors of DataFusion
+  56. It also runs queries that DataFusion alone refuses: with `IN (SELECT count(*) …)`, with
+  several tables in a subquery that uses columns from outside, and all those for which one of its
+  optimizations fails. `protium::sql::create_logical_plan` plans the text of a query for it.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.
 
 ### Fixed
+- SQL: columns that are not unique are not taken for unique any more. After a join, a second
+  `GROUP BY` lost groups, and `count(*) OVER (ORDER BY …)` was too small. `ORDER BY n, k` did not
+  sort by `k` in some queries whose rows were in the order of `n` before.
+- SQL: after `a FULL JOIN b USING (k)` and `RIGHT JOIN`, `k` was null in the rows that only `b` has.
+  It has the value of `b` there, also in `WHERE`, where it was an error. If a subquery without a name
+  selects both `a.k` and `b.k` after a `LEFT`, `RIGHT` or `FULL JOIN`, `k` is ambiguous outside of it.
+  `-k` is ambiguous after `NATURAL JOIN`, but not after `USING (k)`.
+- SQL: `ORDER BY 2` and `ORDER BY` with a selected expression work with `GROUP BY`. Some of these
+  queries were errors, and others were not sorted.
+- SQL: clauses that had no effect, such as `PREWHERE` and `CONNECT BY`, are errors.
+- SQL: `INTERSECT ALL` and `EXCEPT ALL` did not count equal rows, and `TABLESAMPLE` read all rows.
+- SQL: `ORDER BY m` did not sort if `m` is a `max`, `min` or `count` of the last rows, such as
+  `max(x) OVER (ORDER BY ts ROWS 3 PRECEDING)`, and put nulls first if it is one of all rows so far.
+  `ORDER BY a.x, b.y` did not sort by `b.y` in some joins of two sorted subqueries. With `LIMIT`, the
+  result had the wrong rows, and `count(*) OVER ()` could count only these rows.
+- SQL: `price = 1234567.89` finds this price in a column of decimals, and `coalesce(price, 0.07)`
+  has no wrong digits. Next to decimals and texts, a number with more digits than a 64-bit float
+  has is an error. It has to be in quotes.
+- SQL: `stop - start <= INTERVAL '3 days'` does not find longer times any more.
+- SQL: `RANGE BETWEEN 7 PRECEDING AND CURRENT ROW` over dates means 7 days. It was 7 months. Over
+  times such a number is an error, because it has no unit.
+- SQL: `(x, y) IN (SELECT a.k, b.k …)` compares both columns. It found no rows.
 - Python: `write_table` with a `schema` whose units of time or decimal scales differ from those
   of the table wrote wrong values: 5 seconds became 5 milliseconds. They are converted now,
   and it is an error if that would change a value.
@@ -285,6 +317,9 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   what the optimizer had chosen. They are decoded now, as everywhere else.
 - Errors about a value in an Avro file name its row, counted from 1 and over the whole file, as for
   CSV and JSON. They counted from 0, and in every stripe or list again.
+- SQL: rows of an outer join that have no partner had the UUID of another row instead of null.
+- SQL: `x NOT IN (…)` returned rows although one of the values is null. `DISTINCT` and `INTERSECT`
+  with several columns, and `sum(DISTINCT …)` per group, did not take NaN for the same value as NaN.
 
 ## [0.1.0] - 2026-12-25
 

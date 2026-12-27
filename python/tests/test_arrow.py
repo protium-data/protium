@@ -670,6 +670,20 @@ def test_slices_of_nested_structs(tmp_path):
             assert result.schema == part.schema
 
 
+def test_values_that_no_row_has_do_not_matter(tmp_path):
+    """A list that is null can have items, and a slice comes with those of the whole table."""
+    items = pa.array([1, 2, None, None], pa.int64())
+    mask = pa.array([False, True, False])
+    item = pa.field("item", pa.int64(), nullable=False)
+    offsets = pa.array([0, 2, 3, 4], pa.int32())
+    lists = pa.ListArray.from_arrays(offsets, items, type=pa.list_(item), mask=mask)
+    path = str(tmp_path / "hidden.protium")
+    pyprotium.write_table(path, pa.table({"l": lists}).slice(0, 2))
+    assert pyprotium.read_table(path)["l"].to_pylist() == [[1, 2], None]
+    with pytest.raises(ValueError, match="null"):
+        pyprotium.write_table(path, pa.table({"l": lists}))
+
+
 def test_nested_dictionary_without_values(tmp_path):
     # The rows still have an index, which refers to nothing.
     lists = pa.array([[None], []], pa.list_(pa.dictionary(pa.uint32(), pa.string())))

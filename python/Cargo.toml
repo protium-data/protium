@@ -17,18 +17,18 @@ crate-type = ["cdylib"]
 # interop in `read_table` / `write_table`.
 protium = { path = "..", default-features = false, features = ["arrow"] }
 # PyO3 with the extension-module feature required for cdylib builds.
-# Pinned to 0.24 to match the version `arrow`'s `pyarrow` feature depends on —
+# Pinned to 0.29 to match the version `arrow`'s `pyarrow` feature depends on —
 # a single pyo3 in the tree is required for the extension-module to link.
 # `abi3-py39` builds a single stable-ABI wheel that loads on CPython >=3.9
 # (one wheel per platform instead of one per Python minor version).
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
-# numpy crate bridges PyO3 <-> ndarray <-> numpy arrays. 0.24 tracks pyo3 0.24.
-numpy = { version = "0.24", features = ["half"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py39"] }
+# numpy crate bridges PyO3 <-> ndarray <-> numpy arrays. 0.29 tracks pyo3 0.29.
+numpy = { version = "0.29", features = ["half"] }
 # arrow with the `pyarrow` feature provides the Arrow C Data Interface FFI
-# (RecordBatch / Schema / ArrayData <-> pyarrow). Pinned to the same major (55)
+# (RecordBatch / Schema / ArrayData <-> pyarrow). Pinned to the same major (60)
 # the protium crate uses so the `ArrayRef` / `RecordBatch` types are identical
 # across the FFI boundary.
-arrow = { version = "55", default-features = false, features = ["pyarrow"] }
+arrow = { version = "60.2", default-features = false, features = ["pyarrow"] }
 
 # One unit instead of 16 makes the library 13 % smaller, and reading about 6 % faster.
 [profile.release]

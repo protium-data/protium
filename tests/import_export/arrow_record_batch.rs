@@ -655,13 +655,14 @@ fn arrays_with_inner_nulls() -> Vec<(&'static str, ArrayRef)> {
             "union",
             Arc::new(
                 UnionArray::try_new(
-                    UnionFields::new(
+                    UnionFields::try_new(
                         [0, 1],
                         [
                             Field::new("i", DataType::Int64, true),
                             Field::new("s", DataType::Utf8, true),
                         ],
-                    ),
+                    )
+                    .unwrap(),
                     Int8Array::from(vec![0, 1, 1, 0]).values().clone(),
                     Some(Int32Array::from(vec![0, 0, 1, 1]).values().clone()),
                     vec![ints(&[None, Some(7)]), strings(&[Some("s"), None])],
@@ -999,7 +1000,7 @@ fn unions_can_have_any_type_numbers() {
     let union = |ids: [i8; 2]| -> ArrayRef {
         let rows = [ids[0], ids[1], ids[1], ids[0]];
         let array = UnionArray::try_new(
-            UnionFields::new(ids, fields.clone()),
+            UnionFields::try_new(ids, fields.clone()).unwrap(),
             Int8Array::from(rows.to_vec()).values().clone(),
             Some(Int32Array::from(vec![0, 0, 1, 1]).values().clone()),
             vec![ints(&[None, Some(7)]), ints(&[Some(8), Some(9)])],

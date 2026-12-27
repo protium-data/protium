@@ -382,10 +382,23 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
     }
 }
 
+/// What to look for in a Bloom filter to find a value: its bytes, and for a zero of a float
+/// also the bytes of the other zero, which is the same number.
+pub(crate) fn bloom_keys(value: &MinMaxValue) -> impl Iterator<Item = Vec<u8>> {
+    let other_zero = match *value {
+        MinMaxValue::F16(x) if x == 0.0 => Some(MinMaxValue::F16(-x)),
+        MinMaxValue::F32(x) if x == 0.0 => Some(MinMaxValue::F32(-x)),
+        MinMaxValue::F64(x) if x == 0.0 => Some(MinMaxValue::F64(-x)),
+        _ => None,
+    };
+    let other_zero = other_zero.map(|zero| min_max_value_to_hash_bytes(&zero));
+    std::iter::once(min_max_value_to_hash_bytes(value)).chain(other_zero)
+}
+
 /// Query a `ContainmentFilter` for a `MinMaxValue` key.
 ///
 /// Returns `true` if the value **might** be in the filter (conservative),
-/// `false` only if it is definitely absent.
+/// `false` only if it is definitely absent. The two zeros of floats are the same value.
 ///
 /// The value must have the type of the column. Filters hold dates, times and durations as
 /// integers, which can be asked for too.
@@ -410,7 +423,7 @@ pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue)
             set.contains(integer.as_ref().unwrap_or(value))
         }
         ContainmentFilter::Bloom { bits, m, k } => {
-            bloom_might_contain(bits, *m, *k, &min_max_value_to_hash_bytes(value))
+            bloom_keys(value).any(|key| bloom_might_contain(bits, *m, *k, &key))
         }
     }
 }

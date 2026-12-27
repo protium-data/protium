@@ -62,15 +62,12 @@ pub(super) fn arrow_field(name: &str, lt: &LogicalType, data_type: ArrowDataType
 
 /// The variants of a union with their numbers, which are 0 to 127 in Arrow.
 pub(super) fn union_fields(variants: Vec<ArrowField>) -> Result<UnionFields> {
-    let numbers = 0..=i8::MAX;
-    if variants.len() > numbers.len() {
-        return Err(ProtiumError::Format(format!(
-            "a union can have at most {} variants in Arrow, not {}",
-            numbers.len(),
-            variants.len()
-        )));
-    }
-    Ok(UnionFields::new(numbers, variants))
+    let (numbers, count) = (0..=i8::MAX, variants.len());
+    let too_many = format!(
+        "a union can have at most {} variants in Arrow, not {count}",
+        numbers.len()
+    );
+    UnionFields::try_new(numbers.take(count), variants).map_err(|_| ProtiumError::Format(too_many))
 }
 
 /// The number of bytes of a UUID in Arrow.

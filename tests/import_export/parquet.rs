@@ -10,13 +10,16 @@ use std::path::Path;
 use std::sync::Arc;
 
 use assert_cmd::Command;
-use parquet::basic::{LogicalType as PqLogical, Repetition, Type as PqPhysical};
+use parquet::basic::{ColumnOrder, LogicalType as PqLogical, Repetition, Type as PqPhysical};
 use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int32Type, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::types::Type as SchemaType;
+use protium::schema::encodings::default_encodings;
+use protium::schema::parquet::write_parquet;
+use protium::{ColumnData, ColumnSpec, LogicalColumn, LogicalType, Schema, f16};
 
 // ============================================================================
 // Build a small Parquet file with every supported column shape
@@ -549,6 +552,51 @@ fn nullable_binary_column_non_utf8_roundtrip_exact() {
         orig, rt,
         "nullable binary column did not round-trip byte-exact"
     );
+}
+
+/// Floats have statistics, but not in the total order of IEEE 754, with which programs that do
+/// not know it cannot open the file.
+#[test]
+fn all_columns_have_the_order_of_their_type() {
+    let values = [1.5, f64::NAN, -0.0, -3.25];
+    for leaves in [1, 14, 15, 130] {
+        let mut schema = Schema::new(Vec::new());
+        let mut columns = HashMap::new();
+        for i in 0..leaves {
+            let name = format!("c{i}");
+            let data = match i % 5 {
+                0 => ColumnData::F64(values.to_vec()),
+                1 => ColumnData::I64(vec![4, 3, 2, 1]),
+                2 => ColumnData::F32(values.map(|x| x as f32).to_vec()),
+                3 => ColumnData::U32(vec![1, 2, 3, 4]),
+                _ => ColumnData::F16(values.map(f16::from_f64).to_vec()),
+            };
+            let data_type = data.data_type();
+            let lt = LogicalType::Primitive { data_type };
+            let encodings = default_encodings(&lt);
+            schema.columns.push(ColumnSpec::new(&name, lt, encodings));
+            columns.insert(name, LogicalColumn::Primitive(data));
+        }
+        let file = tempfile::tempfile().unwrap();
+        write_parquet(&schema, &columns, file.try_clone().unwrap()).unwrap();
+
+        let reader = SerializedFileReader::new(file).unwrap();
+        let metadata = reader.metadata();
+        let orders = metadata.file_metadata().column_orders().unwrap();
+        assert_eq!(orders.len(), leaves);
+        let is_of_type = |order: &ColumnOrder| matches!(order, ColumnOrder::TYPE_DEFINED_ORDER(_));
+        assert!(orders.iter().all(is_of_type), "{orders:?}");
+        for (i, column) in metadata.row_group(0).columns().iter().enumerate() {
+            let bounds = column.statistics().unwrap();
+            let (min, max) = (bounds.min_bytes_opt(), bounds.max_bytes_opt());
+            if i % 5 == 0 {
+                assert_eq!(min, Some(&(-3.25f64).to_le_bytes()[..]));
+                assert_eq!(max, Some(&1.5f64.to_le_bytes()[..]));
+            }
+            assert!(min.is_some() && max.is_some(), "column {i}");
+        }
+        assert_eq!(reader.get_row_iter(None).unwrap().count(), values.len());
+    }
 }
 
 /// When `PROTIUM_PARQUET_PATH` is set, convert → .protium and verify CRC integrity.
