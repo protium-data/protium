@@ -1,6 +1,13 @@
 //! Dates, times and bytes as text, for CSV and JSON.
 
+mod decimal;
+pub(super) mod number;
+mod parse;
+mod temporal;
+
 use crate::TimeUnit;
+
+pub use parse::{hex_decode, parse_column};
 
 /// Render an `i32` days-since-epoch value as ISO 8601 `YYYY-MM-DD`.
 ///
@@ -57,12 +64,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 
 /// How many `unit`s a second has, and with how many decimal digits.
 fn ticks(unit: TimeUnit) -> (i64, usize) {
-    match unit {
-        TimeUnit::Seconds => (1, 0),
-        TimeUnit::Millis => (1_000, 3),
-        TimeUnit::Micros => (1_000_000, 6),
-        TimeUnit::Nanos => (1_000_000_000, 9),
-    }
+    (unit.ticks_per_second(), usize::from(unit.digits()))
 }
 
 /// Whether `text` is a UUID in the form in which UUIDs are exported, so that

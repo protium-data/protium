@@ -46,7 +46,8 @@ pub mod encodings;
 mod row_view;
 
 #[cfg(any(feature = "schema-csv", feature = "schema-json"))]
-mod text;
+/// Shared text formats for CSV and JSON.
+pub mod text;
 
 /// The columns that an export writes, in the order of `schema`, and how many rows they have.
 ///

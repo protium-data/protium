@@ -7,6 +7,7 @@ pub mod canonicalize;
 /// Core coder traits ([`Coder`], [`NonBlockCoder`], [`BlockCoder`]) and
 /// the physical [`DataType`] / [`ColumnData`] enums.
 pub mod coder;
+mod conversion;
 /// [`ProtiumError`] and the [`Result`] type alias.
 pub mod error;
 /// [`ProtiumWriter`] and [`ProtiumReader`] — the `.protium` file format.
