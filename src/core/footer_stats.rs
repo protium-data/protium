@@ -839,7 +839,7 @@ fn leaf_filters(
             };
             let mut result = match used_entries(dictionary, indices) {
                 Some(entries) => leaf_filters(&entries, inner, limits),
-                None => vec![None; inner.physical_fields().len()],
+                None => vec![None; inner.physical_field_count()],
             };
             result.push(None); // indices leaf: no filter
             result
@@ -1050,7 +1050,7 @@ pub(super) fn compute_stats_for_logical_column(
         ) => {
             let mut result = match used_entries(dictionary, indices) {
                 Some(entries) => compute_stats_for_logical_column(&entries, inner),
-                None => vec![PhysicalColumnStats::default(); inner.physical_fields().len()],
+                None => vec![PhysicalColumnStats::default(); inner.physical_field_count()],
             };
             result.push(structure_leaf());
             result
@@ -1143,7 +1143,7 @@ pub(super) fn compute_stats_for_logical_column(
         }
         (LC::Uuid(values), LT::Uuid) => vec![bounded_leaf(values, |&v| MinMaxValue::Uuid(v))],
         // The data does not match the type, which decomposing it will report.
-        _ => vec![PhysicalColumnStats::default(); lt.physical_fields().len()],
+        _ => vec![PhysicalColumnStats::default(); lt.physical_field_count()],
     }
 }
 

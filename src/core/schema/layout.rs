@@ -165,30 +165,137 @@ impl LogicalType {
         }
     }
 
-    /// Expected number of entries in `ColumnSpec::encodings` for this type.
-    ///
-    /// - `Struct`: 0 (encodings in FieldSpec).
-    /// - `List { inner }`: 1 + inner.
-    /// - `Map { key, value }`: 1 + key + value.
-    /// - `Nullable { inner }`: 1 + inner.
-    /// - `Union { variants }`: 1 (tag) + sum of each variant's encoding count.
-    /// - leaf types: `physical_fields().len()`.
+    /// Number of pipelines stored directly in a column or field specification.
+    /// A struct stores its pipelines in the specifications of its fields.
     pub fn expected_encodings_len(&self) -> usize {
+        self.count_slots(Slots::Encodings)
+    }
+
+    /// Count all leaves without allocating a vector or building dotted role names.
+    pub(in crate::core) fn physical_field_count(&self) -> usize {
+        self.count_slots(Slots::PhysicalFields)
+    }
+
+    fn count_slots(&self, slots: Slots) -> usize {
         match self {
-            Self::Struct { .. } => 0,
-            Self::List { inner } => 1 + inner.expected_encodings_len(),
-            Self::Map { key, value } => {
-                1 + key.expected_encodings_len() + value.expected_encodings_len()
+            Self::Struct { fields } => match slots {
+                Slots::Encodings => 0,
+                Slots::PhysicalFields => fields
+                    .iter()
+                    .map(|field| field.logical_type.physical_field_count())
+                    .sum(),
+            },
+            Self::List { inner } | Self::Nullable { inner } | Self::Dictionary { inner } => {
+                1 + inner.count_slots(slots)
             }
-            Self::Nullable { inner } => 1 + inner.expected_encodings_len(),
+            Self::Map { key, value } => 1 + key.count_slots(slots) + value.count_slots(slots),
             Self::Union { variants } => {
                 1 + variants
                     .iter()
-                    .map(|(_, lt)| lt.expected_encodings_len())
+                    .map(|(_, lt)| lt.count_slots(slots))
                     .sum::<usize>()
             }
-            Self::Dictionary { inner } => inner.expected_encodings_len() + 1,
-            _ => self.physical_fields().len(),
+            Self::Primitive { .. }
+            | Self::Bool
+            | Self::Date { .. }
+            | Self::Datetime { .. }
+            | Self::Time { .. }
+            | Self::Duration { .. }
+            | Self::Uuid => 1,
+            Self::Utf8 | Self::Binary | Self::Decimal128 { .. } => 2,
+            Self::Decimal256 { .. } => 4,
+            Self::Unknown { .. } => 0,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Slots {
+    Encodings,
+    PhysicalFields,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FieldSpec, TimeUnit};
+
+    #[test]
+    fn counts_match_the_layout_and_respect_struct_encoding_ownership() {
+        use LogicalType::*;
+        let unit = TimeUnit::Micros;
+        let leaves = [
+            Primitive {
+                data_type: DataType::U64,
+            },
+            Utf8,
+            Binary,
+            Bool,
+            Uuid,
+            Decimal128 {
+                precision: 8,
+                scale: 2,
+            },
+            Decimal256 {
+                precision: 48,
+                scale: 4,
+            },
+            Date {
+                unit: DateUnit::Days,
+            },
+            Date {
+                unit: DateUnit::Millis,
+            },
+            Datetime {
+                unit,
+                timezone: None,
+            },
+            Time { unit },
+            Duration { unit },
+            Unknown {
+                reason: "future type".into(),
+            },
+        ];
+        for leaf in leaves {
+            let count = leaf.physical_fields().len();
+            assert_eq!(leaf.physical_field_count(), count, "{leaf:?}");
+            assert_eq!(leaf.expected_encodings_len(), count, "{leaf:?}");
+        }
+
+        let record = Struct {
+            fields: vec![
+                FieldSpec::utf8("name", vec![], vec![]),
+                FieldSpec::primitive("id", DataType::U32, vec![]),
+            ],
+        };
+        let empty = Struct { fields: vec![] };
+        assert_eq!(empty.physical_field_count(), 0);
+        assert_eq!(record.expected_encodings_len(), 0);
+        let nested = Map {
+            key: Box::new(Utf8),
+            value: Box::new(List {
+                inner: Box::new(Nullable {
+                    inner: Box::new(Union {
+                        variants: vec![
+                            ("record".into(), record),
+                            (
+                                "label".into(),
+                                Dictionary {
+                                    inner: Box::new(Binary),
+                                },
+                            ),
+                        ],
+                    }),
+                }),
+            }),
+        };
+        // Map lengths and key, list lengths, presence, tag, dictionary and indices.
+        assert_eq!(nested.expected_encodings_len(), 9);
+        // The record adds three physical fields with their own encodings.
+        assert_eq!(nested.physical_field_count(), 12);
+        assert_eq!(
+            nested.physical_field_count(),
+            nested.physical_fields().len()
+        );
     }
 }
