@@ -1122,3 +1122,34 @@ fn batches_read_on_several_threads() {
     assert_eq!(read(&[2, 0], 0..1, &s_and_x), None);
     assert_eq!(read(&[0], 0..1, &s_and_x), None);
 }
+
+#[test]
+fn decimal_hints_cannot_move_the_decimal_point() {
+    use arrow::array::{Decimal128Array, Decimal256Array};
+    use arrow::datatypes::i256;
+
+    let a: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![Some(120), None])
+            .with_precision_and_scale(8, 2)
+            .unwrap(),
+    );
+    let b: ArrayRef = Arc::new(
+        Decimal256Array::from(vec![i256::from_i128(120)])
+            .with_precision_and_scale(50, 2)
+            .unwrap(),
+    );
+    let small = |scale| LogicalType::Nullable {
+        inner: Box::new(LogicalType::Decimal128 {
+            precision: 8,
+            scale,
+        }),
+    };
+    let large = |scale| LogicalType::Decimal256 {
+        precision: 50,
+        scale,
+    };
+    assert!(from_arrow_array(&a, &small(1)).is_err());
+    assert!(from_arrow_array(&b, &large(1)).is_err());
+    assert!(from_arrow_array(&a, &small(2)).is_ok());
+    assert!(from_arrow_array(&b, &large(2)).is_ok());
+}

@@ -40,7 +40,8 @@ use crate::core::slices::{Slice, SliceColumn};
 ///
 /// The `hint` parameter provides the target Protium `LogicalType`, which is
 /// used to guide the conversion (e.g., to distinguish `Dictionary`
-/// from `Primitive` or `Utf8` values).
+/// from `Primitive` or `Utf8` values). Decimal scales must agree. Cast the array
+/// before calling this function if the scale needs to change.
 ///
 /// # Inverse direction note
 ///
@@ -114,6 +115,14 @@ fn leaf(
         (A::Boolean, LT::Bool) => {
             let values: &BooleanArray = array.as_boolean();
             LC::Bool(chosen(values.values().iter(), present))
+        }
+        (A::Decimal128(_, actual), LT::Decimal128 { scale, .. })
+        | (A::Decimal256(_, actual), LT::Decimal256 { scale, .. })
+            if u8::try_from(*actual) != Ok(*scale) =>
+        {
+            return Err(ProtiumError::Format(format!(
+                "from_arrow: expected decimal scale {scale}, got {actual}"
+            )));
         }
         (A::Decimal128(_, _), LT::Decimal128 { .. }) => LC::Decimal128 {
             values: numbers::<Decimal128Type>(array, present)?,
