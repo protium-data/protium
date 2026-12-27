@@ -665,7 +665,7 @@ fn coerce_to_batches(
 }
 
 /// Convert times and decimals to the units and scales of `target`. pyarrow raises an error if
-/// that would change a value. Other differences are left for the writer to reject.
+/// that would change a value. Check the remaining types before the arrays lose their units.
 fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bound<'py, PyAny>> {
     fn field_like(from: &FieldRef, to: Option<&FieldRef>) -> FieldRef {
         let like = to.map_or(from.data_type().clone(), |to| {
@@ -676,8 +676,8 @@ fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bo
     fn type_like(from: &ArrowDataType, to: &ArrowDataType) -> ArrowDataType {
         use ArrowDataType as T;
         match (from, to) {
-            (T::Timestamp(..), T::Timestamp(..))
-            | (T::Time32(_) | T::Time64(_), T::Time32(_) | T::Time64(_))
+            (T::Timestamp(_, a), T::Timestamp(_, b)) if a == b => to.clone(),
+            (T::Time32(_) | T::Time64(_), T::Time32(_) | T::Time64(_))
             | (T::Duration(_), T::Duration(_))
             | (T::Decimal128(..) | T::Decimal256(..), T::Decimal128(..) | T::Decimal256(..)) => {
                 to.clone()
@@ -712,6 +712,20 @@ fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bo
                     PyValueError::new_err(format!("column '{}': {}", from.name(), e.value(py)))
                 })?;
             table = table.call_method1("set_column", (i, field.to_pyarrow(py)?, column))?;
+        }
+    }
+    // Arrow union tags and list item names can differ for the same logical type.
+    let actual = ArrowSchema::from_pyarrow_bound(&table.getattr("schema")?)?;
+    let actual = schema_from_arrow(&actual).map_err(protium_err)?;
+    let expected = schema_from_arrow(&target).map_err(protium_err)?;
+    for column in &actual.columns {
+        if let Some(i) = expected.column_index(&column.name)
+            && column.logical_type != expected.columns[i].logical_type
+        {
+            return Err(PyValueError::new_err(format!(
+                "column '{}': the type does not match the saved schema",
+                column.name
+            )));
         }
     }
     Ok(table)

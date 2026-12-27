@@ -77,6 +77,7 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   benchmarks. They are in the repository, not in the package.
 
 ### Fixed
+- Python checks nested types and time zones before writing a table with a saved schema.
 - The Arrow reader rejects a decimal scale that would change the value.
 - Reshaping a column rejects mismatched struct fields and union variants instead of dropping them.
 - Equality filters no longer rule out NaN or infinity in a column that contains them.

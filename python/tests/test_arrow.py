@@ -764,3 +764,38 @@ def test_columns_that_repeat_together_are_in_the_schema(tmp_path):
     path = str(tmp_path / "t.protium")
     pyprotium.write_table(path, table(2), schema=schema)
     assert pyprotium.read_table(path).equals(table(2))
+
+
+def test_saved_schema_rejects_extra_struct_fields(tmp_path):
+    schema = pyprotium.optimize_schema(pa.table({"x": [{"a": 1}]}))
+    actual = pa.table({"x": [{"a": 2, "b": 42}]})
+    path = tmp_path / "data.protium"
+    with pytest.raises(ValueError, match="x"):
+        pyprotium.write_table(path, actual, schema=schema)
+    assert not path.exists()
+
+
+def test_saved_schema_rejects_changed_union_scale(tmp_path):
+    def table(scale):
+        prices = pa.array([decimal.Decimal("1.2")], pa.decimal128(8, scale))
+        union = pa.UnionArray.from_dense(
+            pa.array([0, 1], pa.int8()), pa.array([0, 0], pa.int32()),
+            [prices, pa.array(["abc"])], ["price", "s"],
+        )
+        return pa.table({"x": union})
+
+    schema = pyprotium.optimize_schema(table(1))
+    path = tmp_path / "data.protium"
+    with pytest.raises(ValueError, match="x"):
+        pyprotium.write_table(path, table(2), schema=schema)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("source,target", [("UTC", None), (None, "UTC")])
+def test_saved_schema_cannot_change_local_time_to_utc_or_back(tmp_path, source, target):
+    def times(zone):
+        return pa.table({"t": pa.array([0], pa.timestamp("ms", zone))})
+
+    schema = pyprotium.optimize_schema(times(target))
+    with pytest.raises(ValueError, match="column 't'"):
+        pyprotium.write_table(tmp_path / "time.protium", times(source), schema=schema)
