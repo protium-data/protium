@@ -16,6 +16,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   of 2 MB. The process needs no more memory than before, and gives nearly all of it back.
 - Reading a single row takes up to 30 % less time. Numbers are decoded only up to the last row
   that is needed, not to the end of the page.
+- What a file says about its columns and stripes is decoded in about half the time, and only once
+  if several threads read the file.
 - Exports to JSON take 45 to 60 % less CPU time, and JSON input 15 to 45 % (three tables). JSON
   input also needs only half as much memory, and an array of objects a quarter.
 - `infer-schema`, `optimize-schema` and `convert` find the types of CSV and NDJSON files while
@@ -34,6 +36,16 @@ of stable releases, from 1.0 on, will stay readable for the long term.
 - Files with few rows are smaller: by half with 100 or 200 rows, and by 5 % with 1,000 rows (medians
   of 11 5G tables). The different values of a column are stored for filters only if there are 16
   rows for each. Files with many rows stay the same.
+- SQL: a query with `LIMIT` and without a filter reads only the first stripes with enough rows. For
+  five rows of a table with 105 columns it needs a quarter of the CPU time, on a server with 96
+  threads.
+- SQL: `ORDER BY` with `LIMIT` reads the stripes with the best values first, and then only what can
+  still be in the result. `min` and `max` with a condition do the same. Programs need
+  `protium::sql::session_context` for it.
+- SQL: on computers with more than 16 CPUs, queries that read few rows do not use all of them. On
+  a server with 96 threads, they take a sixth to a quarter less time and a third to two thirds less
+  CPU time (21 queries over tables with 10,000 to 16 million rows). Programs need
+  `protium::sql::session_context` for it.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
 - The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not supported.
 - The README is short. [`docs/CLI.md`](docs/CLI.md) describes the program, and

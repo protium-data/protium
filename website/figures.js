@@ -252,12 +252,11 @@ function file(figure) {
   const total = columns.reduce((sum, [, bytes]) => sum + bytes, 0);
   const stripes = Array.from({ length: 8 }, (_, i) => Math.min(131072, 1e6 - i * 131072));
   const inputs = [...figure.querySelectorAll("input")];
-  // For every query: whole columns, and columns of which one page is read in some stripes. With
-  // LIMIT, every thread reads the first page of its stripe.
+  // For every query: whole columns, and columns of which one page is read in some stripes.
   const reads = [
     { metadata: true },
     { metadata: true },
-    { pages: ["WatchID", "EventTime"], stripes: [...stripes.keys()], page: 0 },
+    { pages: ["WatchID", "EventTime"], stripes: [0], page: 0 },
     { whole: ["RegionID"] },
     { whole: ["WatchID"], pages: columns.map(([name]) => name), stripes: [4], page: 3 },
   ];

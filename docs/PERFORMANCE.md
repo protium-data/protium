@@ -469,18 +469,19 @@ planning a query takes 9 of them:
 
 | Query | 8 stripes (default) | 100 stripes | 1 stripe | What it reads |
 |---|---:|---:|---:|---|
-| `SELECT count(*) FROM hits` | 9 | 10 | 10 | only the footer |
-| `SELECT max(EventTime), min(EventTime) FROM hits` | 10 | 10 | 10 | only the footer and statistics |
-| `SELECT WatchID, EventTime FROM hits LIMIT 5` | 10 | 10 | 10 | two columns: one page per thread |
-| `SELECT * FROM hits LIMIT 5` | 30 | 29 | 47 | all 105 columns: one page per thread |
-| `… count(*) … WHERE EventTime > 9999999999` | 10 | 11 | 10 | statistics: no stripe can match |
-| `… count(*) … WHERE RegionID = 9999999` | 11 | 11 | 10 | statistics: no stripe can match |
-| `… count(*) … WHERE EventTime > 1373893800` | 13 | 13 | 19 | one column; 22 % of the rows match |
-| `… count(*) … WHERE RegionID = 229` | 13 | 15 | 18 | one column; 20 % of the rows match |
-| `… count(*) … WHERE URL LIKE '%google%'` | 46 | 29 | 110 | one column with long texts |
-| `SELECT URL, Title … WHERE WatchID = <one row>` | 15 | 13 | 22 | `WatchID`, and one page of the others |
-| `SELECT * … WHERE WatchID = <one row>` | 29 | 28 | 56 | `WatchID`, and one page of the others |
-| `SELECT RegionID, count(*) AS c … GROUP BY RegionID ORDER BY c DESC LIMIT 10` | 18 | 15 | 24 | one column |
+| `SELECT count(*) FROM hits` | 9 | 9 | 9 | only the footer |
+| `SELECT max(EventTime), min(EventTime) FROM hits` | 10 | 9 | 9 | only the footer and statistics |
+| `SELECT WatchID, EventTime FROM hits LIMIT 5` | 10 | 10 | 9 | one page of two columns |
+| `SELECT * FROM hits LIMIT 5` | 17 | 20 | 32 | one page of all 105 columns |
+| `… count(*) … WHERE EventTime > 9999999999` | 10 | 10 | 9 | statistics: no stripe can match |
+| `… count(*) … WHERE RegionID = 9999999` | 10 | 11 | 10 | statistics: no stripe can match |
+| `… count(*) … WHERE EventTime > 1373893800` | 12 | 13 | 18 | one column; 22 % of the rows match |
+| `… count(*) … WHERE RegionID = 229` | 12 | 13 | 17 | one column; 20 % of the rows match |
+| `… count(*) … WHERE URL LIKE '%google%'` | 36 | 29 | 107 | one column with long texts |
+| `SELECT URL, Title … WHERE WatchID = <one row>` | 15 | 13 | 23 | `WatchID`, and one page of the others |
+| `SELECT * … WHERE WatchID = <one row>` | 29 | 27 | 50 | `WatchID`, and one page of the others |
+| `SELECT RegionID, count(*) AS c … GROUP BY RegionID ORDER BY c DESC LIMIT 10` | 14 | 14 | 24 | one column |
+| `SELECT * … ORDER BY EventTime DESC LIMIT 10` | 81 | 54 | 164 | `EventTime`, and the pages of the others that can have one of the ten rows |
 
 - **`count(*)`, `min` and `max` do not depend on the size of the table**: they need nothing
   but the footer and the statistics.
@@ -489,7 +490,8 @@ planning a query takes 9 of them:
   only in pages with a match. That is why a single row with all 105 columns takes only about
   twice as long as one with two.
 - **A query uses as many threads as the session wants**, each with one stripe at a time. A
-  file with a single stripe is read by one thread.
+  file with a single stripe is read by one thread. A `LIMIT` without a filter reads only the first
+  stripes with enough rows.
 - **Bloom filters help little here.** They let a lookup skip whole stripes, but on this file
   reading the filter column takes only a few milliseconds. The three of
   `--bloom WatchID,UserID,URLHash` add 2.2 MB to a file of 101.6 MB. They pay off for files

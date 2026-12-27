@@ -31,7 +31,7 @@
 
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::parts::Body;
 use super::values::{
@@ -279,16 +279,27 @@ impl LocationList {
         paged: &[bool],
     ) -> Option<Vec<LeafParts>> {
         let cut = |leaf: usize| pages > 1 && paged[leaf];
-        let mut leaves = vec![LeafParts::default(); paged.len()];
-        for (i, leaf) in leaves.iter_mut().enumerate() {
-            let location = self.read(src)?;
-            if cut(i) {
-                leaf.shared = location;
-            } else {
-                leaf.pages.push(location);
-            }
+        let cut_leaves = (0..paged.len()).filter(|&leaf| cut(leaf)).count();
+        // Every location needs at least one byte.
+        if cut_leaves.checked_mul(pages)? > src.len() {
+            return None;
         }
-        if (0..paged.len()).any(cut) {
+        let mut leaves = Vec::with_capacity(paged.len());
+        for leaf in 0..paged.len() {
+            let location = self.read(src)?;
+            leaves.push(if cut(leaf) {
+                LeafParts {
+                    shared: location,
+                    pages: Vec::with_capacity(pages),
+                }
+            } else {
+                LeafParts {
+                    shared: LeafLocation::default(),
+                    pages: vec![location],
+                }
+            });
+        }
+        if cut_leaves > 0 {
             for _ in 0..pages {
                 for (i, leaf) in leaves.iter_mut().enumerate() {
                     if cut(i) {
@@ -301,35 +312,32 @@ impl LocationList {
     }
 }
 
-/// Fill in the checksums, in the order of the locations.
-fn read_checksums<'a>(
-    src: &mut &[u8],
-    locations: impl Iterator<Item = &'a mut LeafLocation>,
-) -> Option<()> {
-    for location in locations.filter(|location| location.length > 0) {
+/// Fill in the checksum of a location, unless its length is 0.
+fn fill_checksum(src: &mut &[u8], location: &mut LeafLocation) -> Option<()> {
+    if location.length > 0 {
         location.crc32c = read_checksum(src)?;
     }
     Some(())
 }
 
-/// The locations in the order of [`LocationList::write_leaves`].
-fn in_order(leaves: &mut [LeafParts]) -> Vec<&mut LeafLocation> {
-    let mut first = Vec::with_capacity(leaves.len());
-    let pages = leaves.iter().map(|leaf| leaf.pages.len()).max();
-    let mut by_page: Vec<Vec<&mut LeafLocation>> = Vec::new();
-    by_page.resize_with(pages.unwrap_or(0), Vec::new);
-    for leaf in leaves {
-        if leaf.pages.len() > 1 {
-            first.push(&mut leaf.shared);
-            for (page, location) in by_page.iter_mut().zip(&mut leaf.pages) {
-                page.push(location);
+/// Fill in all checksums, in the order of [`LocationList::write_leaves`].
+fn fill_checksums(src: &mut &[u8], leaves: &mut [LeafParts]) -> Option<()> {
+    let mut pages = 0;
+    for leaf in leaves.iter_mut() {
+        match &mut leaf.pages[..] {
+            [page] => fill_checksum(src, page)?,
+            cut => {
+                pages = cut.len();
+                fill_checksum(src, &mut leaf.shared)?;
             }
-        } else {
-            first.extend(&mut leaf.pages);
         }
     }
-    first.extend(by_page.into_iter().flatten());
-    first
+    for page in 0..pages {
+        for leaf in leaves.iter_mut().filter(|leaf| leaf.pages.len() > 1) {
+            fill_checksum(src, &mut leaf.pages[page])?;
+        }
+    }
+    Some(())
 }
 
 fn read_checksum(src: &mut &[u8]) -> Option<u32> {
@@ -358,8 +366,7 @@ fn read_locations(src: &mut &[u8], stripes: usize, paged: &[bool]) -> Option<Vec
         columns.push(ColumnLocation { pages, leaves });
     }
     for column in &mut columns {
-        let locations = in_order(&mut column.leaves);
-        read_checksums(src, locations.into_iter())?;
+        fill_checksums(src, &mut column.leaves)?;
     }
     Some(columns)
 }
@@ -512,7 +519,9 @@ fn read_bloom_locations(
     let mut list = LocationList::default();
     let locations: Option<Vec<_>> = (0..count).map(|_| list.read(src)).collect();
     let mut locations = locations?;
-    read_checksums(src, locations.iter_mut())?;
+    for location in &mut locations {
+        fill_checksum(src, location)?;
+    }
     let mut locations = locations.into_iter();
     let filters = hashes.iter().map(|&k| {
         let bits = if k > 0 { locations.next() } else { None };
@@ -560,7 +569,7 @@ fn read_groups(src: &mut &[u8], stripes: usize) -> Option<Vec<Vec<GroupLocation>
             let distinct = read_varint(src)?;
             let pages = usize::try_from(read_varint(src)?).ok()?;
             let mut row_numbers = LocationList::default().read_leaves(src, pages, &[true])?;
-            read_checksums(src, in_order(&mut row_numbers).into_iter())?;
+            fill_checksums(src, &mut row_numbers)?;
             groups.push(GroupLocation {
                 columns,
                 distinct,
@@ -826,6 +835,8 @@ struct ColumnBlock<T> {
     block: Block,
     /// One entry per column.
     content: OnceLock<Vec<T>>,
+    /// Held while the content is read.
+    reading: Mutex<()>,
 }
 
 impl<T> ColumnBlocks<T> {
@@ -845,21 +856,34 @@ impl<T> ColumnBlocks<T> {
         let block = &self.blocks[block];
         let content = match block.content.get() {
             Some(content) => content,
-            None => {
-                let raw = block.block.read(inner, tail)?;
-                #[cfg(test)]
-                let raw = super::damage::of_metadata(raw);
-                let mut src = &raw[..];
-                let columns = block.first_column..block.first_column + block.columns;
-                let content: Option<Vec<T>> =
-                    columns.map(|column| decode(&mut src, column)).collect();
-                let content = content
-                    .filter(|_| src.is_empty())
-                    .ok_or_else(|| corrupted("invalid metadata"))?;
-                block.content.get_or_init(|| content)
-            }
+            None => block.read(inner, tail, decode)?,
         };
         Ok(content.get(column - block.first_column))
+    }
+}
+
+impl<T> ColumnBlock<T> {
+    fn read<R: Read + Seek>(
+        &self,
+        inner: &mut R,
+        tail: &Tail,
+        decode: impl Fn(&mut &[u8], usize) -> Option<T>,
+    ) -> Result<&Vec<T>> {
+        // All threads need it at the same time. One reads it, and the others wait.
+        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(content) = self.content.get() {
+            return Ok(content);
+        }
+        let raw = self.block.read(inner, tail)?;
+        #[cfg(test)]
+        let raw = super::damage::of_metadata(raw);
+        let mut src = &raw[..];
+        let columns = self.first_column..self.first_column + self.columns;
+        let content: Option<Vec<T>> = columns.map(|column| decode(&mut src, column)).collect();
+        let content = content
+            .filter(|_| src.is_empty())
+            .ok_or_else(|| corrupted("invalid metadata"))?;
+        Ok(self.content.get_or_init(|| content))
     }
 }
 
@@ -983,6 +1007,7 @@ impl Footer {
                 columns,
                 block,
                 content: OnceLock::new(),
+                reading: Mutex::new(()),
             });
         }
         for (kind, columns, mut block) in entries {
@@ -1127,6 +1152,8 @@ impl Footer {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use super::super::values::leaf_types;
     use super::*;
@@ -1324,6 +1351,31 @@ mod tests {
                 check(&file, &stripes);
             }
         }
+    }
+
+    /// All threads that read a file need the same metadata at the same time.
+    #[test]
+    fn threads_decode_a_block_once() {
+        let file = write(&stripes(6, 40));
+        let footer = open(&file, 6).unwrap();
+        let decoded = AtomicUsize::new(0);
+        let decode = |src: &mut &[u8], column: usize| {
+            decoded.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1));
+            read_locations(src, footer.stripes(), &footer.paged_leaves[column])
+        };
+        let read = || {
+            let mut file = Cursor::new(&file);
+            let locations = &footer.locations;
+            let locations = locations.column(&mut file, &footer.tail, 0, decode);
+            assert_eq!(locations.unwrap().unwrap().len(), 40);
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(read);
+            }
+        });
+        assert_eq!(decoded.load(Ordering::Relaxed), 6);
     }
 
     /// `file` with 6 columns and 2 stripes, and another metadata block.

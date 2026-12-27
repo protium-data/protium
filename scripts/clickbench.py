@@ -44,6 +44,7 @@ QUERIES = [
     "SELECT URL, Title FROM hits WHERE WatchID = {one}",
     "SELECT * FROM hits WHERE WatchID = {one}",
     "SELECT RegionID, count(*) AS c FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10",
+    "SELECT * FROM hits ORDER BY EventTime DESC LIMIT 10",
 ]
 
 
