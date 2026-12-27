@@ -17,7 +17,7 @@ use crate::core::footer_stats::{
     ContainmentFilter, PhysicalColumnStats, compute_filters_for_logical_column,
     compute_stats_for_logical_column, equality_leaf,
 };
-use crate::core::pages::{EncodedColumn, EncodedLeaf, PAGE_ROWS, encode_column};
+use crate::core::pages::{DEFAULT_PAGE_ROWS, EncodedColumn, EncodedLeaf, encode_column};
 use crate::core::parallel;
 use crate::core::pipeline::Pipeline;
 use crate::core::registry::{CoderRegistry, CoderSpec};
@@ -357,7 +357,7 @@ impl<W: Write> ProtiumWriter<W> {
             filters_enabled: true,
             bloom_columns: vec![false; n],
             threads: parallel::default_threads(),
-            page_rows: PAGE_ROWS,
+            page_rows: DEFAULT_PAGE_ROWS,
             groups,
             current_groups: Vec::new(),
         })

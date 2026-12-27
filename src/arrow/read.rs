@@ -109,10 +109,14 @@ pub fn read_batches<R: Read + Seek>(
 
     // The rows that are a whole stripe.
     let mut end = 0;
-    let stripes = (0..metadata.stripes()).map(|stripe| {
-        end += metadata.stripe_rows(stripe);
-        (end - metadata.stripe_rows(stripe)..end, stripe)
-    });
+    let stripes = metadata
+        .stripe_row_counts()
+        .iter()
+        .enumerate()
+        .map(|(stripe, &rows)| {
+            end += rows;
+            (end - rows..end, stripe)
+        });
     let stripes: HashMap<Range<u64>, usize> = stripes.collect();
 
     let mut jobs = Vec::with_capacity(rows.len() * columns.len());

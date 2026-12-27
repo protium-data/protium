@@ -17,7 +17,7 @@ use super::schema::{LogicalColumn, LogicalType};
 use super::slices::{Slice, SliceColumn};
 
 /// Rows per page, unless a writer is told otherwise.
-pub(crate) const PAGE_ROWS: usize = 16 * 1024;
+pub const DEFAULT_PAGE_ROWS: usize = 16 * 1024;
 
 /// A column is a single page if it changes less than once in this many rows. Pages would
 /// then be larger than the values in them.

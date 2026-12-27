@@ -85,13 +85,13 @@ pub use coders::{
 };
 pub use core::{
     AccessPattern, BlockCoder, BytesColumn, CATALOG_SCHEMA_SLOT_LEN, CURRENT_SCHEMA_VERSION, Coder,
-    CoderKind, CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter,
-    DEFAULT_STRIPE_ROWS, DataType, DateUnit, EncodedPages, FORMAT_VERSION, FieldSpec, FileMetadata,
-    I256, LogicalColumn, LogicalType, MAGIC, MAX_NESTED_DEPTH, MinMaxValue, NonBlockCoder,
-    NumbersMut, ParseI256Error, PhysicalColumnStats, PhysicalField, Pipeline, ProtiumError,
-    ProtiumReader, ProtiumWriter, Result, Schema, Slice, SliceColumn, SliceIter, StageCoder,
-    StringColumn, TimeUnit, bloom_might_contain, canonicalize_json, f16, filter_might_contain_mmv,
-    format_uuid, min_max_value_to_hash_bytes, parse_uuid, schema_hash,
+    CoderKind, CoderRegistry, CoderSpec, ColumnData, ColumnFilters, ColumnSpec, ContainmentFilter,
+    DEFAULT_PAGE_ROWS, DEFAULT_STRIPE_ROWS, DataType, DateUnit, EncodedPages, FORMAT_VERSION,
+    FieldSpec, FileMetadata, I256, LogicalColumn, LogicalType, MAGIC, MAX_NESTED_DEPTH,
+    MinMaxValue, NonBlockCoder, NumbersMut, ParseI256Error, PhysicalColumnStats, PhysicalField,
+    Pipeline, ProtiumError, ProtiumReader, ProtiumWriter, Result, Schema, Slice, SliceColumn,
+    SliceIter, StageCoder, StringColumn, TimeUnit, bloom_might_contain, canonicalize_json, f16,
+    filter_might_contain_mmv, format_uuid, min_max_value_to_hash_bytes, parse_uuid, schema_hash,
 };
 
 /// `cargo test --all-features --doc` compiles and runs the examples of the documents.

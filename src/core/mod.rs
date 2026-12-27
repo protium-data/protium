@@ -43,12 +43,13 @@ pub use file::{
     ProtiumReader, ProtiumWriter,
 };
 pub use footer_stats::{
-    ContainmentFilter, MinMaxValue, PhysicalColumnStats, bloom_might_contain,
+    ColumnFilters, ContainmentFilter, MinMaxValue, PhysicalColumnStats, bloom_might_contain,
     filter_might_contain_mmv, min_max_value_to_hash_bytes,
 };
 /// A 16-bit float, from the `half` crate.
 pub use half::f16;
 pub use int256::{I256, ParseI256Error};
+pub use pages::DEFAULT_PAGE_ROWS;
 pub use pipeline::Pipeline;
 pub use registry::{CoderRegistry, CoderSpec};
 pub use schema::{

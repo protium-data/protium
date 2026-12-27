@@ -239,7 +239,7 @@ impl ProtiumTableProvider {
             for (name, has_length) in &parts {
                 // This also reads where the column is. While the threads of the scan start, it
                 // would take longer.
-                let encoded = reader.column_bytes(name)?;
+                let encoded = reader.column_byte_size(name)?;
                 // The file does not say how long texts and lists are: at least as long as what
                 // it has of them.
                 if *has_length {
@@ -272,7 +272,7 @@ impl ProtiumTableProvider {
             conditions.sort_by_cached_key(|condition| {
                 let names = condition.columns().iter();
                 let names = names.map(|&column| &self.metadata.schema().columns[column].name);
-                let sizes = names.map(|name| reader.column_bytes(name).unwrap_or(u64::MAX));
+                let sizes = names.map(|name| reader.column_byte_size(name).unwrap_or(u64::MAX));
                 sizes.fold(0, u64::saturating_add)
             });
         }
@@ -381,7 +381,7 @@ impl TableProvider for ProtiumTableProvider {
         if let Some(limit) = limit {
             let mut rows = 0;
             let enough = stripes.iter().position(|&stripe| {
-                rows += self.metadata.stripe_rows(stripe);
+                rows += self.metadata.stripe_row_counts()[stripe];
                 rows >= limit as u64
             });
             stripes.truncate(enough.map_or(stripes.len(), |last| last + 1));

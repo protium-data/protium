@@ -39,7 +39,7 @@ mod recursive;
 use std::cmp::Reverse;
 
 use crate::core::file::in_column;
-use crate::core::pages::{PAGE_ROWS, encode_column};
+use crate::core::pages::{DEFAULT_PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::{
     CoderRegistry, CoderSpec, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumError,
@@ -175,7 +175,7 @@ pub fn measure_encoding(
     let schema = Schema::new(vec![spec.clone()]);
     let all_pipelines = schema.resolve_all(registry)?;
     let pipes = &all_pipelines[0];
-    Ok(encode_column(lc, &spec.logical_type, pipes, PAGE_ROWS)?.len())
+    Ok(encode_column(lc, &spec.logical_type, pipes, DEFAULT_PAGE_ROWS)?.len())
 }
 
 // ---------------------------------------------------------------------------

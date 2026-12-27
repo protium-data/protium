@@ -25,7 +25,8 @@ use crate::core::coder::NumbersMut;
 use crate::core::coder::{ColumnData, DataType, MAX_RUN};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::footer_stats::{
-    ContainmentFilter, PhysicalColumnStats, compute_stats_for_logical_column,
+    ColumnFilters, ContainmentFilter, PhysicalColumnStats, compute_stats_for_logical_column,
+    equality_leaf,
 };
 use crate::core::pages::{EncodedLeaf, paged_leaves};
 use crate::core::pipeline::Pipeline;
@@ -93,19 +94,14 @@ impl FileMetadata {
         self.0.footer.row_counts.iter().sum()
     }
 
-    #[cfg(feature = "arrow")]
-    pub(crate) fn stripes(&self) -> usize {
-        self.0.footer.stripes()
+    /// Row counts in file order, one per stripe.
+    pub fn stripe_row_counts(&self) -> &[u64] {
+        &self.0.footer.row_counts
     }
 
-    #[cfg(feature = "arrow")]
-    pub(crate) fn stripe_rows(&self, stripe: usize) -> u64 {
-        self.0.footer.row_counts[stripe]
-    }
-
-    /// The number of rows in every page of a stripe but the last.
-    #[cfg(feature = "datafusion")]
-    pub(crate) fn page_rows(&self) -> usize {
+    /// The page size in rows chosen by the writer. The last page can be shorter.
+    /// Some columns store a whole stripe in one page.
+    pub fn page_rows(&self) -> usize {
         self.0.footer.page_rows
     }
 }
@@ -538,17 +534,19 @@ impl<R: Read + Seek> ProtiumReader<R> {
             .collect()
     }
 
-    /// The filters of one physical leaf across all stripes.
-    #[cfg(feature = "datafusion")]
-    pub(crate) fn leaf_filters(
-        &mut self,
-        column_name: &str,
-        leaf: usize,
-    ) -> Result<Vec<Option<ContainmentFilter>>> {
-        let col_idx = self.locate(column_name, 0)?;
-        (0..self.stripe_count())
-            .map(|stripe_idx| self.leaf_filter(stripe_idx, col_idx, leaf))
-            .collect()
+    /// Load the equality filters of one column for all stripes. If its type has no
+    /// such filter, [`ColumnFilters::might_contain_any`] keeps every stripe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown column or if a filter cannot be read or verified.
+    pub fn column_filters(&mut self, name: &str) -> Result<ColumnFilters> {
+        let column = self.locate(name, 0)?;
+        let Some(leaf) = equality_leaf(&self.meta.schema.columns[column].logical_type) else {
+            return Ok(ColumnFilters(vec![None; self.stripe_count()]));
+        };
+        let filters = (0..self.stripe_count()).map(|stripe| self.leaf_filter(stripe, column, leaf));
+        Ok(ColumnFilters(filters.collect::<Result<_>>()?))
     }
 
     fn leaf_filter(
@@ -700,8 +698,9 @@ impl<R: Read + Seek> ProtiumReader<R> {
     }
 
     /// The entry of [`column_byte_sizes`](ProtiumReader::column_byte_sizes) for one column.
-    #[cfg(feature = "datafusion")]
-    pub(crate) fn column_bytes(&mut self, name: &str) -> Result<u64> {
+    /// Only this column's metadata is read. An unknown column or unreadable metadata
+    /// returns an error.
+    pub fn column_byte_size(&mut self, name: &str) -> Result<u64> {
         let column = self.locate(name, 0)?;
         let locations = self.meta.footer.locations(&mut self.inner, column)?;
         Ok(total_length(locations))
@@ -1038,6 +1037,35 @@ impl<R: Read + Seek> ProtiumReader<R> {
             .map_err(|e| ProtiumError::Format(format!("RecordBatch::try_new: {e}")))
     }
 
+    /// Read disjoint ranges of one column. Row zero is the first row of the stripe.
+    /// Ranges exclude their end. Reading them together lets the reader decode a shared
+    /// page only once. See [`FileMetadata::page_rows`].
+    ///
+    /// # Errors
+    ///
+    /// The column and stripe must exist. Ranges must be in order, within the stripe
+    /// and free of overlap. Damaged data also returns an error.
+    pub fn read_rows_at_stripe(
+        &mut self,
+        name: &str,
+        stripe_idx: usize,
+        ranges: &[Range<usize>],
+    ) -> Result<LogicalColumn> {
+        let column = self.locate(name, stripe_idx)?;
+        let count = self.meta.footer.row_counts[stripe_idx];
+        let mut next = 0;
+        for rows in ranges {
+            if rows.start < next || rows.end < rows.start || rows.end as u64 > count {
+                return Err(ProtiumError::Format(format!(
+                    "column '{name}', stripe {stripe_idx}: invalid or unordered range {rows:?} \
+                     (have {count} rows)"
+                )));
+            }
+            next = rows.end;
+        }
+        self.read_ranges(column, stripe_idx, ranges)
+    }
+
     fn read_column_piece(&mut self, col_idx: usize, stripe_idx: usize) -> Result<LogicalColumn> {
         let rows = self.meta.footer.row_counts[stripe_idx] as usize;
         self.read_ranges(col_idx, stripe_idx, std::slice::from_ref(&(0..rows)))
@@ -1045,7 +1073,7 @@ impl<R: Read + Seek> ProtiumReader<R> {
 
     /// Read some rows of a column in one stripe, which must have them. The ranges must be
     /// in order and must not overlap.
-    pub(crate) fn read_ranges(
+    fn read_ranges(
         &mut self,
         col_idx: usize,
         stripe_idx: usize,
@@ -1191,11 +1219,15 @@ impl<R: Read + Seek> ProtiumReader<R> {
         rows
     }
 
-    /// Keep the distinct rows of column groups that are read from now on. They are read once for
-    /// all rows of a stripe, also if these are read in several steps.
-    #[cfg(feature = "datafusion")]
-    pub(crate) fn keep_distinct_rows(&mut self) {
-        self.distinct_rows.get_or_insert_default();
+    /// Reuse decoded pages of distinct rows when reading a column group in several
+    /// steps. Off by default. The cache can grow with the number of stripes read.
+    /// Passing `false` frees the cached pages.
+    pub fn cache_distinct_rows(&mut self, enabled: bool) {
+        if enabled {
+            self.distinct_rows.get_or_insert_default();
+        } else {
+            self.distinct_rows = None;
+        }
     }
 
     /// Read a column of numbers in a whole stripe into `out`, which must have room for its rows.

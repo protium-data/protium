@@ -49,9 +49,8 @@ use datafusion::physical_expr::expressions::{CastExpr, NegativeExpr, TryCastExpr
 use datafusion::physical_optimizer::pruning::{PruningPredicateBuilder, PruningStatistics};
 
 use crate::core::file::{FileMetadata, ProtiumReader};
-use crate::core::footer_stats::{bloom_keys, equality_leaf};
 use crate::core::schema::{DateUnit, LogicalType, TimeUnit};
-use crate::{ContainmentFilter, MinMaxValue, PhysicalColumnStats};
+use crate::{ColumnFilters, MinMaxValue, PhysicalColumnStats};
 
 /// Which stripes can have rows that meet a filter on the fields of `table`. `None` if the
 /// statistics cannot tell.
@@ -226,7 +225,7 @@ pub struct ProtiumPruningStatistics {
     /// Bounds and null counts.
     pub(super) stats: ColumnCache<Vec<Vec<PhysicalColumnStats>>>,
     /// Equality filters.
-    pub(super) filters: ColumnCache<Vec<Option<ContainmentFilter>>>,
+    pub(super) filters: ColumnCache<ColumnFilters>,
 }
 
 impl ProtiumPruningStatistics {
@@ -239,16 +238,6 @@ impl ProtiumPruningStatistics {
                 .collect()
         };
         self.stats.get(column, load).ok()
-    }
-
-    /// One filter per stripe, or `None` where the stripe has none. `leaf` holds the values.
-    fn column_filters(
-        &self,
-        column: &str,
-        leaf: usize,
-    ) -> crate::Result<Arc<Vec<Option<ContainmentFilter>>>> {
-        self.filters
-            .get(column, |reader| reader.leaf_filters(column, leaf))
     }
 }
 
@@ -748,17 +737,11 @@ impl PruningStatistics for ProtiumPruningStatistics {
 
     fn contained(&self, column: &Column, values: &HashSet<ScalarValue>) -> Option<BooleanArray> {
         let col_name = &column.name;
-        let lt = self.column_types.get(col_name.as_str())?;
-        let leaf = equality_leaf(lt)?;
-
-        // `MinMaxValue`s for the DistinctSet lookup, raw bytes for the Bloom
-        // lookup. A value the filters cannot represent might be in any stripe,
-        // so one of them makes the whole question unanswerable.
+        // A value the filters cannot represent might be in any stripe.
         let mmvs: Vec<MinMaxValue> = values
             .iter()
             .map(scalar_to_min_max_value)
             .collect::<Option<_>>()?;
-        let byte_keys: Vec<Vec<u8>> = mmvs.iter().flat_map(bloom_keys).collect();
 
         // `false` means the stripe holds none of `values`. A possible match is
         // reported as null, never as `true`: `true` would claim the stripe holds
@@ -767,13 +750,13 @@ impl PruningStatistics for ProtiumPruningStatistics {
         //
         // Filters only save work, so one that cannot be read means "unknown"
         // rather than a failed query.
-        let filters = self.column_filters(col_name, leaf).ok()?;
+        let filters = self
+            .filters
+            .get(col_name, |reader| reader.column_filters(col_name))
+            .ok()?;
         let result: Vec<Option<bool>> = filters
-            .iter()
-            .map(|filter| {
-                let filter = filter.as_ref()?;
-                (!filter_might_contain_any(filter, &mmvs, &byte_keys)).then_some(false)
-            })
+            .might_contain_any(&mmvs)
+            .map(|possible| (!possible).then_some(false))
             .collect();
         Some(BooleanArray::from(result))
     }
@@ -841,22 +824,5 @@ fn scalar_to_min_max_value(sv: &ScalarValue) -> Option<MinMaxValue> {
             Some(MinMaxValue::Uuid(u128::from_be_bytes(bytes)))
         }
         _ => None,
-    }
-}
-
-/// Return `true` if the filter might contain any of the provided values.
-///
-/// For `DistinctSet`: exact O(N×K) lookup.
-/// For `Bloom`: hash-and-probe for each byte key.
-fn filter_might_contain_any(
-    filter: &ContainmentFilter,
-    mmvs: &[MinMaxValue],
-    byte_keys: &[Vec<u8>],
-) -> bool {
-    match filter {
-        ContainmentFilter::DistinctSet(set) => mmvs.iter().any(|v| set.iter().any(|s| s == v)),
-        ContainmentFilter::Bloom { bits, m, k } => byte_keys
-            .iter()
-            .any(|key| crate::bloom_might_contain(bits, *m, *k, key)),
     }
 }

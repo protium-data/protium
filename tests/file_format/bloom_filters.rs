@@ -477,3 +477,22 @@ fn values_of_every_type_are_found() {
         }
     }
 }
+
+#[test]
+fn column_filters_agree_with_individual_stripes() {
+    let bytes = write(&["id"]);
+    let mut reader = open(&bytes);
+    assert_eq!(reader.metadata().page_rows(), protium::DEFAULT_PAGE_ROWS);
+    assert!(reader.column_filters("missing").is_err());
+    for name in ["id", "kind", "other"] {
+        let filters = reader.column_filters(name).unwrap();
+        for keys in [vec![1, 2], vec![-1, -2], vec![0, 100, 2100]] {
+            let keys: Vec<_> = keys.into_iter().map(MinMaxValue::I64).collect();
+            let expected = (0..STRIPES as usize).map(|stripe| {
+                filter(&mut reader, stripe, name)
+                    .is_none_or(|f| keys.iter().any(|key| filter_might_contain_mmv(&f, key)))
+            });
+            assert!(filters.might_contain_any(&keys).eq(expected), "{name}");
+        }
+    }
+}
