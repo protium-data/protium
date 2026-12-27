@@ -185,6 +185,11 @@ def test_a_failed_write_changes_nothing(tmp_path, fail):
         fail(str(path))
     assert os.listdir(tmp_path) == []
 
+    path.write_bytes(b"")
+    with pytest.raises(ValueError):
+        fail(str(path))
+    assert path.read_bytes() == b""
+
     pyprotium.write_protium(str(path), DATA)
     before = path.read_bytes()
     with pytest.raises(ValueError):
@@ -267,9 +272,16 @@ def test_pipes_devices_and_files_without_a_name_are_written_to(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["file", "pipe"]
 
 
+def test_an_open_file_without_content_is_written_to():
+    with tempfile.NamedTemporaryFile() as file:
+        pyprotium.write_protium(file.name, DATA)
+        written = file.read()
+        assert len(written) == os.path.getsize(file.name) > 0
+
+
 def test_permissions_of_new_and_replaced_files(tmp_path):
     new, old = tmp_path / "new.protium", tmp_path / "old.protium"
-    old.write_bytes(b"")
+    old.write_bytes(b"old")
     old.chmod(0o604)
     group = max(os.getgroups() + [os.getegid()])
     os.chown(old, -1, group)

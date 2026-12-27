@@ -13,32 +13,51 @@ use pyo3::prelude::*;
 pub(crate) struct Output {
     /// The path that the caller gave.
     path: PathBuf,
-    /// The names of the file before and after, unless the caller writes to `path` directly.
-    names: Option<(PathBuf, PathBuf)>,
+    /// What to do with an output that is not complete.
+    undo: Undo,
+}
+
+enum Undo {
+    Nothing,
+    /// The file was empty, and is written to directly.
+    Empty,
+    /// The names of the file before and after.
+    Delete(PathBuf, PathBuf),
 }
 
 impl Output {
     pub(crate) fn create(path: &Path) -> PyResult<(File, Self)> {
         let mut output = Self {
             path: path.to_owned(),
-            names: None,
+            undo: Undo::Nothing,
         };
         let (target, old) = match Target::of(path).map_err(|e| output.error("", e))? {
             Target::Open(file) => return Ok((file, output)),
+            Target::Empty(file) => {
+                output.undo = Undo::Empty;
+                return Ok((file, output));
+            }
             Target::Name(target, old) => (target, old),
         };
         let (file, temporary) = create_next_to(&target, old.as_ref())
             .map_err(|e| output.error("cannot create a temporary file next to it: ", e))?;
-        output.names = Some((temporary, target));
+        output.undo = Undo::Delete(temporary, target);
         Ok((file, output))
     }
 
     /// Rename the file, which must be complete.
     pub(crate) fn commit(mut self) -> PyResult<()> {
-        if let Some((temporary, target)) = &self.names {
-            fs::rename(temporary, target).map_err(|e| self.error("", e))?;
+        if let Undo::Delete(temporary, target) = &self.undo {
+            let moved = match fs::rename(temporary, target) {
+                // The file is mounted there, as containers do it. Only its content can change.
+                Err(e) if e.kind() == ErrorKind::ResourceBusy => {
+                    fs::copy(temporary, target).and_then(|_| fs::remove_file(temporary))
+                }
+                result => result,
+            };
+            moved.map_err(|e| self.error("", e))?;
         }
-        self.names = None;
+        self.undo = Undo::Nothing;
         Ok(())
     }
 
@@ -50,16 +69,21 @@ impl Output {
 
 impl Drop for Output {
     fn drop(&mut self) {
-        if let Some((temporary, _)) = &self.names {
-            // The error that led here is the one to report.
-            let _ = fs::remove_file(temporary);
-        }
+        // The error that led here is the one to report.
+        let _ = match &self.undo {
+            Undo::Nothing => Ok(()),
+            Undo::Empty => File::create(&self.path).map(drop),
+            Undo::Delete(temporary, _) => fs::remove_file(temporary),
+        };
     }
 }
 
 enum Target {
     /// Pipes, devices and files without a name cannot be replaced.
     Open(File),
+    /// There is nothing to lose. A program can have the file open, as Python has the one of
+    /// `NamedTemporaryFile`, and read what is written to it.
+    Empty(File),
     /// With the metadata of the old file, if there is one.
     Name(PathBuf, Option<Metadata>),
 }
@@ -72,6 +96,9 @@ impl Target {
                 let old = file.metadata()?;
                 if !old.is_file() {
                     return Ok(Self::Open(file));
+                }
+                if old.len() == 0 {
+                    return Ok(Self::Empty(file));
                 }
                 Ok(match path.canonicalize() {
                     // On macOS, `/dev/fd/3` is not a link to the file.
