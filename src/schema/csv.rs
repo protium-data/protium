@@ -50,7 +50,7 @@ use crate::{
 use super::columns_in_order;
 use super::encodings::default_encodings;
 use super::row_view::{JsonValue, PresenceIndex, RowView};
-use super::text::number::{is_canonical, is_in_range, is_integer};
+use super::text::number::{csv_float, is_canonical, is_in_range, is_integer};
 use super::text::{hex_encode, is_uuid};
 
 // ---------------------------------------------------------------------------
@@ -702,9 +702,9 @@ fn format_column_data_cell(cd: &ColumnData, row: usize) -> String {
         ColumnData::U16(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::U32(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::U64(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
-        ColumnData::F16(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
-        ColumnData::F32(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
-        ColumnData::F64(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
+        ColumnData::F16(v) => v.get(row).map(csv_float).unwrap_or_default(),
+        ColumnData::F32(v) => v.get(row).map(csv_float).unwrap_or_default(),
+        ColumnData::F64(v) => v.get(row).map(csv_float).unwrap_or_default(),
         ColumnData::Bytes(v) => hex_encode(v.as_slice()),
     }
 }
@@ -762,6 +762,29 @@ mod tests {
         assert!(s.starts_with("id,name,score\n"), "missing header: {s}");
         assert!(s.contains("1,alice,1"), "row 0 missing: {s}");
         assert!(s.contains("2,bob,2.5"), "row 1 missing: {s}");
+    }
+
+    #[test]
+    fn csv_float_text_parses_back_with_the_same_schema() {
+        use crate::{StringColumn, f16};
+
+        for values in [
+            ColumnData::F64(vec![2_f64.powi(63), -2_f64.powi(63), f64::MAX, -0.0, 0.1]),
+            ColumnData::F32(vec![2_f32.powi(63), -2_f32.powi(63), f32::MAX, -0.0, 0.1]),
+            ColumnData::F16(vec![f16::MAX, f16::NEG_ZERO, f16::from_f32(0.1)]),
+        ] {
+            let dt = values.data_type();
+            let schema = Schema::new(vec![ColumnSpec::primitive("n", dt, vec![])]);
+            let columns = HashMap::from([("n".into(), LogicalColumn::Primitive(values))]);
+            let mut out = Vec::new();
+            write_csv(&schema, &columns, &mut out).unwrap();
+            let csv = String::from_utf8(out).unwrap();
+            let text = StringColumn::from_values(csv.lines().skip(1)).unwrap();
+            let lt = &schema.columns[0].logical_type;
+            let back = crate::schema::text::parse_column(&text, lt, &[]).unwrap();
+            assert_eq!(back, columns["n"], "{dt:?}");
+            assert!(csv.lines().any(|s| s == "-0.0"));
+        }
     }
 
     #[test]
