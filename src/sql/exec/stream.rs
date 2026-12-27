@@ -144,7 +144,7 @@ impl Stripes {
         let file = File::open(&scan.path)?;
         let reader = ProtiumReader::from_metadata(file, scan.metadata.clone())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let rows = scan.metadata.stripe_rows(stripe) as usize;
+        let rows = scan.metadata.stripe_row_counts()[stripe] as usize;
         let rows = rows.min(self.missing);
         if let Some(filter) = &scan.dynamic_filter {
             filter.add_opened();

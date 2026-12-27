@@ -713,6 +713,13 @@ fn numbers_must_be_in_the_range_of_their_type() {
         (primitive(DataType::F32), "\"1e39\"", None),
         (primitive(DataType::F32), "\"1e-46\"", None),
     ];
+    let underflow = [
+        (primitive(DataType::F64), "1e-500", None),
+        (primitive(DataType::F64), "-2.1E-500", None),
+        (primitive(DataType::F64), "0e-500", Some("0.0")),
+    ];
+    check_values("json", &underflow);
+    check_nested_values("json", &underflow);
     check_values("csv", &cases[..4]);
     check_values("json", &cases);
     check_nested_values("json", &cases);
@@ -917,6 +924,24 @@ fn times_keep_their_meaning() {
     for (from, value, to, fits) in [
         (date, day, LogicalType::Utf8, false),
         (time(ms), instant, LogicalType::Utf8, false),
+        (
+            time(ms),
+            instant,
+            LogicalType::Datetime {
+                unit: ms,
+                timezone: None,
+            },
+            false,
+        ),
+        (
+            time(ms),
+            instant,
+            LogicalType::Datetime {
+                unit: us,
+                timezone: None,
+            },
+            false,
+        ),
         (time(ms), instant, time(us), true),
         (time(us), instant, time(ms), true),
         (time(ms), instant, time(s), false),
@@ -962,5 +987,67 @@ fn times_keep_their_meaning() {
         ok(&dir, &["convert", "x.protium", "-o", "back.json"]);
         let back = read(&dir, "back.json").replace("250000", "250");
         assert_eq!(back, read(&dir, "d.json"));
+    }
+}
+
+#[test]
+fn typed_floats_keep_their_value_when_widened_or_converted_to_integers() {
+    use protium::{ColumnData, LogicalColumn};
+    let dir = TempDir::new().unwrap();
+    let spec = |ty| {
+        let lt = primitive(ty);
+        let schema = Schema::new(vec![ColumnSpec::new(
+            "x",
+            lt.clone(),
+            default_encodings(&lt),
+        )]);
+        std::fs::write(dir.path().join("s.json"), schema.to_json().unwrap()).unwrap();
+    };
+    spec(DataType::F32);
+    write(&dir, "d.csv", "x\n10000001024\n-1677721728\n");
+    ok(
+        &dir,
+        &[
+            "convert",
+            "d.csv",
+            "-o",
+            "d.protium",
+            "--schema",
+            "s.json",
+            "--strict-schema",
+        ],
+    );
+    for file in ["d.parquet", "d.avro"] {
+        ok(&dir, &["convert", "d.protium", "-o", file]);
+        for (ty, expected) in [
+            (
+                DataType::F64,
+                ColumnData::F64(vec![10000001024.0, -1677721728.0]),
+            ),
+            (
+                DataType::I64,
+                ColumnData::I64(vec![10000001024, -1677721728]),
+            ),
+        ] {
+            spec(ty);
+            ok(
+                &dir,
+                &[
+                    "convert",
+                    file,
+                    "-o",
+                    "x.protium",
+                    "--schema",
+                    "s.json",
+                    "--strict-schema",
+                ],
+            );
+            let data = std::fs::File::open(dir.path().join("x.protium")).unwrap();
+            let mut reader = ProtiumReader::new(data, &CoderRegistry::default()).unwrap();
+            assert_eq!(
+                reader.read_column("x").unwrap(),
+                LogicalColumn::Primitive(expected)
+            );
+        }
     }
 }

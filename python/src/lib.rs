@@ -113,6 +113,18 @@ fn infer_dtype_from_numpy(descr: &str) -> PyResult<DataType> {
 // Numpy array → ColumnData
 // ---------------------------------------------------------------------------
 
+/// A masked array exposes the hidden values through its data buffer.
+fn flat_array<'py>(arr: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    if arr.hasattr("mask")?
+        && arr.is_instance(&arr.py().import("numpy.ma")?.getattr("MaskedArray")?)?
+    {
+        return Err(PyTypeError::new_err(
+            "masked arrays are not supported. Use write_table with an Arrow array for nulls",
+        ));
+    }
+    arr.call_method0("ravel")
+}
+
 /// Extract a `ColumnData` from a numpy ndarray `PyAny`.
 ///
 /// Reads the numpy dtype string to pick the matching variant, then copies the
@@ -123,10 +135,7 @@ fn array_to_column_data(_py: Python<'_>, arr: &Bound<'_, PyAny>) -> PyResult<Col
     let dtype_str: String = arr.getattr("dtype")?.getattr("str")?.extract()?;
     let data_type = infer_dtype_from_numpy(&dtype_str)?;
 
-    // Flatten to a contiguous 1-D array via `np.asarray(arr).ravel()`.
-    // We call `ravel()` on whatever shape was passed so callers can pass
-    // 1-D arrays directly and we tolerate higher-dimensional ones.
-    let mut flat = arr.call_method0("ravel")?;
+    let mut flat = flat_array(arr)?;
     // The numbers after a header of a few bytes, for example, can be at any address.
     if !flat
         .getattr("flags")?
@@ -306,7 +315,7 @@ fn extract_logical_column(
             .extract::<String>()?
             == "b"
         {
-            let flat: PyReadonlyArray1<bool> = value.call_method0("ravel")?.extract()?;
+            let flat: PyReadonlyArray1<bool> = flat_array(value)?.extract()?;
             let col = LogicalColumn::Bool(flat.as_slice()?.to_vec());
             let spec = ColumnSpec::bool("__placeholder__", vec![CoderSpec::new("pcodec")]);
             return Ok((col, spec));
@@ -665,7 +674,7 @@ fn coerce_to_batches(
 }
 
 /// Convert times and decimals to the units and scales of `target`. pyarrow raises an error if
-/// that would change a value. Other differences are left for the writer to reject.
+/// that would change a value. Check the remaining types before the arrays lose their units.
 fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bound<'py, PyAny>> {
     fn field_like(from: &FieldRef, to: Option<&FieldRef>) -> FieldRef {
         let like = to.map_or(from.data_type().clone(), |to| {
@@ -676,8 +685,8 @@ fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bo
     fn type_like(from: &ArrowDataType, to: &ArrowDataType) -> ArrowDataType {
         use ArrowDataType as T;
         match (from, to) {
-            (T::Timestamp(..), T::Timestamp(..))
-            | (T::Time32(_) | T::Time64(_), T::Time32(_) | T::Time64(_))
+            (T::Timestamp(_, a), T::Timestamp(_, b)) if a == b => to.clone(),
+            (T::Time32(_) | T::Time64(_), T::Time32(_) | T::Time64(_))
             | (T::Duration(_), T::Duration(_))
             | (T::Decimal128(..) | T::Decimal256(..), T::Decimal128(..) | T::Decimal256(..)) => {
                 to.clone()
@@ -712,6 +721,20 @@ fn with_units_of<'py>(table: &Bound<'py, PyAny>, target: &Schema) -> PyResult<Bo
                     PyValueError::new_err(format!("column '{}': {}", from.name(), e.value(py)))
                 })?;
             table = table.call_method1("set_column", (i, field.to_pyarrow(py)?, column))?;
+        }
+    }
+    // Arrow union tags and list item names can differ for the same logical type.
+    let actual = ArrowSchema::from_pyarrow_bound(&table.getattr("schema")?)?;
+    let actual = schema_from_arrow(&actual).map_err(protium_err)?;
+    let expected = schema_from_arrow(&target).map_err(protium_err)?;
+    for column in &actual.columns {
+        if let Some(i) = expected.column_index(&column.name)
+            && column.logical_type != expected.columns[i].logical_type
+        {
+            return Err(PyValueError::new_err(format!(
+                "column '{}': the type does not match the saved schema",
+                column.name
+            )));
         }
     }
     Ok(table)

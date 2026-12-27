@@ -17,7 +17,7 @@ use ::datafusion::logical_expr::{Expr, JoinType, LogicalPlan, Operator};
 use ::datafusion::physical_plan::ExecutionPlan;
 use async_trait::async_trait;
 
-use crate::core::pages::PAGE_ROWS;
+use crate::DEFAULT_PAGE_ROWS;
 use crate::sql::ProtiumTableProvider;
 
 /// Every query uses all CPUs of a computer that has no more of them.
@@ -93,7 +93,7 @@ impl<Planner: QueryPlanner + Send + Sync> QueryPlanner for FewerPartitions<Plann
 /// The best number therefore grows like the square root of the rows. On a computer with 48 cores it
 /// was about 8 for one million rows, 16 for 4 million, and 24 for 16 million.
 fn best_number(rows: usize) -> usize {
-    (rows / PAGE_ROWS).isqrt().max(LEAST)
+    (rows / DEFAULT_PAGE_ROWS).isqrt().max(LEAST)
 }
 
 /// The rows in all tables of a query, or `None` if it can have much more work than they suggest.

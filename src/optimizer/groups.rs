@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use foldhash::HashSet;
 
 use crate::core::file::in_column;
-use crate::core::pages::{PAGE_ROWS, encode_column};
+use crate::core::pages::{DEFAULT_PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::core::rows::{
     GROUP_OVERHEAD, distinct_rows, encode_row_numbers, number_values, take_rows,
@@ -141,7 +141,7 @@ fn by_file<'a>(columns: Vec<Result<Column<'a>>>, width: usize) -> Result<Vec<Vec
 }
 
 fn encode(data: &LogicalColumn, pipelines: &[Pipeline], lt: &LogicalType) -> Result<Leaves> {
-    let column = encode_column(data.clone(), lt, pipelines, PAGE_ROWS)?;
+    let column = encode_column(data.clone(), lt, pipelines, DEFAULT_PAGE_ROWS)?;
     let leaves = column.leaves.iter();
     Ok(leaves.map(|leaf| (leaf.hash, leaf.len() as u64)).collect())
 }
@@ -287,7 +287,7 @@ impl Chooser<'_> {
             let Some(rows) = distinct_rows(&numbers) else {
                 return Ok(None);
             };
-            let (_, numbers) = encode_row_numbers(&rows, PAGE_ROWS, 1)?;
+            let (_, numbers) = encode_row_numbers(&rows, DEFAULT_PAGE_ROWS, 1)?;
             let tables = columns.iter().map(|&i| {
                 let column = &file[i];
                 let table = take_rows(&column.data, &rows.first)?;

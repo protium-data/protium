@@ -52,6 +52,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   [`docs/LIBRARY.md`](docs/LIBRARY.md) the library. The help of the program is easier to read.
 
 ### Added
+- Readers can select disjoint row ranges in a stripe and check a list of values against
+  the equality filters of a column across all stripes.
 - Releases have the program for Linux and macOS, on x86-64 and ARM, so nobody needs Rust to use it.
   [`docs/CLI.md`](docs/CLI.md#install) says how to install it.
 - Python wheels for x86-64 contain a second library for CPUs with AVX2, which can read about 20 %
@@ -77,6 +79,15 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   benchmarks. They are in the repository, not in the package.
 
 ### Fixed
+- Arrow imports check time zones and the order and names of struct fields and union variants.
+- JSON input keeps the text of numbers too small for a float instead of storing zero.
+- The CLI keeps the exact values of typed floats and rejects changes of time zone
+  when converting Avro and Parquet with a schema.
+- Python rejects masked NumPy arrays instead of storing the values hidden by the mask.
+- Python checks nested types and time zones before writing a table with a saved schema.
+- The Arrow reader rejects a decimal scale that would change the value.
+- Reshaping a column rejects mismatched struct fields and union variants instead of dropping them.
+- Equality filters no longer rule out NaN or infinity in a column that contains them.
 - SQL: columns that are not unique are not taken for unique any more. After a join, a second
   `GROUP BY` lost groups, and `count(*) OVER (ORDER BY …)` was too small. `ORDER BY n, k` did not
   sort by `k` in some queries whose rows were in the order of `n` before.

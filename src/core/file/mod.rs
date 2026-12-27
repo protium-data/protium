@@ -81,7 +81,7 @@ pub use writer::ProtiumWriter;
 ///
 /// Stripes with more rows hardly make a file smaller, but need more memory to write, and
 /// queries can skip less.
-pub const DEFAULT_STRIPE_ROWS: usize = 8 * super::pages::PAGE_ROWS;
+pub const DEFAULT_STRIPE_ROWS: usize = 8 * super::pages::DEFAULT_PAGE_ROWS;
 
 /// Stable file-type magic — the first 7 bytes of every `.protium` file, identical
 /// across all format generations. A reader matches this first, so an unknown

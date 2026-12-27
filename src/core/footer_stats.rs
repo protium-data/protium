@@ -147,6 +147,14 @@ pub enum MinMaxValue {
 }
 
 impl MinMaxValue {
+    fn is_nonfinite(&self) -> bool {
+        match self {
+            Self::F16(x) | Self::F32(x) => !x.is_finite(),
+            Self::F64(x) => !x.is_finite(),
+            _ => false,
+        }
+    }
+
     /// Whether this may be a shortened prefix of the original value.
     ///
     /// Truncation backs up to a UTF-8 boundary, so a cut string is at most
@@ -244,13 +252,14 @@ impl PhysicalColumnStats {
 ///
 /// # False negatives
 ///
-/// `DistinctSet` is exact.  `Bloom` may have false positives (about 1 % unless
+/// Use [`filter_might_contain_mmv`] for lookups. Neither filter stores NaN or infinity.
+/// For other values, `DistinctSet` is exact. `Bloom` may have false positives (about 1 % unless
 /// the stripe exceeds the size limit) but **never** false negatives — if a value
 /// is present it will always be reported as `might_contain = true`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContainmentFilter {
     /// Exact set of distinct values.
-    /// Lookup is `O(N)` where N ≤ 256.  Zero false positives or false negatives.
+    /// Lookup is `O(N)` where N ≤ 256.
     DistinctSet(Vec<MinMaxValue>),
     /// Probabilistic membership filter.
     ///
@@ -384,7 +393,7 @@ pub fn min_max_value_to_hash_bytes(v: &MinMaxValue) -> Vec<u8> {
 
 /// What to look for in a Bloom filter to find a value: its bytes, and for a zero of a float
 /// also the bytes of the other zero, which is the same number.
-pub(crate) fn bloom_keys(value: &MinMaxValue) -> impl Iterator<Item = Vec<u8>> {
+fn bloom_keys(value: &MinMaxValue) -> impl Iterator<Item = Vec<u8>> {
     let other_zero = match *value {
         MinMaxValue::F16(x) if x == 0.0 => Some(MinMaxValue::F16(-x)),
         MinMaxValue::F32(x) if x == 0.0 => Some(MinMaxValue::F32(-x)),
@@ -400,9 +409,13 @@ pub(crate) fn bloom_keys(value: &MinMaxValue) -> impl Iterator<Item = Vec<u8>> {
 /// Returns `true` if the value **might** be in the filter (conservative),
 /// `false` only if it is definitely absent. The two zeros of floats are the same value.
 ///
+/// NaN and infinities always return `true`, since the filters leave them out.
 /// The value must have the type of the column. Filters hold dates, times and durations as
 /// integers, which can be asked for too.
 pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue) -> bool {
+    if value.is_nonfinite() {
+        return true;
+    }
     match filter {
         ContainmentFilter::DistinctSet(set) => {
             let integer = match *value {
@@ -425,6 +438,36 @@ pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue)
         ContainmentFilter::Bloom { bits, m, k } => {
             bloom_keys(value).any(|key| bloom_might_contain(bits, *m, *k, &key))
         }
+    }
+}
+
+/// Equality filters for a column in file order. See [`crate::ProtiumReader::column_filters`].
+#[derive(Debug)]
+pub struct ColumnFilters(pub(super) Vec<Option<ContainmentFilter>>);
+
+impl ColumnFilters {
+    /// One answer per stripe. Only `false` rules out a match. Missing filters, NaN and
+    /// infinities give `true`. Values must have the column's type, as for
+    /// [`filter_might_contain_mmv`].
+    pub fn might_contain_any<'a>(
+        &'a self,
+        values: &'a [MinMaxValue],
+    ) -> impl Iterator<Item = bool> + 'a {
+        // Encode the keys once for all stripes, and only if a Bloom filter needs them.
+        let keys = std::cell::LazyCell::new(move || {
+            values.iter().flat_map(bloom_keys).collect::<Vec<_>>()
+        });
+        let unknown = values.iter().any(MinMaxValue::is_nonfinite);
+        self.0.iter().map(move |filter| {
+            unknown
+                || match filter {
+                    None => true,
+                    Some(ContainmentFilter::Bloom { bits, m, k }) => keys
+                        .iter()
+                        .any(|key| bloom_might_contain(bits, *m, *k, key)),
+                    Some(set) => values.iter().any(|v| filter_might_contain_mmv(set, v)),
+                }
+        })
     }
 }
 
@@ -539,7 +582,7 @@ fn build_number_filter<K: Copy + Eq + Hash>(
 }
 
 /// [`build_filter`] for floats, told apart by their bits. NaN and infinities are left
-/// out, as in the bounds, and readers do not ask filters about them.
+/// out, as in the bounds. A lookup cannot rule them out.
 fn build_float_filter<F: TotalOrder>(
     values: &[F],
     to_value: impl Fn(F) -> MinMaxValue,

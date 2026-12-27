@@ -768,3 +768,41 @@ fn damage_is_found_in_every_part() {
         assert_eq!(damaged.count(), 1, "{at}");
     }
 }
+
+#[test]
+fn disjoint_ranges_are_relative_to_the_stripe() {
+    let stripe = |start| {
+        let values = LogicalColumn::Primitive(ColumnData::I64((start..start + 13).collect()));
+        vec![("n", primitive(DataType::I64), values)]
+    };
+    let bytes = write(&[stripe(0), stripe(100)], schema(&stripe(0)), 4);
+    let mut reader = open(&bytes);
+    let metadata = reader.metadata();
+    assert_eq!(metadata.stripe_row_counts(), &[13, 13]);
+    assert_eq!(metadata.page_rows(), 4);
+    let size = reader.column_byte_sizes().unwrap()[0].1;
+    assert_eq!(reader.column_byte_size("n").unwrap(), size);
+    assert!(reader.column_byte_size("absent").is_err());
+
+    let ranges = [0..1, 2..5, 5..5, 11..13];
+    let expected = LogicalColumn::Primitive(ColumnData::I64(vec![100, 102, 103, 104, 111, 112]));
+    assert_eq!(
+        reader.read_rows_at_stripe("n", 1, &ranges).unwrap(),
+        expected
+    );
+    assert_eq!(
+        reader.read_rows_at_stripe("n", 1, &[]).unwrap().row_count(),
+        0
+    );
+    assert!(reader.read_rows_at_stripe("n", 2, &ranges).is_err());
+    assert!(reader.read_rows_at_stripe("absent", 1, &ranges).is_err());
+    for invalid in [
+        [0..7, 6..8],
+        [7..9, 1..2],
+        [0..1, 2..14],
+        [0..1, Range { start: 5, end: 4 }],
+        [0..1, 2..usize::MAX],
+    ] {
+        assert!(reader.read_rows_at_stripe("n", 1, &invalid).is_err());
+    }
+}

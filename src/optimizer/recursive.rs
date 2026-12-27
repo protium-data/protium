@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, ProtiumError>;
 
 use super::measure_encoding;
 use super::picker::pick_best_leaf;
-use crate::core::pages::{PAGE_ROWS, count_pages, element_ends, page_ends};
+use crate::core::pages::{DEFAULT_PAGE_ROWS, count_pages, element_ends, page_ends};
 use crate::core::schema::{lengths, lengths_and_data};
 
 /// Upper bound on the number of distinct values for which a column is still a
@@ -536,8 +536,8 @@ pub fn optimize_column(
     terminal: &CoderSpec,
     registry: &CoderRegistry,
 ) -> Result<ColumnSpec> {
-    let pages = count_pages(&lc, &lt, PAGE_ROWS).max(1);
-    let ends = page_ends(lc.row_count(), pages, PAGE_ROWS);
+    let pages = count_pages(&lc, &lt, DEFAULT_PAGE_ROWS).max(1);
+    let ends = page_ends(lc.row_count(), pages, DEFAULT_PAGE_ROWS);
     let (updated_lt, encodings) = optimize_type(lt, lc, &ends, terminal, registry, name, true)?;
     Ok(ColumnSpec::new(name, updated_lt, encodings))
 }

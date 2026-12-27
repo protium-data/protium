@@ -304,6 +304,10 @@ fn main() -> protium::Result<()> {
     }
     // Some rows, counted from the start of the file. They may be in several stripes.
     assert_eq!(reader.read_rows("id", 199_999..200_001)?, ids(vec![199_999, 200_000]));
+    // Disjoint ranges counted from the start of stripe 1.
+    assert_eq!(reader.metadata().stripe_row_counts(), &[100_000; 3]);
+    let rows = reader.read_rows_at_stripe("id", 1, &[0..2, 50_000..50_001])?;
+    assert_eq!(rows, ids(vec![100_000, 100_001, 150_000]));
     // The whole column.
     assert_eq!(reader.read_column("id")?.row_count(), 300_000);
     Ok(())
@@ -491,7 +495,7 @@ per different value and stripe.
 ```rust
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, MinMaxValue,
-    ProtiumReader, ProtiumWriter, Schema, filter_might_contain_mmv,
+    ProtiumReader, ProtiumWriter, Schema,
 };
 use std::io::Cursor;
 
@@ -514,14 +518,13 @@ fn main() -> protium::Result<()> {
     // Which stripes can have rows with time >= 60000 and user = 4?
     let mut reader = ProtiumReader::new(Cursor::new(file), &registry)?;
     let mut stripes = Vec::new();
-    for stripe in 0..reader.stripe_count() {
+    let users = reader.column_filters("user")?;
+    let wanted = [MinMaxValue::I64(4)];
+    for (stripe, may_have_user) in users.might_contain_any(&wanted).enumerate() {
         // One entry per leaf. A column of numbers has one.
         let times = &reader.stripe_column_stats(stripe, "time")?[0];
         let too_early =
             matches!(times.upper_bound(), Some(MinMaxValue::I64(max)) if *max < 60_000);
-        let users = &reader.stripe_column_filter(stripe, "user")?[0];
-        let user = MinMaxValue::I64(4);
-        let may_have_user = users.as_ref().is_none_or(|f| filter_might_contain_mmv(f, &user));
         if !too_early && may_have_user {
             stripes.push(stripe);
         }
@@ -535,12 +538,13 @@ fn main() -> protium::Result<()> {
   means that nothing is known. The fields `min` and `max` leave out NaN and infinity, and long texts
   are cut in them.
 - To answer a query such as `min(time)`, use `exact_min()` and `exact_max()`.
-- Both functions return an entry for every leaf. The one with the values is `[0]` for numbers, `[1]`
+- `stripe_column_stats` and `stripe_column_filter` return one entry per leaf. The values are at
+  `[0]` for numbers, `[1]`
   for texts and for numbers with nulls, and `[2]` for texts with nulls. Entry `[0]` of a column with
   nulls has the `null_count`.
-- Ask a filter only for a value of the type of the column, such as `MinMaxValue::I32` for `I32`, and
-  never for NaN or infinity. For anything else it can say that no row has the value although some
-  do.
+- Ask a filter only for a value of the type of the column, such as `MinMaxValue::I32` for `I32`.
+  A different type can rule out a value that the column has. For NaN or infinity, and when
+  a stripe has no filter, `might_contain_any` keeps the stripe.
 - Booleans and decimals have no filters, and nested data has no Bloom filters.
 - A writer with `with_stats_disabled()` stores no smallest and largest values.
   `compute_stripe_column_stats` finds them in the data.
