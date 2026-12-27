@@ -244,13 +244,14 @@ impl PhysicalColumnStats {
 ///
 /// # False negatives
 ///
-/// `DistinctSet` is exact.  `Bloom` may have false positives (about 1 % unless
+/// Use [`filter_might_contain_mmv`] for lookups. Neither filter stores NaN or infinity.
+/// For other values, `DistinctSet` is exact. `Bloom` may have false positives (about 1 % unless
 /// the stripe exceeds the size limit) but **never** false negatives — if a value
 /// is present it will always be reported as `might_contain = true`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContainmentFilter {
     /// Exact set of distinct values.
-    /// Lookup is `O(N)` where N ≤ 256.  Zero false positives or false negatives.
+    /// Lookup is `O(N)` where N ≤ 256.
     DistinctSet(Vec<MinMaxValue>),
     /// Probabilistic membership filter.
     ///
@@ -400,9 +401,15 @@ pub(crate) fn bloom_keys(value: &MinMaxValue) -> impl Iterator<Item = Vec<u8>> {
 /// Returns `true` if the value **might** be in the filter (conservative),
 /// `false` only if it is definitely absent. The two zeros of floats are the same value.
 ///
+/// NaN and infinities always return `true`, since the filters leave them out.
 /// The value must have the type of the column. Filters hold dates, times and durations as
 /// integers, which can be asked for too.
 pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue) -> bool {
+    match value {
+        MinMaxValue::F16(x) | MinMaxValue::F32(x) if !x.is_finite() => return true,
+        MinMaxValue::F64(x) if !x.is_finite() => return true,
+        _ => {}
+    }
     match filter {
         ContainmentFilter::DistinctSet(set) => {
             let integer = match *value {
@@ -539,7 +546,7 @@ fn build_number_filter<K: Copy + Eq + Hash>(
 }
 
 /// [`build_filter`] for floats, told apart by their bits. NaN and infinities are left
-/// out, as in the bounds, and readers do not ask filters about them.
+/// out, as in the bounds. A lookup cannot rule them out.
 fn build_float_filter<F: TotalOrder>(
     values: &[F],
     to_value: impl Fn(F) -> MinMaxValue,
