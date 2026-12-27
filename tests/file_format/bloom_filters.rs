@@ -260,6 +260,10 @@ fn damaged_filter_is_reported_and_data_stays_readable() {
     assert!(r.stripe_column_filter(0, "id").is_ok());
     let err = r.stripe_column_filter(last, "id").unwrap_err();
     assert!(matches!(err, ProtiumError::Corrupted { .. }), "{err}");
+    let err = err.to_string();
+    assert!(err.contains("'id'") && err.contains("stripe 2"), "{err}");
+    let copied = r.project_to(&["id"], Vec::new(), &CoderRegistry::default());
+    assert_eq!(copied.unwrap_err().to_string(), err);
     assert!(r.read_column("id").is_ok());
     assert!(r.stripe_column_filter(last + 1, "id").is_err());
 }

@@ -5,6 +5,9 @@
 //! Counting those from the start for every row makes an export quadratic in the
 //! row count, so the counts are precomputed here once per block of rows.
 
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+use serde::{Serialize, Serializer};
+
 use crate::{DateUnit, LogicalColumn, LogicalType, ProtiumError, Result};
 
 /// Rows per precomputed count. A lookup scans at most this many flags, and the
@@ -202,8 +205,9 @@ impl<'a> RowView<'a> {
                 .map(|&v| crate::I256::from(v).to_decimal_string(*scale)),
             (LogicalColumn::Date32 { values }, _) => values.get(row).map(|&v| format_date32(v)),
             (LogicalColumn::Date64 { values }, _) => values.get(row).map(|&v| format_date64(v)),
-            (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, .. }) => {
-                values.get(row).map(|&v| format_datetime(v, *unit))
+            (LogicalColumn::Datetime { values }, LogicalType::Datetime { unit, timezone }) => {
+                let zone = if timezone.is_some() { "Z" } else { "" };
+                values.get(row).map(|&v| format_datetime(v, *unit) + zone)
             }
             (LogicalColumn::Time { values }, LogicalType::Time { unit })
             | (LogicalColumn::Duration { values }, LogicalType::Duration { unit }) => {
@@ -227,6 +231,116 @@ impl<'a> RowView<'a> {
             Index::Presence(index) => index.compact(row),
             Index::Tags(index) => index.compact(row),
         }
+    }
+}
+
+/// The value of a row for JSON, and for the cells of a CSV file that hold nested data. In rows
+/// out of range, lists and maps are empty, and everything else is null.
+///
+/// Maps have all of their entries, also those with the same key.
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+pub(super) struct JsonValue<'a> {
+    pub(super) view: &'a RowView<'a>,
+    pub(super) row: usize,
+}
+
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+impl Serialize for JsonValue<'_> {
+    fn serialize<S: Serializer>(&self, json: S) -> std::result::Result<S::Ok, S::Error> {
+        use super::text::hex_encode;
+        let Self { view, row } = *self;
+        let child = |child: usize, row| JsonValue {
+            view: &view.children[child],
+            row,
+        };
+        let entries = |offsets: &[u32]| match offsets.get(row..row + 2) {
+            Some(&[start, end]) => start as usize..end as usize,
+            _ => 0..0,
+        };
+        match view.col {
+            LogicalColumn::Primitive(numbers) => json_number(numbers, row, json),
+            LogicalColumn::Utf8(v) => v.get(row).serialize(json),
+            LogicalColumn::Binary(v) => v.get(row).map(hex_encode).serialize(json),
+            LogicalColumn::Bool(v) => v.get(row).serialize(json),
+            LogicalColumn::Nullable { .. } => {
+                let value = view.compact(row).map(|row| child(0, row));
+                value.serialize(json)
+            }
+            LogicalColumn::Struct { fields } => {
+                let fields = fields.iter().enumerate();
+                json.collect_map(fields.map(|(i, (name, _))| (name, child(i, row))))
+            }
+            LogicalColumn::List { offsets, .. } => {
+                json.collect_seq(entries(offsets).map(|i| child(0, i)))
+            }
+            LogicalColumn::Map { offsets, .. } => {
+                json.collect_map(entries(offsets).map(|i| (JsonKey(child(0, i)), child(1, i))))
+            }
+            LogicalColumn::Union { tags, variants } => {
+                let variant = view.compact(row).map(|compact| {
+                    let tag = tags[row] as usize;
+                    (&variants[tag].0, child(tag, compact))
+                });
+                match variant {
+                    Some(variant) => json.collect_map([variant]),
+                    None => json.serialize_unit(),
+                }
+            }
+            LogicalColumn::Dictionary { indices, .. } => {
+                let entry = indices.get(row).map(|&entry| child(0, entry as usize));
+                entry.serialize(json)
+            }
+            LogicalColumn::Decimal128 { .. }
+            | LogicalColumn::Date32 { .. }
+            | LogicalColumn::Date64 { .. }
+            | LogicalColumn::Datetime { .. }
+            | LogicalColumn::Time { .. }
+            | LogicalColumn::Duration { .. }
+            | LogicalColumn::Decimal256 { .. }
+            | LogicalColumn::Uuid(_) => view.text(row).serialize(json),
+        }
+    }
+}
+
+/// A key of a map, which JSON has only as text.
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+struct JsonKey<'a>(JsonValue<'a>);
+
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+impl Serialize for JsonKey<'_> {
+    fn serialize<S: Serializer>(&self, json: S) -> std::result::Result<S::Ok, S::Error> {
+        let error = serde::ser::Error::custom;
+        let key = serde_json::to_string(&self.0).map_err(error)?;
+        if key.starts_with('"') {
+            let text: String = serde_json::from_str(&key).map_err(error)?;
+            return json.serialize_str(&text);
+        }
+        json.serialize_str(&key)
+    }
+}
+
+/// A number for JSON, which has no NaN and no infinity: they become null. Fractions have the
+/// digits that their type needs.
+#[cfg(any(feature = "schema-csv", feature = "schema-json"))]
+fn json_number<S: Serializer>(
+    numbers: &crate::ColumnData,
+    row: usize,
+    json: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use crate::ColumnData;
+    match numbers {
+        ColumnData::I8(v) => v.get(row).serialize(json),
+        ColumnData::I16(v) => v.get(row).serialize(json),
+        ColumnData::I32(v) => v.get(row).serialize(json),
+        ColumnData::I64(v) => v.get(row).serialize(json),
+        ColumnData::U8(v) => v.get(row).serialize(json),
+        ColumnData::U16(v) => v.get(row).serialize(json),
+        ColumnData::U32(v) => v.get(row).serialize(json),
+        ColumnData::U64(v) => v.get(row).serialize(json),
+        ColumnData::F16(v) => v.get(row).map(|x| x.to_f32()).serialize(json),
+        ColumnData::F32(v) => v.get(row).serialize(json),
+        ColumnData::F64(v) => v.get(row).serialize(json),
+        ColumnData::Bytes(v) => super::text::hex_encode(v).serialize(json),
     }
 }
 

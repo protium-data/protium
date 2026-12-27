@@ -37,9 +37,10 @@ pub enum ProtiumError {
     },
 
     /// Encoded bytes appear corrupted (e.g. CRC mismatch, invalid bit pattern).
-    #[error("coder '{coder}': data appears corrupted ({reason})")]
+    #[error("damaged data in '{coder}': {reason}")]
     Corrupted {
-        /// Coder that detected the corruption.
+        /// Coder that detected the corruption. For a wrong checksum in a file, the name of the
+        /// column, or `<schema>` or `<footer>`.
         coder: String,
         /// Human-readable reason, suitable for operator logs.
         reason: String,

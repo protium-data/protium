@@ -276,11 +276,11 @@ and the maximum, as far as they are there.
 
 The leaf with the 0 and 1 of a `nullable` has the number of nulls. Minimum and maximum
 belong to the leaf with the values: the second one of `utf8` and `binary`, the first one of
-decimals (for the whole numbers), and the leaves of `inner` for a `dictionary`. They leave
-out nulls, NaN and infinite values, and they cut long values off after at most 256 bytes. So
-they are not a bound if there are NaN or infinite values, and neither is a maximum with at
-least 253 bytes. Floats are ordered with -0.0 before 0.0, and everything else by its value or
-its bytes.
+decimals (for the whole numbers), and the leaves of `inner` for a `dictionary`, where only
+entries count that rows use. They leave out nulls, NaN and infinite values, and they cut long
+values off after at most 256 bytes. So they are not a bound if there are NaN or infinite
+values, and neither is a maximum with at least 253 bytes. Floats are ordered with -0.0 before
+0.0, and everything else by its value or its bytes.
 
 A **value** is stored in this way:
 

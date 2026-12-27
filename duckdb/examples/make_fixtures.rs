@@ -178,6 +178,9 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
     let nullable_type = |inner| LogicalType::Nullable {
         inner: Box::new(inner),
     };
+    let nanos_type = || LogicalType::Time {
+        unit: TimeUnit::Nanos,
+    };
     let offsets = |lengths: &mut dyn Iterator<Item = i64>| {
         let mut offsets = vec![0u32];
         let mut end = 0;
@@ -193,6 +196,10 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
         .flat_map(|&id| (0..id % 4).map(move |j| (id, j)))
         .collect();
     let item_offsets = offsets(&mut ids.iter().map(|id| id % 4));
+    let item_keys = LogicalColumn::utf8(items.iter().map(|(_, j)| format!("k{j}"))).unwrap();
+    let item_times = LogicalColumn::Time {
+        values: items.iter().map(|(id, j)| id + j).collect(),
+    };
     // Null in every fifth row.
     let present: Vec<bool> = ids.iter().map(|id| id % 5 != 0).collect();
     let present_ids: Vec<i64> = ids.iter().copied().filter(|id| id % 5 != 0).collect();
@@ -260,10 +267,8 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
                 value: Box::new(decimal_type(5, 2)),
             },
             LogicalColumn::Map {
-                offsets: item_offsets,
-                keys: Box::new(
-                    LogicalColumn::utf8(items.iter().map(|(_, j)| format!("k{j}"))).unwrap(),
-                ),
+                offsets: item_offsets.clone(),
+                keys: Box::new(item_keys.clone()),
                 values: Box::new(LogicalColumn::Decimal128 {
                     values: items.iter().map(|(id, j)| i128::from(id + j)).collect(),
                 }),
@@ -364,11 +369,47 @@ fn types_columns(ids: &[i64]) -> Vec<(&'static str, LogicalType, LogicalColumn)>
         ),
         (
             "time_ns",
-            LogicalType::Time {
-                unit: TimeUnit::Nanos,
-            },
+            nanos_type(),
             LogicalColumn::Time {
                 values: ids.to_vec(),
+            },
+        ),
+        (
+            "ns_list",
+            list_type(nanos_type()),
+            LogicalColumn::List {
+                offsets: item_offsets.clone(),
+                values: Box::new(item_times.clone()),
+            },
+        ),
+        (
+            "ns_map",
+            LogicalType::Map {
+                key: Box::new(LogicalType::Utf8),
+                value: Box::new(nanos_type()),
+            },
+            LogicalColumn::Map {
+                offsets: item_offsets,
+                keys: Box::new(item_keys),
+                values: Box::new(item_times),
+            },
+        ),
+        (
+            "ns_struct",
+            LogicalType::Struct {
+                fields: vec![FieldSpec::new(
+                    "t",
+                    nanos_type(),
+                    default_encodings(&nanos_type()),
+                )],
+            },
+            LogicalColumn::Struct {
+                fields: vec![(
+                    "t".into(),
+                    LogicalColumn::Time {
+                        values: ids.to_vec(),
+                    },
+                )],
             },
         ),
         (

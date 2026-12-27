@@ -230,7 +230,7 @@ fn arrow_keeps_the_types_and_values() {
 
     let rows = columns(0..606);
     let schema = schema(&rows);
-    let arrow_schema = schema_to_arrow(&schema);
+    let arrow_schema = schema_to_arrow(&schema).unwrap();
     let again = schema_from_arrow(&arrow_schema).unwrap();
     for (((name, lt, column), field), spec) in
         rows.iter().zip(arrow_schema.fields()).zip(&again.columns)

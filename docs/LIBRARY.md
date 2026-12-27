@@ -104,8 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - A column is written and read as a whole, as a `LogicalColumn`. The columns can come in any order,
   but every column of the schema must be written once, and all of them with the same number of rows.
-- `finish` ends the file. Without it, the file cannot be opened. If there are no rows, write every
-  column without values first. A finished file cannot be changed or extended.
+- `finish` ends the file. Without it, the file cannot be opened. If no column was written, the file
+  has no rows. A finished file cannot be changed or extended.
 - The writer needs only `Write`, so the output can also be a `Vec<u8>` or a pipe. The reader needs
   `Read` and `Seek`.
 - `CoderRegistry::default()` has the coders of Protium, which turn values into bytes and back. It
@@ -141,7 +141,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Types can be inside each other in any way: a list of structs, a nullable list, a map from texts to
 lists. The limits are 64 levels, 255 variants of a union, and 4 GiB of text in one `LogicalColumn`.
-Keys of a map cannot be nested, nullable or a dictionary.
+Keys of a map cannot be nested, nullable or a dictionary. A decimal can have as many digits as its
+precision. With the highest one, 38 or 76, it can be any integer of 128 or 256 bits.
 
 A column is stored as one or more **leaves**, which are plain lists of numbers or bytes. A text
 column has two, the lengths and the texts. The schema has a list of coders for each leaf, in the
@@ -532,8 +533,7 @@ fn main() -> protium::Result<()> {
 - To skip data, use `lower_bound()` and `upper_bound()`: no value is outside of them, and `None`
   means that nothing is known. The fields `min` and `max` leave out NaN and infinity, and long texts
   are cut in them.
-- To answer a query such as `min(time)`, use `exact_min()` and `exact_max()`, but not for a
-  `Dictionary`: it can have values that no row uses.
+- To answer a query such as `min(time)`, use `exact_min()` and `exact_max()`.
 - Both functions return an entry for every leaf. The one with the values is `[0]` for numbers, `[1]`
   for texts and for numbers with nulls, and `[2]` for texts with nulls. Entry `[0]` of a column with
   nulls has the `null_count`.
@@ -541,6 +541,8 @@ fn main() -> protium::Result<()> {
   never for NaN or infinity. For anything else it can say that no row has the value although some
   do.
 - Booleans and decimals have no filters, and nested data has no Bloom filters.
+- A writer with `with_stats_disabled()` stores no smallest and largest values.
+  `compute_stripe_column_stats` finds them in the data.
 
 [SQL](#sql) does all of this by itself.
 
@@ -577,7 +579,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Read some columns and rows, with at most 8 threads and a batch for every range of rows.
     let metadata = reader.metadata();
     let columns = [1]; // `name`, by its place in the schema
-    let schema = Arc::new(schema_to_arrow(metadata.schema()).project(&columns)?);
+    let schema = Arc::new(schema_to_arrow(metadata.schema())?.project(&columns)?);
     let open = || File::open(&path);
     let batches = read_batches(&metadata, open, &columns, &[0..2, 2..3], &schema, 8)?;
     assert_eq!(batches[1].num_rows(), 1);
@@ -592,8 +594,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `FixedSizeBinary(16)` is a UUID if the field has the extension type `arrow.uuid`. Any other
   `FixedSizeBinary` is refused.
 - The metadata of an Arrow schema and of its fields is not stored.
+- A null inside of a null, `Nullable` directly in `Nullable`, becomes a plain null in Arrow, because
+  Arrow has only one kind. `read_column` still tells them apart.
 - Arrow has no nulls in unions. A column with nulls whose values have several types, for example
-  from a JSON file, can be read with `read_column`, but not as an Arrow array or with SQL.
+  from a JSON file, can be read with `read_column`, but not as an Arrow array or with SQL. The same
+  is true for unions with more than 128 variants.
 - `read_batches` with the schema `decode_dictionaries(&schema, |_| true)` gives plain arrays instead
   of dictionaries, and `to_arrow_array_as` does so for one column.
 
@@ -650,14 +655,15 @@ Every module needs the [feature](#add-it-to-a-project) with its name, for exampl
 | Module in `protium::schema` | Schema | Rows in | Rows out |
 |---|---|---|---|
 | `parquet` | `ParquetReader::schema()` | `ParquetReader::next_chunk(rows)` | `write_parquet` |
-| `avro` | `read_avro_schema`, `avsc_to_schema` for an Avro schema alone | `read_avro_data`, `read_avro_data_chunked` | `write_avro_data` |
+| `avro` | `read_avro_schema`, `avsc_to_schema` for an Avro schema alone | `read_avro_data`, `read_avro_data_chunked` | `write_avro` |
 | `csv` | `schema_from_csv`, `CsvInferrer` for several files | – | `write_csv` |
 | `json` | `schema_from_json`, `JsonInferrer` for several files | – | `write_json` |
 | `asn1` | `Asn1Modules::schema(type)` | `Asn1Modules::ber_decoder(type)` | – |
 
-All schemas have the default encodings. The writers take the columns as a `HashMap`, as `read_all`
-returns them, so the whole table is in memory. Parquet files are written without compression, with
-one row group.
+All schemas have the default encodings. `add_reader` of `CsvInferrer` and `JsonInferrer` finds the
+types of a file without loading all of it. The writers take the columns as a `HashMap`, as
+`read_all` returns them, so the whole table is in memory. Parquet files are written without
+compression, with one row group.
 
 ```rust
 use protium::schema::parquet::{ParquetReader, write_parquet};
@@ -782,6 +788,7 @@ fn main() -> protium::Result<()> {
 }
 ```
 
+`Catalog::open` creates the directory if it does not exist, and `Catalog::open_existing` does not.
 For SQL, `ProtiumTableProvider::try_new_with_catalog(path, catalog.resolver())?` opens such a file.
 If the schemas are somewhere else, such as in a database, `ProtiumWriter::with_catalog_ref` writes a
 file with a hash, and the resolver can be any function from a hash to a schema.
@@ -916,6 +923,9 @@ impl Coder for Shuffle {
     fn produced_output_type(&self) -> DataType {
         DataType::Bytes
     }
+    fn spec(&self) -> CoderSpec {
+        CoderSpec::new(self.id()).with_param("width", self.width)
+    }
 }
 
 impl BlockCoder for Shuffle {
@@ -973,8 +983,8 @@ All functions return `ProtiumError`. Its text gives the reason, and usually the 
 
 | What happened | Variant |
 |---|---|
-| The schema is wrong, or the data does not fit it. The column does not exist, needs a coder that is not registered, or its bytes cannot be read | `Schema { column, reason }` |
-| Not a Protium file, not a whole one, a newer version of the format, or a file that needs a catalog. Rows or stripes that do not exist. Data that cannot be converted from or to Arrow, Avro or Parquet, and files of these formats that cannot be opened or written | `Format(reason)` |
+| The schema is wrong, or the data does not fit it. The column does not exist, needs a coder that is not registered, or its bytes cannot be read. Another format does not have the type or the name of a column | `Schema { column, reason }` |
+| Not a Protium file, not a whole one, a newer version of the format, or a file that needs a catalog. Rows or stripes that do not exist. Data of Arrow, Avro, CSV, JSON or Parquet that is not valid or that Protium does not have, and files of Avro and Parquet that cannot be opened or written | `Format(reason)` |
 | Damaged data: a checksum is wrong | `Corrupted { coder, reason }`. `coder` is the name of the column, or of a part of the file, such as `<schema>` or `<footer>` |
 | A `.protium` file cannot be written, for example because the disk is full, or its metadata cannot be read | `Io(error)` |
 | The text for `Schema::from_json` is not JSON, or not a schema | `Json(error)` |
@@ -986,8 +996,9 @@ coder cannot store, `UnknownCoder`, and `InvalidParam` for a wrong parameter, or
 coder does not take.
 
 Every page, the schema and the metadata have a checksum, which is compared before the bytes are
-used. So damaged data is an error and never a wrong value:
+used. So damaged data is an error and never a wrong value. `reader.verify_column("time")?` checks
+everything that a file has about a column:
 
 ```text
-coder 'time': data appears corrupted (stripe 2 leaf 'values' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed)
+damaged data in 'time': stripe 2 leaf 'values' CRC32C mismatch: stored 0xa1b2c3d4, computed 0xf00dfeed
 ```

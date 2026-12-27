@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nProtium file: {column_count} cols × {total_rows} rows × {stripe_count} stripes\n");
 
     // ---- 3. Schema mapping. ----
-    let arrow_schema = schema_to_arrow(&protium_schema);
+    let arrow_schema = schema_to_arrow(&protium_schema)?;
     println!("Arrow schema (first 10 fields):");
     for (i, field) in arrow_schema.fields().iter().take(10).enumerate() {
         println!(

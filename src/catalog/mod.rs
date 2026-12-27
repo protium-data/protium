@@ -36,7 +36,7 @@
 //!   the filesystem-backed default.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{ProtiumError, ProtiumWriter, Result, Schema};
@@ -62,15 +62,20 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Open a catalog at `dir`. Creates the directory if it doesn't exist.
+    /// Open a catalog at `dir` to add schemas. Creates the directory if it doesn't exist.
     /// The directory is treated as the catalog's root — every file directly
     /// inside it whose name matches `<64-hex-chars>.json` is a schema file.
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
-        if !dir.exists() {
-            fs::create_dir_all(&dir).map_err(ProtiumError::from)?;
+        if !dir.as_ref().exists() {
+            fs::create_dir_all(&dir)?;
         }
-        if !dir.is_dir() {
+        Self::open_existing(dir)
+    }
+
+    /// Open a catalog at `dir` to read schemas. An error if the directory doesn't exist.
+    pub fn open_existing<P: AsRef<Path>>(dir: P) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        if !fs::metadata(&dir)?.is_dir() {
             return Err(ProtiumError::Format(format!(
                 "catalog path is not a directory: {}",
                 dir.display()
@@ -88,9 +93,10 @@ impl Catalog {
     /// canonicalized schema JSON. Idempotent: adding the same schema twice
     /// is a no-op (same content → same hash → same bytes).
     ///
-    /// Crash-safety: writes to `<hash>.json.tmp` first, then atomically
+    /// Crash-safety: writes to a temporary file first, then atomically
     /// renames to `<hash>.json`. POSIX guarantees this rename is atomic
-    /// within a single filesystem.
+    /// within a single filesystem. Several threads and processes can add
+    /// the same schema at the same time.
     pub fn add_schema(&self, schema: &Schema) -> Result<blake3::Hash> {
         let raw = schema.to_json()?;
         let canonical = canonicalize_json(&raw).map_err(|e| {
@@ -102,18 +108,24 @@ impl Catalog {
         let hash = schema_hash(schema)?;
         debug_assert_eq!(hash, blake3::hash(&canonical));
         let final_path = self.path_for(&hash);
-        if final_path.exists() {
-            // Already registered; content-addressed so we trust the existing file.
+        // Already registered, unless somebody changed the file. It can have another layout.
+        let same =
+            |json: Vec<u8>| json == canonical || check_hash(&hash, &json, &final_path).is_ok();
+        if fs::read(&final_path).is_ok_and(same) {
             return Ok(hash);
         }
-        let tmp_path = self.dir.join(format!("{}.json.tmp", hash.to_hex()));
-        // Best-effort cleanup if a previous tmp file exists from a crash.
-        let _ = fs::remove_file(&tmp_path);
-        let mut f = fs::File::create(&tmp_path).map_err(ProtiumError::from)?;
-        f.write_all(&canonical).map_err(ProtiumError::from)?;
-        f.sync_all().map_err(ProtiumError::from)?;
-        drop(f);
-        fs::rename(&tmp_path, &final_path).map_err(ProtiumError::from)?;
+        let (process, thread) = (std::process::id(), std::thread::current().id());
+        let tmp_path = final_path.with_extension(format!("{process}.{thread:?}.tmp"));
+        let written = fs::File::create(&tmp_path).and_then(|mut file| {
+            file.write_all(&canonical)?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, &final_path)
+        });
+        if written.is_err() {
+            // The error that led here is the one to report.
+            let _ = fs::remove_file(&tmp_path);
+        }
+        written?;
         Ok(hash)
     }
 
@@ -121,61 +133,67 @@ impl Catalog {
     /// was changed so that it does not have this hash any more.
     pub fn lookup_by_hash(&self, hash: &blake3::Hash) -> Result<Schema> {
         let path = self.path_for(hash);
-        let bytes = fs::read(&path).map_err(|_e| {
-            ProtiumError::Format(format!(
-                "schema hash {} not found by resolver",
+        let bytes = fs::read(&path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ProtiumError::Format(format!(
+                "the catalog '{}' does not have the schema {}",
+                self.dir.display(),
                 hash.to_hex()
-            ))
+            )),
+            kind => io::Error::new(kind, format!("{}: {e}", path.display())).into(),
         })?;
         check_hash(hash, &bytes, &path)?;
         Schema::from_file(&bytes).map_err(|e| {
-            ProtiumError::Format(format!(
-                "catalog schema at hash {} failed to deserialize: {e}",
-                hash.to_hex()
-            ))
+            ProtiumError::Format(format!("{} has no usable schema: {e}", path.display()))
         })
     }
 
     /// List all registered schemas in the catalog by their BLAKE3 hash.
     /// Order is filesystem-dependent and not stable.
     pub fn list_schemas(&self) -> Result<Vec<blake3::Hash>> {
-        let mut out = Vec::new();
-        for entry in fs::read_dir(&self.dir).map_err(ProtiumError::from)? {
-            let entry = entry.map_err(ProtiumError::from)?;
-            let name = entry.file_name();
-            let s = match name.to_str() {
-                Some(s) => s,
-                None => continue,
-            };
-            // Match exactly: 64 hex chars + ".json"
-            if let Some(stem) = s.strip_suffix(".json")
-                && stem.len() == 64
-                && stem.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                let mut bytes = [0u8; 32];
-                if hex_decode_32(stem, &mut bytes).is_ok() {
-                    out.push(blake3::Hash::from_bytes(bytes));
-                }
-            }
-        }
-        Ok(out)
+        let names = self.schema_files()?;
+        Ok(names.iter().filter_map(|name| hash_of(name)).collect())
     }
 
-    /// Verify catalog consistency: for every `<hash>.json` file in the
-    /// directory, recompute the canonical hash of its contents and confirm
-    /// it matches the filename. Returns `Ok(())` on a clean catalog;
-    /// `Err(ProtiumError::Format)` with a greppable identifier on the first
-    /// mismatch found (the catalog should be repaired before further use).
-    pub fn verify_consistency(&self) -> Result<()> {
-        for hash in self.list_schemas()? {
-            let path = self.path_for(&hash);
-            let bytes = match fs::read(&path) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            check_hash(&hash, &bytes, &path)?;
+    /// The names of all schema files without `.json`. No reader finds those that have
+    /// digits in upper case.
+    fn schema_files(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let name = name.to_str().and_then(|name| name.strip_suffix(".json"));
+            let name = name.filter(|name| blake3::Hash::from_hex(name).is_ok());
+            names.extend(name.map(str::to_owned));
         }
-        Ok(())
+        Ok(names)
+    }
+
+    /// Verify catalog consistency: every `<hash>.json` file in the directory can be read,
+    /// has a schema that can be used, and has the hash of this schema as its name. The
+    /// error names all files for which this is not so (the catalog should be repaired
+    /// before further use).
+    pub fn verify_consistency(&self) -> Result<()> {
+        let mut names = self.schema_files()?;
+        names.sort_unstable();
+        let problems = names.iter().filter_map(|name| match hash_of(name) {
+            Some(hash) => match self.lookup_by_hash(&hash).err()? {
+                ProtiumError::Format(reason) => Some(reason),
+                e => Some(e.to_string()),
+            },
+            None => Some(format!(
+                "{} is never found, because its name is not in lower case",
+                self.dir.join(name).with_extension("json").display()
+            )),
+        });
+        let problems: Vec<String> = problems.collect();
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(ProtiumError::Format(format!(
+            "{} of {} schemas cannot be used:\n  {}",
+            problems.len(),
+            names.len(),
+            problems.join("\n  ")
+        )))
     }
 
     /// Return a closure suitable for [`crate::ProtiumReader::new_with_resolver`].
@@ -208,41 +226,21 @@ impl Catalog {
 
 /// Compare the hash of the JSON in the file at `path` with the one in its name.
 fn check_hash(hash: &blake3::Hash, json: &[u8], path: &Path) -> Result<()> {
-    let canonical = canonicalize_json(json).map_err(|e| {
-        ProtiumError::Format(format!(
-            "catalog inconsistency: file {} is not valid JSON: {e}",
-            path.display(),
-        ))
-    })?;
+    let canonical = canonicalize_json(json)
+        .map_err(|e| ProtiumError::Format(format!("{} is not valid JSON: {e}", path.display())))?;
     let computed = blake3::hash(&canonical);
     if computed != *hash {
         return Err(ProtiumError::Format(format!(
-            "catalog inconsistency: filename hash {} does not match content hash {} (file: {})",
-            hash.to_hex(),
-            computed.to_hex(),
+            "{} was changed or renamed: the hash of its content is {}",
             path.display(),
+            computed.to_hex(),
         )));
     }
     Ok(())
 }
 
-fn hex_decode_32(s: &str, out: &mut [u8; 32]) -> std::result::Result<(), ()> {
-    if s.len() != 64 {
-        return Err(());
-    }
-    for (i, byte) in out.iter_mut().enumerate() {
-        let hi = hex_digit(s.as_bytes()[i * 2])?;
-        let lo = hex_digit(s.as_bytes()[i * 2 + 1])?;
-        *byte = (hi << 4) | lo;
-    }
-    Ok(())
-}
-
-fn hex_digit(b: u8) -> std::result::Result<u8, ()> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(()),
-    }
+/// The hash in the name of a schema file, if it is written as readers look for it.
+fn hash_of(name: &str) -> Option<blake3::Hash> {
+    let hash = blake3::Hash::from_hex(name).ok()?;
+    (hash.to_hex().as_str() == name).then_some(hash)
 }

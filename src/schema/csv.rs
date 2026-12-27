@@ -19,10 +19,15 @@
 //!
 //! Integers that a number type would change make the column `Utf8`: those with leading
 //! zeros or a plus sign (`007`, `+49`), those too long for an `i64`, and those beyond
-//! 2^53 in a column that also has fractions.
+//! 2^53 in a column that also has fractions. So do numbers that are out of the range of
+//! an `f64`, such as `1e400`.
 //!
 //! A column without a name in the header is called `col_0`, `col_1`, … after its
 //! position; see [`crate::schema::csv::column_names`].
+//!
+//! Blank lines are not rows. The fields that a short row does not have are empty, and a
+//! row with more fields than the first line is an error, unless the additional ones are
+//! empty.
 //!
 //! Default null sentinels: `""`, `"NULL"`, `"null"`, `"NA"`.
 //!
@@ -32,6 +37,9 @@
 //! * All columns are either `Primitive(I64)`, `Primitive(F64)`, `Uuid` or `Utf8`.
 //! * An all-null column defaults to `Utf8` (not enough information to infer).
 
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -39,9 +47,10 @@ use crate::{
     ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumError, Result, Schema,
 };
 
+use super::columns_in_order;
 use super::encodings::default_encodings;
-use super::row_view::{PresenceIndex, RowView};
-use super::text::is_uuid;
+use super::row_view::{JsonValue, PresenceIndex, RowView};
+use super::text::{hex_encode, is_uuid};
 
 // ---------------------------------------------------------------------------
 // Public options
@@ -87,14 +96,14 @@ impl Default for CsvInferOptions {
 /// for CSV parse errors, or [`ProtiumError::Schema`] if the resulting schema
 /// fails validation.
 pub fn schema_from_csv(path: &Path) -> Result<Schema> {
-    let content = std::fs::read_to_string(path).map_err(ProtiumError::Io)?;
-    schema_from_csv_str_with_options(&content, &CsvInferOptions::default())
+    schema_from_csv_with_options(path, &CsvInferOptions::default())
 }
 
 /// Infer a Protium [`Schema`] from a CSV file with custom [`CsvInferOptions`].
 pub fn schema_from_csv_with_options(path: &Path, opts: &CsvInferOptions) -> Result<Schema> {
-    let content = std::fs::read_to_string(path).map_err(ProtiumError::Io)?;
-    schema_from_csv_str_with_options(&content, opts)
+    let mut inferrer = CsvInferrer::new(opts.clone());
+    inferrer.add_reader(File::open(path)?)?;
+    inferrer.schema()
 }
 
 /// Infer a Protium [`Schema`] from an in-memory CSV string.
@@ -110,6 +119,29 @@ pub fn schema_from_csv_str_with_options(csv: &str, opts: &CsvInferOptions) -> Re
     let mut inferrer = CsvInferrer::new(opts.clone());
     inferrer.add(csv)?;
     inferrer.schema()
+}
+
+/// Read CSV from `input`, which needs no buffer. Rows can have different numbers of fields.
+///
+/// # Errors
+///
+/// Returns [`ProtiumError::Io`] if the start of `input` cannot be read.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
+pub fn reader(
+    mut input: impl Read,
+    delimiter: u8,
+    has_headers: bool,
+) -> Result<csv::Reader<impl Read>> {
+    // The csv crate finds no rows if the first read, from a pipe, gives a byte order mark and
+    // nothing else. A mark has three bytes.
+    let mut start = Vec::new();
+    input.by_ref().take(4).read_to_end(&mut start)?;
+    Ok(csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(has_headers)
+        .flexible(true)
+        .from_reader(Cursor::new(start).chain(input)))
 }
 
 /// The column names for the fields of a CSV header.
@@ -133,6 +165,28 @@ pub fn column_names<'a>(header: impl IntoIterator<Item = &'a str>) -> Vec<String
             name
         })
         .collect()
+}
+
+/// Check that a row has no more fields than the first line, which has one for each of the
+/// `columns`. Additional fields may be empty: some programs end every row with a
+/// delimiter.
+///
+/// `row` is the number of the row, for the message.
+///
+/// # Errors
+///
+/// Returns [`ProtiumError::Format`] if there is a value without a column.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
+pub fn check_fields(row: usize, record: &csv::StringRecord, columns: usize) -> Result<()> {
+    let fields = record.len();
+    if fields <= columns || record.iter().skip(columns).all(str::is_empty) {
+        return Ok(());
+    }
+    Err(ProtiumError::Format(format!(
+        "row {row} has {fields} fields, but the first line has {columns}. Check the \
+         delimiter, and put texts that contain it in quotes"
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -192,7 +246,7 @@ impl ColState {
                 }
                 _ => ScalarKind::Utf8,
             }
-        } else if value.parse::<f64>().is_ok() {
+        } else if value.parse().is_ok_and(|float| is_in_range(value, float)) {
             ScalarKind::Float
         } else if is_uuid(value) {
             ScalarKind::Uuid
@@ -247,54 +301,21 @@ fn is_canonical(integer: &str) -> bool {
     integer == "0" || !digits.starts_with(['0', '+'])
 }
 
-/// Preprocess a CSV string so blank lines are replaced by null-sentinel rows.
-///
-/// The csv crate may skip completely blank lines without producing records.
-/// Replacing them with `n_cols` empty quoted fields (`"","",…`) ensures they
-/// are parsed as actual null rows.
-fn normalize_blank_lines(csv: &str, n_cols: usize, delimiter: u8) -> String {
-    // Build a null row: n_cols quoted empty fields separated by the delimiter.
-    // Using `""` avoids ambiguity between "blank line" and "empty field".
-    let delim = char::from(delimiter);
-    let null_row: String = std::iter::repeat_n("\"\"", n_cols)
-        .collect::<Vec<_>>()
-        .join(&delim.to_string());
-
-    let mut out = String::with_capacity(csv.len() + 16);
-    let mut chars = csv.chars().peekable();
-    // We track whether we're at the start of a line to detect blank lines.
-    let mut at_line_start = true;
-    let mut current_line_blank = true;
-
-    while let Some(ch) = chars.next() {
-        if ch == '\n' {
-            if at_line_start || current_line_blank {
-                // Blank line — replace with null row.
-                out.push_str(&null_row);
-            }
-            out.push('\n');
-            at_line_start = true;
-            current_line_blank = true;
-        } else if ch == '\r' {
-            // Skip bare \r (will be followed by \n).
-            if at_line_start || current_line_blank {
-                if chars.peek() != Some(&'\n') {
-                    out.push_str(&null_row);
-                    out.push('\r');
-                }
-            } else {
-                out.push(ch);
-            }
-        } else {
-            out.push(ch);
-            at_line_start = false;
-            current_line_blank = false;
-        }
+/// Whether `float` is the number in `text`, apart from its last digits. It is not if the
+/// number is so large that the float is infinite, or so small that the float is 0.
+// Public only for the program, which is a crate of its own.
+#[doc(hidden)]
+#[inline]
+pub fn is_in_range(text: &str, float: f64) -> bool {
+    let has = |digits: std::ops::RangeInclusive<u8>| {
+        let mut number = text.bytes().take_while(|c| !matches!(c, b'e' | b'E'));
+        number.any(|c| digits.contains(&c))
+    };
+    match float {
+        f64::INFINITY | f64::NEG_INFINITY => !has(b'0'..=b'9'),
+        0.0 => !has(b'1'..=b'9'),
+        _ => true,
     }
-    // If the input ended without a final newline and the last "line" was blank,
-    // replace it (rare, but handle gracefully).
-    // (We don't add a trailing newline here; the csv crate handles EOFs fine.)
-    out
 }
 
 /// Infers one [`Schema`] for the rows of several CSV files.
@@ -320,23 +341,21 @@ impl CsvInferrer {
 
     /// Take the rows of one more file into account.
     pub fn add(&mut self, csv: &str) -> Result<()> {
-        let opts = &self.opts;
-        let reader = |csv| {
-            csv::ReaderBuilder::new()
-                .delimiter(opts.delimiter)
-                .has_headers(opts.has_header)
-                .flexible(true)
-                .from_reader(csv)
-        };
-        let error = |place: &str, e| ProtiumError::Format(format!("CSV {place} error: {e}"));
+        self.add_reader(csv.as_bytes())
+    }
 
-        let mut header = reader(csv.as_bytes());
+    /// Like [`CsvInferrer::add`], but keeps only one row in memory. `csv` needs no buffer.
+    pub fn add_reader(&mut self, csv: impl Read) -> Result<()> {
+        let opts = &self.opts;
+        let mut reader = reader(csv, opts.delimiter, opts.has_header)?;
+        // Without a header, this is the first row, which is read as a row too.
+        let first = reader
+            .headers()
+            .map_err(|e| ProtiumError::Format(format!("CSV header error: {e}")))?;
         let names = if opts.has_header {
-            column_names(header.headers().map_err(|e| error("header", e))?)
+            column_names(first)
         } else {
-            let first = header.records().next().transpose();
-            let columns = first.map_err(|e| error("peek", e))?.map_or(0, |r| r.len());
-            (0..columns).map(|i| format!("col_{i}")).collect()
+            (0..first.len()).map(|i| format!("col_{i}")).collect()
         };
         if names.is_empty() {
             return Err(ProtiumError::Schema {
@@ -347,13 +366,16 @@ impl CsvInferrer {
         let places = places(&mut self.columns, names, self.files > 0);
         self.files += 1;
 
-        // Blank lines may be silently skipped by the csv crate instead of producing an
-        // empty record, so they become rows of empty fields.
-        let normalized = normalize_blank_lines(csv, places.len(), opts.delimiter);
-        for (row, record) in reader(normalized.as_bytes()).records().enumerate() {
-            let record = record.map_err(|e| {
-                ProtiumError::Format(format!("CSV parse error at row {}: {e}", row + 1))
-            })?;
+        let parse_error =
+            |row, e| ProtiumError::Format(format!("CSV parse error at row {row}: {e}"));
+        let mut record = csv::StringRecord::new();
+        let mut row = 1;
+        while reader
+            .read_record(&mut record)
+            .map_err(|e| parse_error(row, e))?
+        {
+            check_fields(row, &record, places.len())?;
+            row += 1;
             for (i, &place) in places.iter().enumerate() {
                 // Fields that a short row does not have are null.
                 let field = record.get(i).unwrap_or("");
@@ -409,9 +431,11 @@ fn places(columns: &mut Vec<(String, ColState)>, names: Vec<String>, more: bool)
 #[derive(Debug, Clone)]
 pub struct CsvWriteOptions {
     /// When `true`, return an error instead of JSON-stringifying [`LogicalColumn::List`],
-    /// [`LogicalColumn::Map`], and [`LogicalColumn::Union`] columns.
+    /// [`LogicalColumn::Map`], and [`LogicalColumn::Union`] columns, also inside of
+    /// structs, dictionaries and values that can be null.
     ///
-    /// [`LogicalColumn::Struct`] always flattens to dotted sub-columns regardless of this flag.
+    /// [`LogicalColumn::Struct`] flattens to dotted sub-columns regardless of this flag,
+    /// except in the values of a dictionary, which are JSON too.
     pub strict: bool,
     /// Field delimiter byte. Default: `b','`.
     pub delimiter: u8,
@@ -448,12 +472,12 @@ struct FlatCol<'a> {
 
 impl FlatCol<'_> {
     /// Format the cell for logical row `row`; empty if any wrapper is null.
-    fn cell_at(&self, row: usize) -> String {
+    fn cell_at(&self, row: usize) -> Result<String> {
         let mut idx = row;
         for gate in &self.gates {
             match gate.compact(idx) {
                 Some(compacted) => idx = compacted,
-                None => return String::new(),
+                None => return Ok(String::new()),
             }
         }
         format_cell(&self.source, idx)
@@ -505,25 +529,12 @@ fn flatten_column<'a>(
             flatten_column(prefix, value, inner, &inner_gates, opts, flat)?;
         }
 
-        // ── Nullable<Nullable<…>> or Nullable<non-Struct> ────────────────────
-        // The outer Nullable stays as a single flat column; `format_cell` already
-        // handles Nullable variants recursively.
-        (LogicalColumn::Nullable { .. }, _) => {
-            push_simple(prefix, lc, lt, gates, flat)?;
-        }
-
-        // ── List / Map / Union → JSON-stringify or strict error ───────────────
-        (
-            LogicalColumn::List { .. } | LogicalColumn::Map { .. } | LogicalColumn::Union { .. },
-            _,
-        ) => {
-            if opts.strict {
-                let type_name = match lc {
-                    LogicalColumn::List { .. } => "List",
-                    LogicalColumn::Map { .. } => "Map",
-                    LogicalColumn::Union { .. } => "Union",
-                    _ => unreachable!(),
-                };
+        // ── Everything else → one flat column ────────────────────────────────
+        // `format_cell` handles the other Nullable variants recursively.
+        _ => {
+            if opts.strict
+                && let Some(type_name) = json_cell_type(lt)
+            {
                 return Err(ProtiumError::Schema {
                     column: prefix.to_string(),
                     reason: format!(
@@ -533,31 +544,28 @@ fn flatten_column<'a>(
                     ),
                 });
             }
-            push_simple(prefix, lc, lt, gates, flat)?;
-        }
-
-        // ── Everything else → one flat column ────────────────────────────────
-        _ => {
-            push_simple(prefix, lc, lt, gates, flat)?;
+            flat.push(FlatCol {
+                header: prefix.to_string(),
+                source: RowView::new(lc, lt)?,
+                gates: gates.to_vec(),
+            });
         }
     }
     Ok(())
 }
 
-/// Push a single non-struct flat column that sits inside `gates`.
-fn push_simple<'a>(
-    header: &str,
-    source: &'a LogicalColumn,
-    lt: &'a LogicalType,
-    gates: &[Rc<PresenceIndex<'a>>],
-    flat: &mut Vec<FlatCol<'a>>,
-) -> Result<()> {
-    flat.push(FlatCol {
-        header: header.to_string(),
-        source: RowView::new(source, lt)?,
-        gates: gates.to_vec(),
-    });
-    Ok(())
+/// The type whose values [`format_cell`] writes as JSON, if `lt` is or holds one.
+fn json_cell_type(lt: &LogicalType) -> Option<&'static str> {
+    match lt {
+        LogicalType::Struct { .. } => Some("Struct"),
+        LogicalType::List { .. } => Some("List"),
+        LogicalType::Map { .. } => Some("Map"),
+        LogicalType::Union { .. } => Some("Union"),
+        LogicalType::Nullable { inner } | LogicalType::Dictionary { inner } => {
+            json_cell_type(inner)
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -575,8 +583,8 @@ fn push_simple<'a>(
 /// - **Binary**: lowercase hex encoding.
 /// - **Decimal128**, **Decimal256**: all the fractional digits of its scale (`12.30`).
 /// - **Date**: `YYYY-MM-DD`.
-/// - **Datetime**: `YYYY-MM-DDTHH:MM:SSZ`, with fractional seconds in the
-///   column's unit when there are any.
+/// - **Datetime**: `YYYY-MM-DDTHH:MM:SS`, with fractional seconds in the
+///   column's unit when there are any, and a `Z` at the end if it has a time zone.
 /// - **Time**, **Duration**: `HH:MM:SS`, with fractional seconds likewise.
 /// - **Uuid**: lowercase with hyphens.
 /// - **Nullable\<T\>**: empty cell when null, T-formatted when present.
@@ -592,7 +600,7 @@ fn push_simple<'a>(
 /// # Errors
 ///
 /// Returns [`ProtiumError::Schema`] if a column referenced in `schema` is
-/// missing from `columns`, or if the row count is inconsistent.
+/// missing from `columns` or does not have its type, or if the row count is inconsistent.
 pub fn write_csv<W: std::io::Write>(
     schema: &Schema,
     columns: &std::collections::HashMap<String, LogicalColumn>,
@@ -605,14 +613,16 @@ pub fn write_csv<W: std::io::Write>(
 ///
 /// Struct columns are always flattened to dotted sub-columns (e.g. `addr.street`).
 /// When `options.strict` is `true`, List / Map / Union columns produce an error
-/// instead of being JSON-stringified.
+/// instead of being JSON-stringified, also inside of other types.
 ///
 /// # Errors
 ///
 /// Returns [`ProtiumError::Schema`] if:
-/// - A column referenced in `schema` is missing from `columns`.
+/// - A column referenced in `schema` is missing from `columns`, or does not have its type.
 /// - Row counts are inconsistent across top-level columns.
-/// - `options.strict` is `true` and a List / Map / Union column is encountered.
+/// - `options.strict` is `true` and a cell would have to hold JSON.
+/// - Two columns would have the same name, such as `addr.zip` and the field `zip` of
+///   the struct `addr`.
 pub fn write_csv_with_options<W: std::io::Write>(
     schema: &Schema,
     columns: &std::collections::HashMap<String, LogicalColumn>,
@@ -621,43 +631,25 @@ pub fn write_csv_with_options<W: std::io::Write>(
 ) -> Result<()> {
     use std::io::Write as IoWrite;
 
-    // Resolve top-level columns in schema order.
-    let top_cols: Vec<(&str, &LogicalColumn, &LogicalType)> = schema
-        .columns
-        .iter()
-        .map(|spec| {
-            let lc = columns
-                .get(&spec.name)
-                .ok_or_else(|| ProtiumError::Schema {
-                    column: spec.name.clone(),
-                    reason: "column present in schema but missing from data map".into(),
-                })?;
-            Ok((spec.name.as_str(), lc, &spec.logical_type))
-        })
-        .collect::<Result<_>>()?;
-
-    if top_cols.is_empty() {
+    let (columns, row_count) = columns_in_order(schema, columns)?;
+    if columns.is_empty() {
         return Ok(());
-    }
-
-    // Check row count consistency across top-level columns.
-    let row_count = top_cols[0].1.row_count();
-    for (name, lc, _) in &top_cols {
-        if lc.row_count() != row_count {
-            return Err(ProtiumError::Schema {
-                column: (*name).to_string(),
-                reason: format!(
-                    "row count mismatch: expected {row_count}, got {}",
-                    lc.row_count()
-                ),
-            });
-        }
     }
 
     // Flatten all top-level columns into a list of FlatCol entries.
     let mut flat: Vec<FlatCol<'_>> = Vec::new();
-    for (col_name, lc, lt) in &top_cols {
-        flatten_column(col_name, lc, lt, &[], options, &mut flat)?;
+    for (spec, column) in columns {
+        let lt = &spec.logical_type;
+        flatten_column(&spec.name, column, lt, &[], options, &mut flat)?;
+    }
+    let mut names = HashSet::with_capacity(flat.len());
+    if let Some(second) = flat.iter().find(|fc| !names.insert(fc.header.as_str())) {
+        return Err(ProtiumError::Schema {
+            column: second.header.clone(),
+            reason: "two columns would have this name in a CSV file, where the fields of a \
+                     struct are columns with a dot in the name; use JSON or Parquet instead"
+                .into(),
+        });
     }
 
     // Build a csv::Writer wrapping our writer.
@@ -672,8 +664,12 @@ pub fn write_csv_with_options<W: std::io::Write>(
         .map_err(|e| ProtiumError::Format(format!("CSV write error: {e}")))?;
 
     // Data rows.
+    let mut record = Vec::with_capacity(flat.len());
     for row in 0..row_count {
-        let record: Vec<String> = flat.iter().map(|fc| fc.cell_at(row)).collect();
+        record.clear();
+        for fc in &flat {
+            record.push(fc.cell_at(row)?);
+        }
         csv_wtr
             .write_record(&record)
             .map_err(|e| ProtiumError::Format(format!("CSV write error: {e}")))?;
@@ -690,15 +686,15 @@ pub fn write_csv_with_options<W: std::io::Write>(
 ///
 /// This is called from [`FlatCol::cell_at`] after null-checks and compaction
 /// have already been applied — `row` indexes the view's own column.
-fn format_cell(view: &RowView<'_>, row: usize) -> String {
-    match view.col {
+fn format_cell(view: &RowView<'_>, row: usize) -> Result<String> {
+    Ok(match view.col {
         LogicalColumn::Primitive(cd) => format_column_data_cell(cd, row),
         LogicalColumn::Utf8(v) => v.get(row).unwrap_or_default().to_owned(),
         LogicalColumn::Binary(v) => v.get(row).map(hex_encode).unwrap_or_default(),
-        LogicalColumn::Nullable { .. } => view
-            .compact(row)
-            .map(|idx| format_cell(&view.children[0], idx))
-            .unwrap_or_default(),
+        LogicalColumn::Nullable { .. } => match view.compact(row) {
+            Some(idx) => format_cell(&view.children[0], idx)?,
+            None => String::new(),
+        },
         // Semantic types — render as human-readable strings.
         LogicalColumn::Bool(v) => v.get(row).map(|b| b.to_string()).unwrap_or_default(),
         LogicalColumn::Decimal128 { .. }
@@ -712,16 +708,15 @@ fn format_cell(view: &RowView<'_>, row: usize) -> String {
         // Dictionary{inner}: look up the dictionary entry for this row's index.
         LogicalColumn::Dictionary { indices, .. } => {
             let idx = indices.get(row).copied().unwrap_or(0) as usize;
-            format_cell(&view.children[0], idx)
+            format_cell(&view.children[0], idx)?
         }
         // Nested / complex types: stringify as compact JSON.
         LogicalColumn::Struct { .. }
         | LogicalColumn::List { .. }
         | LogicalColumn::Map { .. }
-        | LogicalColumn::Union { .. } => logical_column_row_to_json(view, row)
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
-    }
+        | LogicalColumn::Union { .. } => serde_json::to_string(&JsonValue { view, row })
+            .map_err(|e| ProtiumError::Format(format!("CSV write error: {e}")))?,
+    })
 }
 
 /// Format a [`ColumnData`] value at `row` as a display string.
@@ -740,142 +735,6 @@ fn format_column_data_cell(cd: &ColumnData, row: usize) -> String {
         ColumnData::F64(v) => v.get(row).map(|x| x.to_string()).unwrap_or_default(),
         ColumnData::Bytes(v) => hex_encode(v.as_slice()),
     }
-}
-
-/// Hex-encode a byte slice.
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Attempt to convert a single row of a [`LogicalColumn`] to a
-/// [`serde_json::Value`] for use as a CSV cell.
-fn logical_column_row_to_json(view: &RowView<'_>, row: usize) -> Option<serde_json::Value> {
-    use serde_json::{Value, json};
-    match view.col {
-        LogicalColumn::Primitive(cd) => Some(column_data_row_to_json(cd, row)),
-        LogicalColumn::Utf8(v) => v.get(row).map(|s| Value::String(s.to_owned())),
-        LogicalColumn::Binary(v) => v.get(row).map(|b| Value::String(hex_encode(b))),
-        LogicalColumn::Struct { fields } => {
-            let mut obj = serde_json::Map::new();
-            for ((name, _), child) in fields.iter().zip(&view.children) {
-                if let Some(val) = logical_column_row_to_json(child, row) {
-                    obj.insert(name.clone(), val);
-                }
-            }
-            Some(Value::Object(obj))
-        }
-        LogicalColumn::List { offsets, .. } => {
-            let start = *offsets.get(row)? as usize;
-            let end = *offsets.get(row + 1)? as usize;
-            let arr: Vec<Value> = (start..end)
-                .filter_map(|i| logical_column_row_to_json(&view.children[0], i))
-                .collect();
-            Some(Value::Array(arr))
-        }
-        LogicalColumn::Map { offsets, .. } => {
-            let start = *offsets.get(row)? as usize;
-            let end = *offsets.get(row + 1)? as usize;
-            let mut obj = serde_json::Map::new();
-            for i in start..end {
-                let k = logical_column_row_to_json(&view.children[0], i)
-                    .map(|v| match v {
-                        Value::String(s) => s,
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                let v = logical_column_row_to_json(&view.children[1], i).unwrap_or(Value::Null);
-                obj.insert(k, v);
-            }
-            Some(Value::Object(obj))
-        }
-        LogicalColumn::Nullable { .. } => match view.compact(row) {
-            Some(idx) => logical_column_row_to_json(&view.children[0], idx),
-            None => Some(Value::Null),
-        },
-        LogicalColumn::Union { tags, variants } => {
-            let tag = *tags.get(row)? as usize;
-            let (vname, _) = variants.get(tag)?;
-            let vrow = view.compact(row)?;
-            let val = logical_column_row_to_json(&view.children[tag], vrow).unwrap_or(Value::Null);
-            Some(json!({ vname.as_str(): val }))
-        }
-        // Dictionary{inner}: look up the dictionary entry for this row's index.
-        LogicalColumn::Dictionary { indices, .. } => {
-            let idx = *indices.get(row)? as usize;
-            logical_column_row_to_json(&view.children[0], idx)
-        }
-        LogicalColumn::Bool(v) => v.get(row).map(|&b| Value::Bool(b)),
-        // Semantic types — render as JSON strings.
-        LogicalColumn::Decimal128 { .. }
-        | LogicalColumn::Date32 { .. }
-        | LogicalColumn::Date64 { .. }
-        | LogicalColumn::Datetime { .. }
-        | LogicalColumn::Time { .. }
-        | LogicalColumn::Duration { .. }
-        | LogicalColumn::Decimal256 { .. }
-        | LogicalColumn::Uuid(_) => view.text(row).map(Value::String),
-    }
-}
-
-/// Convert a single [`ColumnData`] element at `row` to a [`serde_json::Value`].
-fn column_data_row_to_json(cd: &ColumnData, row: usize) -> serde_json::Value {
-    use serde_json::Value;
-    match cd {
-        ColumnData::I8(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::I16(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::I32(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::I64(v) => v.get(row).map(|x| json_number(*x)).unwrap_or(Value::Null),
-        ColumnData::U8(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::U16(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::U32(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::U64(v) => v
-            .get(row)
-            .map(|x| json_number(*x as i64))
-            .unwrap_or(Value::Null),
-        ColumnData::F16(v) => v
-            .get(row)
-            .and_then(|x| serde_json::Number::from_f64(x.to_f64()))
-            .map_or(Value::Null, Value::Number),
-        ColumnData::F32(v) => v
-            .get(row)
-            .map(|x| {
-                serde_json::Number::from_f64(*x as f64)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null),
-        ColumnData::F64(v) => v
-            .get(row)
-            .map(|x| {
-                serde_json::Number::from_f64(*x)
-                    .map(Value::Number)
-                    .unwrap_or(Value::Null)
-            })
-            .unwrap_or(Value::Null),
-        ColumnData::Bytes(v) => Value::String(hex_encode(v.as_slice())),
-    }
-}
-
-fn json_number(n: i64) -> serde_json::Value {
-    serde_json::Value::Number(serde_json::Number::from(n))
 }
 
 // ---------------------------------------------------------------------------
@@ -977,6 +836,137 @@ mod tests {
             })
             .collect();
         assert_eq!(parsed[1][0], ""); // null row produces empty cell
+    }
+
+    /// The cells of a CSV file with one column.
+    fn cells(lt: LogicalType, column: LogicalColumn) -> Vec<String> {
+        let schema = Schema::new(vec![ColumnSpec::new("v", lt, vec![])]);
+        let mut out = Vec::new();
+        write_csv(&schema, &HashMap::from([("v".into(), column)]), &mut out).unwrap();
+        csv::Reader::from_reader(out.as_slice())
+            .records()
+            .map(|record| record.unwrap()[0].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn numbers_in_lists_maps_and_unions_are_exact() {
+        use ColumnData::*;
+        let numbers = [
+            (I8(vec![i8::MIN, i8::MAX]), "[-128,127]"),
+            (I16(vec![i16::MIN, i16::MAX]), "[-32768,32767]"),
+            (I32(vec![i32::MIN, i32::MAX]), "[-2147483648,2147483647]"),
+            (
+                I64(vec![i64::MIN, i64::MAX]),
+                "[-9223372036854775808,9223372036854775807]",
+            ),
+            (U8(vec![0, u8::MAX]), "[0,255]"),
+            (U16(vec![0, u16::MAX]), "[0,65535]"),
+            (U32(vec![0, u32::MAX]), "[0,4294967295]"),
+            (U64(vec![0, u64::MAX]), "[0,18446744073709551615]"),
+            (
+                F16([-0.5, 65504.0].map(crate::f16::from_f32).into()),
+                "[-0.5,65504.0]",
+            ),
+            (F32(vec![-0.5, 0.1]), "[-0.5,0.1]"),
+            (F64(vec![0.1, -1.5]), "[0.1,-1.5]"),
+            // JSON does not have these.
+            (F64(vec![f64::NAN, f64::INFINITY]), "[null,null]"),
+        ];
+        for (values, want) in numbers {
+            let inner = Box::new(LogicalType::Primitive {
+                data_type: values.data_type(),
+            });
+            let list = LogicalColumn::List {
+                offsets: vec![0, 2],
+                values: Box::new(LogicalColumn::Primitive(values)),
+            };
+            assert_eq!(cells(LogicalType::List { inner }, list), [want]);
+        }
+
+        let u64s = || LogicalColumn::Primitive(U64(vec![u64::MAX]));
+        let number = || LogicalType::Primitive {
+            data_type: DataType::U64,
+        };
+        let map = LogicalType::Map {
+            key: Box::new(number()),
+            value: Box::new(number()),
+        };
+        let entries = LogicalColumn::Map {
+            offsets: vec![0, 1],
+            keys: Box::new(u64s()),
+            values: Box::new(u64s()),
+        };
+        assert_eq!(
+            cells(map, entries),
+            [r#"{"18446744073709551615":18446744073709551615}"#]
+        );
+        let union = LogicalType::Union {
+            variants: vec![("n".into(), number())],
+        };
+        let values = LogicalColumn::Union {
+            tags: vec![0],
+            variants: vec![("n".into(), u64s())],
+        };
+        assert_eq!(cells(union, values), [r#"{"n":18446744073709551615}"#]);
+    }
+
+    #[test]
+    fn keys_of_maps_are_the_text_of_the_value() {
+        let strings = LogicalColumn::utf8(["a \"b\"", "3"]).unwrap();
+        let entries: [(LogicalType, _, _); 4] = [
+            (LogicalType::Utf8, strings, r#"{"a \"b\"":true,"3":true}"#),
+            (
+                LogicalType::Primitive {
+                    data_type: DataType::F32,
+                },
+                LogicalColumn::Primitive(ColumnData::F32(vec![0.1, f32::NAN])),
+                r#"{"0.1":true,"null":true}"#,
+            ),
+            (
+                LogicalType::Bool,
+                LogicalColumn::Bool(vec![true, false]),
+                r#"{"true":true,"false":true}"#,
+            ),
+            (
+                LogicalType::List {
+                    inner: Box::new(LogicalType::Bool),
+                },
+                LogicalColumn::List {
+                    offsets: vec![0, 0, 2],
+                    values: Box::new(LogicalColumn::Bool(vec![true, false])),
+                },
+                r#"{"[]":true,"[true,false]":true}"#,
+            ),
+        ];
+        for (key, keys, want) in entries {
+            let map = LogicalType::Map {
+                key: Box::new(key),
+                value: Box::new(LogicalType::Bool),
+            };
+            let entries = LogicalColumn::Map {
+                offsets: vec![0, 2],
+                keys: Box::new(keys),
+                values: Box::new(LogicalColumn::Bool(vec![true; 2])),
+            };
+            assert_eq!(cells(map, entries), [want]);
+        }
+    }
+
+    /// Parquet files can have maps like that.
+    #[test]
+    fn entries_of_a_map_with_the_same_key_are_all_written() {
+        let map = LogicalType::Map {
+            key: Box::new(LogicalType::Utf8),
+            value: Box::new(LogicalType::Bool),
+        };
+        let entries = LogicalColumn::Map {
+            offsets: vec![0, 0, 3],
+            keys: Box::new(LogicalColumn::utf8(["a", "b", "a"]).unwrap()),
+            values: Box::new(LogicalColumn::Bool(vec![true, true, false])),
+        };
+        let want = ["{}", r#"{"a":true,"b":true,"a":false}"#];
+        assert_eq!(cells(map, entries), want);
     }
 
     #[test]

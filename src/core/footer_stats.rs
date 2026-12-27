@@ -10,6 +10,8 @@
 //!    [`crate::ProtiumWriter`] at write time to build these structures from
 //!    [`crate::LogicalColumn`] data before it is encoded.
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::hash::Hash;
 
 use foldhash::HashSet;
@@ -17,6 +19,7 @@ use foldhash::HashSet;
 use super::coder::ColumnData;
 use super::float_order::{TotalOrder, finite_bounds};
 use super::int256::I256;
+use super::rows::take_rows;
 use super::schema::{DateUnit, LogicalColumn, LogicalType, TimeUnit};
 
 // ---------------------------------------------------------------------------
@@ -149,6 +152,11 @@ impl MinMaxValue {
             Self::Binary(bytes) => bytes.len() >= STATS_TRUNCATE_BYTES,
             _ => false,
         }
+    }
+
+    /// Compare two values of the same type. Floats are ordered as by [`f64::total_cmp`].
+    pub fn total_cmp(&self, other: &Self) -> Ordering {
+        mmv_cmp(self, other)
     }
 }
 
@@ -402,6 +410,31 @@ pub fn filter_might_contain_mmv(filter: &ContainmentFilter, value: &MinMaxValue)
     }
 }
 
+/// The entries of a dictionary that rows use. `None` if some are not used and the entries are
+/// nested.
+fn used_entries<'a>(
+    dictionary: &'a LogicalColumn,
+    indices: &[u32],
+) -> Option<Cow<'a, LogicalColumn>> {
+    let mut used = vec![false; dictionary.row_count()];
+    let mut unused = used.len();
+    for &index in indices {
+        // Most dictionaries are used soon, and the rest of the rows makes no difference.
+        if unused == 0 {
+            break;
+        }
+        let entry = used.get_mut(index as usize)?;
+        unused -= usize::from(!*entry);
+        *entry = true;
+    }
+    if unused == 0 {
+        return Some(Cow::Borrowed(dictionary));
+    }
+    let numbered = (0..).zip(used).filter(|&(_, used)| used);
+    let numbers: Vec<u32> = numbered.map(|(number, _)| number).collect();
+    take_rows(dictionary, &numbers).ok().map(Cow::Owned)
+}
+
 // ---------------------------------------------------------------------------
 // Per-column filter computation
 // ---------------------------------------------------------------------------
@@ -537,7 +570,7 @@ fn mmv_discriminant(v: &MinMaxValue) -> u8 {
 ///   the same epoch scale).  Unit mismatch → discriminant fallback.
 /// - `Datetime`: requires same `unit` and `timezone`; compares `value`.
 ///   Unit or timezone mismatch → discriminant fallback.
-pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> std::cmp::Ordering {
+pub(super) fn mmv_cmp(a: &MinMaxValue, b: &MinMaxValue) -> Ordering {
     use MinMaxValue::*;
     match (a, b) {
         (I8(x), I8(y)) => x.cmp(y),
@@ -684,10 +717,19 @@ pub(super) fn compute_filters_for_logical_column(
             vec![None, filter]
         }
         // --- Dictionary{inner} ---
-        (LogicalColumn::Dictionary { dictionary, .. }, LogicalType::Dictionary { inner }) => {
+        (
+            LogicalColumn::Dictionary {
+                dictionary,
+                indices,
+            },
+            LogicalType::Dictionary { inner },
+        ) => {
             // Delegate to the inner column's filter computation, then append
             // None for the trailing indices leaf.
-            let mut result = compute_filters_for_logical_column(dictionary, inner, bloom);
+            let mut result = match used_entries(dictionary, indices) {
+                Some(entries) => compute_filters_for_logical_column(&entries, inner, bloom),
+                None => vec![None; inner.physical_fields().len()],
+            };
             result.push(None); // indices leaf: no filter
             result
         }
@@ -892,8 +934,17 @@ pub(super) fn compute_stats_for_logical_column(
             vec![structure_leaf(), data]
         }
         // The dictionary's entries are the column's values. The indices come last.
-        (LC::Dictionary { dictionary, .. }, LT::Dictionary { inner }) => {
-            let mut result = compute_stats_for_logical_column(dictionary, inner);
+        (
+            LC::Dictionary {
+                dictionary,
+                indices,
+            },
+            LT::Dictionary { inner },
+        ) => {
+            let mut result = match used_entries(dictionary, indices) {
+                Some(entries) => compute_stats_for_logical_column(&entries, inner),
+                None => vec![PhysicalColumnStats::default(); inner.physical_fields().len()],
+            };
             result.push(structure_leaf());
             result
         }

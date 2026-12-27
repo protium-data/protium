@@ -1,4 +1,4 @@
-//! Dates and times as text, for CSV and JSON.
+//! Dates, times and bytes as text, for CSV and JSON.
 
 use crate::TimeUnit;
 
@@ -15,9 +15,9 @@ pub(crate) fn format_date64(millis: i64) -> String {
     days_to_date_string(days)
 }
 
-/// Render an `i64` count of `unit`s since the epoch as a UTC ISO 8601 timestamp.
+/// Render an `i64` count of `unit`s since the epoch as an ISO 8601 timestamp without a zone.
 ///
-/// `YYYY-MM-DDTHH:MM:SSZ`, with all the unit's fractional digits (3, 6 or 9)
+/// `YYYY-MM-DDTHH:MM:SS`, with all the unit's fractional digits (3, 6 or 9)
 /// after the seconds when they are not all zero.
 pub(crate) fn format_datetime(value: i64, unit: TimeUnit) -> String {
     let (per_second, digits) = ticks(unit);
@@ -27,9 +27,9 @@ pub(crate) fn format_datetime(value: i64, unit: TimeUnit) -> String {
     let time = seconds.rem_euclid(86_400);
     let (hh, mm, ss) = (time / 3600, time % 3600 / 60, time % 60);
     if fraction == 0 {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}Z")
+        format!("{date}T{hh:02}:{mm:02}:{ss:02}")
     } else {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}Z")
+        format!("{date}T{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}")
     }
 }
 
@@ -48,6 +48,11 @@ pub(crate) fn format_time(value: i64, unit: TimeUnit) -> String {
     } else {
         format!("{sign}{hh:02}:{mm:02}:{ss:02}.{fraction:0digits$}")
     }
+}
+
+/// Render bytes as two lowercase hex digits each.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// How many `unit`s a second has, and with how many decimal digits.
@@ -95,26 +100,22 @@ mod tests {
     fn datetimes_follow_their_unit() {
         let day = 1_714_521_600; // 2024-05-01
         for (value, unit, want) in [
-            (day, TimeUnit::Seconds, "2024-05-01T00:00:00Z"),
-            (
-                day * 1_000 + 7,
-                TimeUnit::Millis,
-                "2024-05-01T00:00:00.007Z",
-            ),
+            (day, TimeUnit::Seconds, "2024-05-01T00:00:00"),
+            (day * 1_000 + 7, TimeUnit::Millis, "2024-05-01T00:00:00.007"),
             (
                 day * 1_000_000 + 7,
                 TimeUnit::Micros,
-                "2024-05-01T00:00:00.000007Z",
+                "2024-05-01T00:00:00.000007",
             ),
             (
                 day * 1_000_000_000 + 7,
                 TimeUnit::Nanos,
-                "2024-05-01T00:00:00.000000007Z",
+                "2024-05-01T00:00:00.000000007",
             ),
-            (-1, TimeUnit::Seconds, "1969-12-31T23:59:59Z"),
-            (-1, TimeUnit::Micros, "1969-12-31T23:59:59.999999Z"),
-            (i64::MIN, TimeUnit::Nanos, "1677-09-21T00:12:43.145224192Z"),
-            (i64::MAX, TimeUnit::Nanos, "2262-04-11T23:47:16.854775807Z"),
+            (-1, TimeUnit::Seconds, "1969-12-31T23:59:59"),
+            (-1, TimeUnit::Micros, "1969-12-31T23:59:59.999999"),
+            (i64::MIN, TimeUnit::Nanos, "1677-09-21T00:12:43.145224192"),
+            (i64::MAX, TimeUnit::Nanos, "2262-04-11T23:47:16.854775807"),
         ] {
             assert_eq!(format_datetime(value, unit), want);
         }

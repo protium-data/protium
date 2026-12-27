@@ -1,5 +1,7 @@
-"""The package has one library for every CPU and, in wheels for x86-64, a faster one."""
+"""The package has one library for every CPU and, in wheels for x86-64, a faster one. It also has
+the license."""
 
+import importlib.metadata
 import importlib.util
 import os
 import re
@@ -74,3 +76,10 @@ def test_the_check_covers_the_compiled_features():
     spec.loader.exec_module(build)
     checked = re.findall(r'is_x86_feature_detected!\("(\w+)"\)', source.read_text())
     assert sorted(checked) == sorted(build.FEATURES)
+
+
+def test_the_package_contains_the_license():
+    files = importlib.metadata.files("pyprotium")
+    texts = [file.read_text() for file in files if file.name == "LICENSE"]
+    assert texts == [(PYTHON.parent / "LICENSE").read_text()]
+    assert importlib.metadata.metadata("pyprotium")["License-Expression"] == "MIT"

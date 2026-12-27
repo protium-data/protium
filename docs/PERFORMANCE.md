@@ -514,8 +514,7 @@ More rows per stripe do not always give a smaller file: encodings that adapt to 
 such as dictionaries, start again with every stripe.
 
 With one stripe all rows must fit in memory, here about 15 times the size of the Parquet
-file. CSV and JSON files are first read as a whole to find the types, unless `--schema` has
-them. A JSON file that is one large array is always read as a whole.
+file. A JSON file that is one large array is always read as a whole.
 
 ## Single arrays
 

@@ -320,7 +320,11 @@ def test_optimizer_dictionary_columns(tmp_path):
     gets back the column type they wrote."""
     n = 5000
     cells = [f"cell-{i % 7}-with-a-long-common-name" for i in range(n)]
+    codes = pa.array([i % 2 for i in range(n)], pa.int8())
+    offsets = pa.array([i // 2 for i in range(n)], pa.int32())
+    variants = [pa.array(cells[:n // 2]), pa.array(range(n // 2))]
     tab = pa.table({
+        "union": pa.UnionArray.from_dense(codes, offsets, variants, ["cell", "n"]),
         "cell": pa.array(cells),
         "nullable": pa.array([None if i % 5 == 0 else c for i, c in enumerate(cells)]),
         "nested": pa.array([[{"cell": c}] * (i % 3) for i, c in enumerate(cells)]),
@@ -572,6 +576,28 @@ def test_write_table_bad_input_raises(tmp_path):
         pyprotium.write_table(str(tmp_path / "x.protium"), 42)
 
 
+@pytest.mark.parametrize("values, type, column", [
+    ([None], pa.null(), "a"),
+    ([{"b": None}], None, "a.b"),
+    ([[None]], None, "a.item"),
+    ([[1, 2]], pa.list_(pa.int64(), 2), "a"),
+    ([[1, 2]], pa.list_view(pa.int64()), "a"),
+])
+def test_types_that_are_not_supported_name_the_column(tmp_path, values, type, column):
+    table = pa.table({"first": [1], "a": pa.array(values, type)})
+    with pytest.raises(ValueError, match=f"column '{column}': "):
+        pyprotium.write_table(str(tmp_path / "x.protium"), table)
+    with pytest.raises(ValueError, match=f"column '{column}': "):
+        pyprotium.optimize_schema(table)
+
+
+def test_pandas_columns_without_values_name_the_column(tmp_path):
+    pd = pytest.importorskip("pandas")
+    frame = pd.DataFrame({"first": [1, 2], "a": [None, None]})
+    with pytest.raises(ValueError, match="column 'a': it has no values.*Give it a type"):
+        pyprotium.write_table(str(tmp_path / "x.protium"), frame)
+
+
 def test_read_table_missing_column_raises(tmp_path):
     tab = pa.table({"x": pa.array([1, 2, 3], type=pa.int64())})
     path = str(tmp_path / "mc.protium")
@@ -677,6 +703,19 @@ def test_uuids_come_back(tmp_path):
     table = pa.table({"x": uuids, "s": pa.StructArray.from_arrays([uuids], ["id"])})
     pyprotium.write_table(path, table)
     assert pyprotium.read_table(path).equals(table)
+
+
+@pytest.mark.parametrize("codes, offsets, error", [
+    ([5, 6], [0, 0], "number 6"),
+    ([5, 7], [0, 1], "out of bounds"),
+])
+def test_unions_whose_rows_have_no_value_are_errors(tmp_path, codes, offsets, error):
+    """pyarrow creates such unions without looking at them."""
+    values = [pa.array([1]), pa.array(["a"])]
+    codes, offsets = pa.array(codes, pa.int8()), pa.array(offsets, pa.int32())
+    union = pa.UnionArray.from_dense(codes, offsets, values, ["n", "s"], [5, 7])
+    with pytest.raises(ValueError, match=error):
+        pyprotium.write_table(str(tmp_path / "t.protium"), pa.table({"u": union}))
 
 
 def test_categories_and_fixed_size_binary(tmp_path):

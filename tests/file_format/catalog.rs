@@ -14,6 +14,7 @@
 
 use std::fs;
 use std::io::Cursor;
+use std::sync::Barrier;
 
 use protium::catalog::{Catalog, schema_hash};
 use protium::{
@@ -132,7 +133,7 @@ fn write_then_read_with_resolver() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn missing_hash_surfaces_with_greppable_prefix() {
+fn missing_and_unreadable_schemas_are_told_apart() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Catalog::open(dir.path()).unwrap();
     let schema = simple_schema();
@@ -146,23 +147,28 @@ fn missing_hash_surfaces_with_greppable_prefix() {
         .unwrap();
     w.finish().unwrap();
 
-    // Now try to read it. Catalog is empty so resolver returns "not found".
-    buf.set_position(0);
-    let err = ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
-        .expect_err("must fail with not-found");
-    match err {
-        ProtiumError::Format(msg) => {
-            assert!(
-                msg.contains("schema hash") && msg.contains("not found by resolver"),
-                "expected greppable prefix, got: {msg}"
-            );
-            assert!(
-                msg.contains(&unregistered_hash.to_hex().to_string()),
-                "expected hash hex in message, got: {msg}"
-            );
-        }
-        other => panic!("expected ProtiumError::Format, got: {other:?}"),
-    }
+    // Now try to read it.
+    let mut error = || {
+        buf.set_position(0);
+        ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
+            .expect_err("there is no schema")
+    };
+    let directory = dir.path().display();
+    let hash = unregistered_hash.to_hex();
+    let missing = format!("the catalog '{directory}' does not have the schema {hash}");
+    let err = error();
+    assert!(
+        matches!(&err, ProtiumError::Format(msg) if *msg == missing),
+        "{err}"
+    );
+
+    fs::create_dir(catalog.path_for(&unregistered_hash)).unwrap();
+    let err = error();
+    let expected = |msg: &str| msg.contains(hash.as_str()) && msg.contains("directory");
+    assert!(
+        matches!(&err, ProtiumError::Io(e) if expected(&e.to_string())),
+        "{err}"
+    );
 }
 
 #[test]
@@ -187,7 +193,7 @@ fn changed_catalog_files_are_refused() {
         let err = ProtiumReader::new_with_resolver(&mut buf, &registry(), catalog.resolver())
             .expect_err("the schema is not the one of the file");
         buf.set_position(0);
-        let expected = |msg: &str| msg.contains("catalog inconsistency");
+        let expected = |msg: &str| msg.contains(&path.display().to_string());
         assert!(
             matches!(&err, ProtiumError::Format(msg) if expected(msg)),
             "{err}"
@@ -405,6 +411,85 @@ fn register_is_idempotent() {
     assert_eq!(catalog.list_schemas().unwrap().len(), 1);
 }
 
+#[test]
+fn add_schema_works_in_several_threads_at_once() {
+    let schema = simple_schema();
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path()).unwrap();
+        let start = Barrier::new(16);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    start.wait();
+                    let hash = catalog.add_schema(&schema).unwrap();
+                    // The schema is there as soon as one of them has added it.
+                    catalog.lookup_by_hash(&hash).unwrap();
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn add_schema_replaces_a_damaged_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let hash = catalog.add_schema(&simple_schema()).unwrap();
+    fs::write(catalog.path_for(&hash), "{}").unwrap();
+    catalog.add_schema(&simple_schema()).unwrap();
+    assert_eq!(catalog.lookup_by_hash(&hash).unwrap(), simple_schema());
+}
+
+/// Somebody may have formatted it. The hash does not depend on spaces.
+#[test]
+fn add_schema_keeps_a_file_with_the_same_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let hash = catalog.add_schema(&simple_schema()).unwrap();
+    let file = catalog.path_for(&hash);
+    let formatted = format!("\n{}\n", fs::read_to_string(&file).unwrap());
+    fs::write(&file, &formatted).unwrap();
+    catalog.add_schema(&simple_schema()).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), formatted);
+}
+
+#[test]
+fn add_schema_leaves_no_temporary_file_when_it_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let hash = schema_hash(&simple_schema()).unwrap();
+    // A file cannot replace a directory.
+    fs::create_dir(catalog.path_for(&hash)).unwrap();
+    catalog.add_schema(&simple_schema()).unwrap_err();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn open_existing_does_not_create_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let err = Catalog::open_existing(&missing).unwrap_err();
+    let expected = std::io::ErrorKind::NotFound;
+    assert!(
+        matches!(&err, ProtiumError::Io(e) if e.kind() == expected),
+        "{err}"
+    );
+    assert!(!missing.exists());
+
+    let hash = Catalog::open(&missing)
+        .unwrap()
+        .add_schema(&simple_schema())
+        .unwrap();
+    let catalog = Catalog::open_existing(&missing).unwrap();
+    assert_eq!(catalog.list_schemas().unwrap(), [hash]);
+
+    let file = catalog.path_for(&hash);
+    let err = Catalog::open_existing(file).unwrap_err();
+    assert!(err.to_string().contains("not a directory"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // 9. Catalog::verify_consistency returns Ok(()) on clean / Err on mismatch
 // ---------------------------------------------------------------------------
@@ -441,10 +526,10 @@ fn verify_consistency_catches_filename_content_mismatch() {
         .expect_err("mismatch must error");
     match err {
         ProtiumError::Format(msg) => {
+            let file = catalog.path_for(&hash).display().to_string();
+            let content_hash = blake3::hash(&other_canonical).to_hex();
             assert!(
-                msg.contains("catalog inconsistency")
-                    && msg.contains("filename hash")
-                    && msg.contains("does not match content hash"),
+                msg.contains(&file) && msg.contains(content_hash.as_str()),
                 "unexpected: {msg}"
             );
         }

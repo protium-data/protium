@@ -33,7 +33,7 @@ pub struct TypedCodec {
 }
 
 impl TypedCodec {
-    /// Build a `TypedCodec` around any `Pipeline`.
+    /// Build a `TypedCodec` around any `Pipeline` that [`crate::compress_with`] accepts.
     pub fn from_pipeline(pipeline: Pipeline) -> Self {
         Self { pipeline }
     }

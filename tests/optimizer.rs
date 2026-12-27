@@ -12,7 +12,7 @@ use protium::optimizer::{
 };
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, DateUnit, FieldSpec, LogicalColumn,
-    LogicalType, Pipeline, ProtiumReader, ProtiumWriter, Schema, TimeUnit, f16,
+    LogicalType, Pipeline, ProtiumError, ProtiumReader, ProtiumWriter, Schema, TimeUnit, f16,
 };
 
 // ---------------------------------------------------------------------------
@@ -885,6 +885,20 @@ fn optimize_with_snappy_terminal() {
     assert_eq!(result, LogicalColumn::Primitive(ColumnData::I32(values)));
 }
 
+/// Also for numbers, where some encodings do without it.
+#[test]
+fn unknown_terminal_is_an_error() {
+    let lt = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let numbers = LogicalColumn::Primitive(ColumnData::I64((0..500).collect()));
+    let result = Optimizer::with_terminal("foo").optimize(vec![("id".into(), lt, numbers)]);
+    assert!(
+        matches!(&result, Err(ProtiumError::UnknownCoder(id)) if id == "foo"),
+        "{result:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Parity with flat example behavior: optimizer picks an encoding that is valid
 // ---------------------------------------------------------------------------
@@ -1271,6 +1285,38 @@ fn optimize_promotes_low_cardinality_i64_to_dict() {
     } else {
         panic!("expected Dictionary column from round-trip");
     }
+}
+
+/// Arrow has dictionaries of lists.
+#[test]
+fn optimize_reaches_the_values_of_a_dictionary() {
+    let pick = |i: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % 50;
+    let texts = (0..8000).map(|i| format!("cell {}", pick(i) * 7919));
+    let lists = LogicalColumn::List {
+        offsets: (0..=4000).map(|i| i * 2).collect(),
+        values: Box::new(LogicalColumn::utf8(texts).unwrap()),
+    };
+    let column = LogicalColumn::Dictionary {
+        dictionary: Box::new(lists),
+        indices: (0..4000).collect(),
+    };
+    let boxed = |inner| Box::new(LogicalType::List { inner });
+    let lt = LogicalType::Dictionary {
+        inner: boxed(Box::new(LogicalType::Utf8)),
+    };
+    let schema = Optimizer::new()
+        .optimize(vec![("cells".into(), lt, column.clone())])
+        .unwrap();
+    let spec = &schema.columns[0];
+    let promoted = LogicalType::Dictionary {
+        inner: Box::new(LogicalType::Utf8),
+    };
+    let expected = LogicalType::Dictionary {
+        inner: boxed(Box::new(promoted)),
+    };
+    assert_eq!(spec.logical_type, expected);
+    let reshaped = reshape_to_schema_type(column, &spec.logical_type).unwrap();
+    assert_eq!(roundtrip_spec(spec, reshaped.clone()), reshaped);
 }
 
 /// Averages over a few samples repeat, but have too many digits for pcodec.
@@ -1705,6 +1751,29 @@ fn files_must_have_the_same_columns() {
             .columns
             .is_empty()
     );
+}
+
+#[test]
+fn errors_name_the_column_that_does_not_fit() {
+    let numbers = |values: Vec<i64>| LogicalColumn::Primitive(ColumnData::I64(values));
+    let lt = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let field = |name: &str| FieldSpec::new(name, lt.clone(), vec![vec![CoderSpec::new("pcodec")]]);
+    let fields = vec![field("x"), field("y")];
+    let wrong = LogicalColumn::Struct {
+        fields: vec![
+            ("x".into(), numbers(vec![1, 2])),
+            ("y".into(), numbers(vec![1, 2, 3])),
+        ],
+    };
+    let columns = vec![
+        ("a".into(), lt.clone(), numbers(vec![1, 2])),
+        ("b".into(), LogicalType::Struct { fields }, wrong),
+    ];
+    let error = Optimizer::new().optimize(columns).unwrap_err().to_string();
+    assert!(error.contains("column 'b': "), "{error}");
+    assert!(error.contains("'y'"), "{error}");
 }
 
 /// Text that repeats at a distance gets a higher zstd level, and noise does not.

@@ -20,6 +20,7 @@
 
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1050,11 +1051,88 @@ fn validate_nested_type(lt: &LogicalType, column_name: &str, depth: usize) -> Re
     Ok(())
 }
 
+/// Check the precision and scale of all decimals in a type.
+///
+/// [`ColumnSpec::validate`] does not do this, because it also decides which columns of a file
+/// can be read. How decimals are stored does not depend on their digits.
+fn validate_decimals(lt: &LogicalType, column_name: &str) -> Result<()> {
+    let (kind, most, precision, scale) = match lt {
+        LogicalType::Decimal128 { precision, scale } => ("Decimal128", 38, *precision, *scale),
+        LogicalType::Decimal256 { precision, scale } => ("Decimal256", 76, *precision, *scale),
+        LogicalType::Nullable { inner }
+        | LogicalType::List { inner }
+        | LogicalType::Dictionary { inner } => return validate_decimals(inner, column_name),
+        LogicalType::Map { key, value } => {
+            validate_decimals(key, column_name)?;
+            return validate_decimals(value, column_name);
+        }
+        LogicalType::Struct { fields } => {
+            let mut types = fields.iter().map(|field| &field.logical_type);
+            return types.try_for_each(|lt| validate_decimals(lt, column_name));
+        }
+        LogicalType::Union { variants } => {
+            let mut types = variants.iter().map(|(_, lt)| lt);
+            return types.try_for_each(|lt| validate_decimals(lt, column_name));
+        }
+        _ => return Ok(()),
+    };
+    let reason = if precision == 0 || precision > most {
+        format!("the precision of a {kind} must be 1 to {most}, not {precision}")
+    } else if scale > precision {
+        format!("the scale of a {kind} must be at most its precision of {precision}, not {scale}")
+    } else {
+        return Ok(());
+    };
+    Err(ProtiumError::Schema {
+        column: column_name.into(),
+        reason,
+    })
+}
+
 fn depth_error(column_name: &str) -> Result<()> {
     Err(ProtiumError::Schema {
         column: column_name.into(),
-        reason: format!("nested type exceeds maximum depth of {MAX_NESTED_DEPTH}"),
+        reason: format!(
+            "its type is nested more than {MAX_NESTED_DEPTH} levels deep; a list, a map, a \
+             struct, a union and a value that can be null are one level each"
+        ),
     })
+}
+
+/// Parse the JSON of a schema. It has up to three levels for one of a type, more than
+/// `serde_json` allows by default for types with [`MAX_NESTED_DEPTH`] levels.
+pub(super) fn parse_json<'a, T: Deserialize<'a>>(json: &'a [u8]) -> serde_json::Result<T> {
+    match serde_json::from_slice(json) {
+        // The parser is recursive. Without a limit, a damaged file could use up the stack.
+        Err(error) if error.is_syntax() && json_depth(json) <= 4 * MAX_NESTED_DEPTH => {
+            let mut parser = serde_json::Deserializer::from_slice(json);
+            parser.disable_recursion_limit();
+            let value = T::deserialize(&mut parser)?;
+            parser.end()?;
+            Ok(value)
+        }
+        result => result,
+    }
+}
+
+/// How many objects and arrays of `json` are inside of each other at most.
+fn json_depth(json: &[u8]) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for byte in json {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'{' | b'[' if !in_string => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' if !in_string => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 impl Schema {
@@ -1132,7 +1210,7 @@ impl Schema {
 
     /// Deserialize a schema from JSON bytes and validate it.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        let schema: Schema = serde_json::from_slice(bytes)?;
+        let schema: Schema = parse_json(bytes)?;
         if schema.version != CURRENT_SCHEMA_VERSION {
             return Err(ProtiumError::Format(format!(
                 "unsupported schema version {} (this build supports {CURRENT_SCHEMA_VERSION})",
@@ -1145,19 +1223,19 @@ impl Schema {
 
     /// Read the schema of a file. Columns that this version does not understand, because a
     /// later one wrote them, get the type [`LogicalType::Unknown`] instead of an error, so
-    /// that the others can be read.
+    /// that the others can be read. Decimals may have digits that [`validate`](Self::validate)
+    /// refuses.
     pub(crate) fn from_file(json: &[u8]) -> Result<Self> {
         let error = match Self::from_json(json) {
             Ok(schema) => return Ok(schema),
             Err(error) => error,
         };
-        let mut rest: Value = serde_json::from_slice(json)?;
+        let mut rest: Value = parse_json(json)?;
         let columns = rest.get_mut("columns").and_then(Value::as_array_mut);
         let Some(columns) = columns.map(std::mem::take) else {
             return Err(error);
         };
-        let mut unknown = false;
-        let mut read = |column: Value| {
+        let read = |column: Value| {
             let name = column.get("name").and_then(Value::as_str);
             let name = name.unwrap_or_default().to_owned();
             let spec = serde_json::from_value::<ColumnSpec>(column).map_err(|e| e.to_string());
@@ -1166,20 +1244,17 @@ impl Schema {
                 Err(ProtiumError::Schema { reason, .. }) => Err(reason),
                 Err(e) => Err(e.to_string()),
             });
-            valid.unwrap_or_else(|reason| {
-                unknown = true;
-                ColumnSpec {
-                    name,
-                    logical_type: LogicalType::Unknown { reason },
-                    encodings: Vec::new(),
-                }
+            valid.unwrap_or_else(|reason| ColumnSpec {
+                name,
+                logical_type: LogicalType::Unknown { reason },
+                encodings: Vec::new(),
             })
         };
-        let columns: Vec<_> = columns.into_iter().map(&mut read).collect();
+        let columns: Vec<_> = columns.into_iter().map(read).collect();
         let mut schema: Schema = serde_json::from_value(rest)?;
         schema.columns = columns;
         // What is wrong is not a column.
-        if !unknown || schema.version != CURRENT_SCHEMA_VERSION {
+        if schema.version != CURRENT_SCHEMA_VERSION {
             return Err(error);
         }
         schema.validate_names()?;
@@ -1190,6 +1265,7 @@ impl Schema {
     pub fn validate(&self) -> Result<()> {
         for col in &self.columns {
             col.validate()?;
+            validate_decimals(&col.logical_type, &col.name)?;
         }
         self.validate_names()
     }
@@ -1611,14 +1687,77 @@ impl LogicalColumn {
         BytesColumn::from_values(values).map(Self::Binary)
     }
 
-    /// Return the number of logical rows this column holds.
+    /// A column of type `lt` without rows. Fails for a type that this version does not know.
+    pub fn empty(lt: &LogicalType) -> Result<Self> {
+        let empty = |lt: &LogicalType| Self::empty(lt).map(Box::new);
+        Ok(match lt {
+            LogicalType::Primitive { data_type } => Self::Primitive(ColumnData::empty(*data_type)),
+            LogicalType::Utf8 => Self::Utf8(StringColumn::new()),
+            LogicalType::Binary => Self::Binary(BytesColumn::new()),
+            LogicalType::Bool => Self::Bool(Vec::new()),
+            LogicalType::Date {
+                unit: DateUnit::Days,
+            } => Self::Date32 { values: Vec::new() },
+            LogicalType::Date {
+                unit: DateUnit::Millis,
+            } => Self::Date64 { values: Vec::new() },
+            LogicalType::Datetime { .. } => Self::Datetime { values: Vec::new() },
+            LogicalType::Time { .. } => Self::Time { values: Vec::new() },
+            LogicalType::Duration { .. } => Self::Duration { values: Vec::new() },
+            LogicalType::Decimal128 { .. } => Self::Decimal128 { values: Vec::new() },
+            LogicalType::Decimal256 { .. } => Self::Decimal256 { values: Vec::new() },
+            LogicalType::Uuid => Self::Uuid(Vec::new()),
+            LogicalType::Struct { fields } => Self::Struct {
+                fields: fields
+                    .iter()
+                    .map(|field| Ok((field.name.clone(), Self::empty(&field.logical_type)?)))
+                    .collect::<Result<_>>()?,
+            },
+            LogicalType::List { inner } => Self::List {
+                offsets: vec![0],
+                values: empty(inner)?,
+            },
+            LogicalType::Map { key, value } => Self::Map {
+                offsets: vec![0],
+                keys: empty(key)?,
+                values: empty(value)?,
+            },
+            LogicalType::Nullable { inner } => Self::Nullable {
+                present: Vec::new(),
+                value: empty(inner)?,
+            },
+            LogicalType::Union { variants } => Self::Union {
+                tags: Vec::new(),
+                variants: variants
+                    .iter()
+                    .map(|(name, lt)| Ok((name.clone(), Self::empty(lt)?)))
+                    .collect::<Result<_>>()?,
+            },
+            LogicalType::Dictionary { inner } => Self::Dictionary {
+                dictionary: empty(inner)?,
+                indices: Vec::new(),
+            },
+            LogicalType::Unknown { reason } => return Err(schema_error(reason)),
+        })
+    }
+
+    /// Return the number of logical rows this column holds. A struct without fields does not
+    /// know it and has 0.
     pub fn row_count(&self) -> usize {
-        match self {
+        self.known_row_count().unwrap_or(0)
+    }
+
+    /// The number of rows, or `None` for a struct without fields, or with only such structs
+    /// as fields.
+    fn known_row_count(&self) -> Option<usize> {
+        Some(match self {
             Self::Primitive(d) => d.len(),
             Self::Utf8(v) => v.len(),
             Self::Binary(v) => v.len(),
             Self::Dictionary { indices, .. } => indices.len(),
-            Self::Struct { fields } => fields.first().map_or(0, |(_, col)| col.row_count()),
+            Self::Struct { fields } => {
+                return fields.iter().find_map(|(_, col)| col.known_row_count());
+            }
             Self::List { offsets, .. } | Self::Map { offsets, .. } => {
                 offsets.len().saturating_sub(1)
             }
@@ -1634,7 +1773,7 @@ impl LogicalColumn {
             }
             Self::Decimal256 { values } => values.len(),
             Self::Uuid(v) => v.len(),
-        }
+        })
     }
 
     /// Dictionary-encode texts into a `Dictionary { inner: Utf8 }` column.
@@ -1749,57 +1888,71 @@ impl LogicalColumn {
     ///
     /// The physical part ordering matches [`LogicalType::physical_fields`].
     pub fn decompose(self, lt: &LogicalType) -> Result<Vec<ColumnData>> {
+        self.check(lt)?;
+        let mut parts = Vec::new();
+        self.take_apart(&mut parts);
+        Ok(parts)
+    }
+
+    /// Fail if this is not a column of type `lt`, or if its parts do not fit together.
+    pub(crate) fn check(&self, lt: &LogicalType) -> Result<()> {
+        self.check_with(lt, false)
+    }
+
+    /// Fail if [`ProtiumWriter::write_column`](crate::ProtiumWriter::write_column) would refuse
+    /// this for a column of type `lt`, for example because a decimal has too many digits.
+    pub fn validate(&self, lt: &LogicalType) -> Result<()> {
+        self.check_with(lt, true)
+    }
+
+    fn check_with(&self, lt: &LogicalType, digits: bool) -> Result<()> {
+        let inside = |place: &str, result: Result<()>| {
+            result.map_err(|e| match e {
+                ProtiumError::Schema { reason, .. } => {
+                    schema_error(&format!("in {place}: {reason}"))
+                }
+                e => e,
+            })
+        };
         match (self, lt) {
-            (Self::Primitive(d), LogicalType::Primitive { data_type }) => {
-                if d.data_type() != *data_type {
+            (Self::Primitive(values), LogicalType::Primitive { data_type }) => {
+                if values.data_type() != *data_type {
                     return Err(schema_error(&format!(
-                        "primitive type {:?} does not match schema {:?}",
-                        d.data_type(),
-                        data_type
+                        "primitive type {:?} does not match schema {data_type:?}",
+                        values.data_type(),
                     )));
                 }
-                Ok(vec![d])
+                Ok(())
             }
-            (Self::Utf8(strings), LogicalType::Utf8) => Ok(lengths_and_data(strings).into()),
-            (Self::Binary(blobs), LogicalType::Binary) => Ok(lengths_and_data(blobs).into()),
-            (
-                Self::Struct { fields: col_fields },
-                LogicalType::Struct {
-                    fields: spec_fields,
-                },
-            ) => {
-                if col_fields.len() != spec_fields.len() {
+            (Self::Struct { fields }, LogicalType::Struct { fields: specs }) => {
+                if fields.len() != specs.len() {
                     return Err(schema_error("Struct field count mismatch"));
                 }
-                let mut result = Vec::new();
-                for ((name, col), spec_field) in col_fields.into_iter().zip(spec_fields.iter()) {
-                    if name != spec_field.name {
+                let mut counts = fields
+                    .iter()
+                    .filter_map(|(name, column)| Some((name, column.known_row_count()?)));
+                if let Some((first, rows)) = counts.next()
+                    && let Some((name, other)) = counts.find(|&(_, other)| other != rows)
+                {
+                    return Err(schema_error(&format!(
+                        "struct field '{name}' has {other} rows, but field '{first}' has {rows}"
+                    )));
+                }
+                for ((name, column), spec) in fields.iter().zip(specs) {
+                    if *name != spec.name {
                         return Err(schema_error(&format!(
-                            "Struct field name mismatch: expected '{}', got '{}'",
-                            spec_field.name, name
+                            "Struct field name mismatch: expected '{}', got '{name}'",
+                            spec.name
                         )));
                     }
-                    result.extend(col.decompose(&spec_field.logical_type).map_err(
-                        |e| match e {
-                            ProtiumError::Schema { reason, .. } => {
-                                schema_error(&format!("in struct field '{name}': {reason}"))
-                            }
-                            other => other,
-                        },
-                    )?);
+                    let place = format!("struct field '{name}'");
+                    inside(&place, column.check_with(&spec.logical_type, digits))?;
                 }
-                Ok(result)
+                Ok(())
             }
             (Self::List { offsets, values }, LogicalType::List { inner }) => {
-                validate_offsets(&offsets, values.row_count())?;
-                let mut result = vec![ColumnData::U32(lengths(&offsets))];
-                result.extend(values.decompose(inner).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in List inner: {reason}"))
-                    }
-                    other => other,
-                })?);
-                Ok(result)
+                validate_offsets(offsets, values.row_count())?;
+                inside("List inner", values.check_with(inner, digits))
             }
             (
                 Self::Map {
@@ -1807,145 +1960,65 @@ impl LogicalColumn {
                     keys,
                     values,
                 },
-                LogicalType::Map { key, value },
+                LogicalType::Map {
+                    key: key_type,
+                    value: value_type,
+                },
             ) => {
-                let entry_count = keys.row_count();
-                if values.row_count() != entry_count {
+                let entries = keys.row_count();
+                if values.row_count() != entries {
                     return Err(schema_error(&format!(
-                        "Map keys has {entry_count} entries but values has {} entries",
+                        "Map keys has {entries} entries but values has {} entries",
                         values.row_count()
                     )));
                 }
-                validate_offsets(&offsets, entry_count)?;
-                let mut result = vec![ColumnData::U32(lengths(&offsets))];
-                result.extend(keys.decompose(key).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Map key: {reason}"))
-                    }
-                    other => other,
-                })?);
-                result.extend(values.decompose(value).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Map value: {reason}"))
-                    }
-                    other => other,
-                })?);
-                Ok(result)
+                validate_offsets(offsets, entries)?;
+                inside("Map key", keys.check_with(key_type, digits))?;
+                inside("Map value", values.check_with(value_type, digits))
             }
             (Self::Nullable { present, value }, LogicalType::Nullable { inner }) => {
-                let present_count = present.iter().filter(|&&p| p).count();
-                if present_count != value.row_count() {
-                    return Err(schema_error(&format!(
-                        "Nullable present count ({present_count}) != value row count ({})",
-                        value.row_count()
-                    )));
-                }
-                let mut result = vec![ColumnData::U8(bools_to_bytes(&present))];
-                result.extend(value.decompose(inner).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Nullable inner: {reason}"))
-                    }
-                    other => other,
-                })?);
-                Ok(result)
+                check_present(present, value)?;
+                inside("Nullable inner", value.check_with(inner, digits))
             }
-            (
-                Self::Union {
-                    tags,
-                    variants: col_variants,
-                },
-                LogicalType::Union {
-                    variants: spec_variants,
-                },
-            ) => {
-                if col_variants.len() != spec_variants.len() {
+            (Self::Union { tags, variants }, LogicalType::Union { variants: specs }) => {
+                let count = specs.len();
+                if variants.len() != count {
                     return Err(schema_error(&format!(
-                        "Union data has {} variants but schema has {}",
-                        col_variants.len(),
-                        spec_variants.len()
+                        "Union data has {} variants but schema has {count}",
+                        variants.len()
                     )));
                 }
-                let n = spec_variants.len();
-                // Validate tag range
-                if let Some(&bad) = tags.iter().find(|&&t| (t as usize) >= n) {
+                let mut rows = [0; 256];
+                for &tag in tags {
+                    rows[usize::from(tag)] += 1;
+                }
+                if let Some(tag) = (count..rows.len()).find(|&tag| rows[tag] > 0) {
                     return Err(schema_error(&format!(
-                        "Union tag {bad} out of range for {n}-variant union"
+                        "Union tag {tag} out of range for {count}-variant union"
                     )));
                 }
-                // Validate compaction counts and name alignment
-                for (v_idx, ((col_name, col_data), (spec_name, _))) in
-                    col_variants.iter().zip(spec_variants.iter()).enumerate()
-                {
-                    if col_name != spec_name {
+                for (i, ((name, values), (expected, _))) in variants.iter().zip(specs).enumerate() {
+                    if name != expected {
                         return Err(schema_error(&format!(
-                            "Union variant name mismatch at index {v_idx}: \
-                             expected '{spec_name}', got '{col_name}'"
+                            "Union variant name mismatch at index {i}: expected '{expected}', \
+                             got '{name}'"
                         )));
                     }
-                    let expected_count = tags.iter().filter(|&&t| t as usize == v_idx).count();
-                    if col_data.row_count() != expected_count {
+                    if values.row_count() != rows[i] {
                         return Err(schema_error(&format!(
-                            "Union variant '{col_name}' has {} rows \
-                             but {expected_count} tags point to it",
-                            col_data.row_count()
+                            "Union variant '{name}' has {} rows but {} tags point to it",
+                            values.row_count(),
+                            rows[i]
                         )));
                     }
                 }
-                let mut result = vec![ColumnData::U8(tags)];
-                for ((_, col_data), (_, spec_lt)) in
-                    col_variants.into_iter().zip(spec_variants.iter())
-                {
-                    result.extend(col_data.decompose(spec_lt).map_err(|e| match e {
-                        ProtiumError::Schema { reason, .. } => {
-                            schema_error(&format!("in Union variant: {reason}"))
-                        }
-                        other => other,
-                    })?);
-                }
-                Ok(result)
+                variants
+                    .iter()
+                    .zip(specs)
+                    .try_for_each(|((_, values), (_, lt))| {
+                        inside("Union variant", values.check_with(lt, digits))
+                    })
             }
-            // --- Bool → U8 ---
-            (Self::Bool(values), LogicalType::Bool) => {
-                Ok(vec![ColumnData::U8(bools_to_bytes(&values))])
-            }
-            // --- Decimal128 ---
-            (Self::Decimal128 { values }, LogicalType::Decimal128 { .. }) => {
-                let highs: Vec<i64> = values.iter().map(|&v| (v >> 64) as i64).collect();
-                let lows: Vec<i64> = values.iter().map(|&v| v as i64).collect();
-                Ok(vec![ColumnData::I64(highs), ColumnData::I64(lows)])
-            }
-            // --- Date (Days → I32) ---
-            (
-                Self::Date32 { values },
-                LogicalType::Date {
-                    unit: DateUnit::Days,
-                },
-            ) => Ok(vec![ColumnData::I32(values)]),
-            // --- Date (Millis → I64) ---
-            (
-                Self::Date64 { values },
-                LogicalType::Date {
-                    unit: DateUnit::Millis,
-                },
-            ) => Ok(vec![ColumnData::I64(values)]),
-            // --- Datetime → I64 ---
-            (Self::Datetime { values }, LogicalType::Datetime { .. })
-            | (Self::Time { values }, LogicalType::Time { .. })
-            | (Self::Duration { values }, LogicalType::Duration { .. }) => {
-                Ok(vec![ColumnData::I64(values)])
-            }
-            // --- Decimal256 → 4 × I64 ---
-            (Self::Decimal256 { values }, LogicalType::Decimal256 { .. }) => {
-                Ok(decimal256_words(&values)
-                    .map(ColumnData::I64)
-                    .into_iter()
-                    .collect())
-            }
-            // --- Uuid → 16 bytes per row ---
-            (Self::Uuid(values), LogicalType::Uuid) => Ok(vec![ColumnData::Bytes(
-                values.iter().flat_map(|v| v.to_be_bytes()).collect(),
-            )]),
-            // --- Dictionary ---
             (
                 Self::Dictionary {
                     dictionary,
@@ -1953,17 +2026,106 @@ impl LogicalColumn {
                 },
                 LogicalType::Dictionary { inner },
             ) => {
-                validate_dict_indices(&indices, dictionary.row_count())?;
-                let mut result = dictionary.decompose(inner).map_err(|e| match e {
-                    ProtiumError::Schema { reason, .. } => {
-                        schema_error(&format!("in Dictionary inner: {reason}"))
-                    }
-                    other => other,
-                })?;
-                result.push(ColumnData::U32(indices));
-                Ok(result)
+                validate_dict_indices(indices, dictionary.row_count())?;
+                inside("Dictionary inner", dictionary.check_with(inner, digits))
             }
-            (_, _) => Err(schema_error("logical column shape does not match schema")),
+            // The highest precision is for all integers: DuckDB gives its 128-bit ones to Arrow
+            // as decimals with 38 digits, although some have 39.
+            (Self::Decimal128 { values }, LogicalType::Decimal128 { precision, scale })
+                if digits && *precision < 38 =>
+            {
+                check_digits(values, *precision, *scale)
+            }
+            (Self::Decimal256 { values }, LogicalType::Decimal256 { precision, scale })
+                if digits && *precision < 76 =>
+            {
+                check_digits(values, *precision, *scale)
+            }
+            (Self::Utf8(_), LogicalType::Utf8)
+            | (Self::Binary(_), LogicalType::Binary)
+            | (Self::Bool(_), LogicalType::Bool)
+            | (Self::Uuid(_), LogicalType::Uuid)
+            | (Self::Decimal128 { .. }, LogicalType::Decimal128 { .. })
+            | (Self::Decimal256 { .. }, LogicalType::Decimal256 { .. })
+            | (
+                Self::Date32 { .. },
+                LogicalType::Date {
+                    unit: DateUnit::Days,
+                },
+            )
+            | (
+                Self::Date64 { .. },
+                LogicalType::Date {
+                    unit: DateUnit::Millis,
+                },
+            )
+            | (Self::Datetime { .. }, LogicalType::Datetime { .. })
+            | (Self::Time { .. }, LogicalType::Time { .. })
+            | (Self::Duration { .. }, LogicalType::Duration { .. }) => Ok(()),
+            _ => Err(schema_error("logical column shape does not match schema")),
+        }
+    }
+
+    /// The physical parts of a column that [`check`](Self::check) accepts.
+    pub(super) fn take_apart(self, parts: &mut Vec<ColumnData>) {
+        match self {
+            Self::Primitive(values) => parts.push(values),
+            Self::Utf8(texts) => parts.extend(lengths_and_data(texts)),
+            Self::Binary(values) => parts.extend(lengths_and_data(values)),
+            Self::Bool(values) => parts.push(ColumnData::U8(bools_to_bytes(&values))),
+            Self::Date32 { values } => parts.push(ColumnData::I32(values)),
+            Self::Date64 { values }
+            | Self::Datetime { values }
+            | Self::Time { values }
+            | Self::Duration { values } => parts.push(ColumnData::I64(values)),
+            Self::Decimal128 { values } => {
+                parts.push(ColumnData::I64(
+                    values.iter().map(|v| (v >> 64) as i64).collect(),
+                ));
+                parts.push(ColumnData::I64(values.iter().map(|&v| v as i64).collect()));
+            }
+            Self::Decimal256 { values } => {
+                parts.extend(decimal256_words(&values).map(ColumnData::I64));
+            }
+            Self::Uuid(values) => {
+                let bytes = values.iter().flat_map(|v| v.to_be_bytes());
+                parts.push(ColumnData::Bytes(bytes.collect()));
+            }
+            Self::Struct { fields } => {
+                for (_, column) in fields {
+                    column.take_apart(parts);
+                }
+            }
+            Self::List { offsets, values } => {
+                parts.push(ColumnData::U32(lengths(&offsets)));
+                values.take_apart(parts);
+            }
+            Self::Map {
+                offsets,
+                keys,
+                values,
+            } => {
+                parts.push(ColumnData::U32(lengths(&offsets)));
+                keys.take_apart(parts);
+                values.take_apart(parts);
+            }
+            Self::Nullable { present, value } => {
+                parts.push(ColumnData::U8(bools_to_bytes(&present)));
+                value.take_apart(parts);
+            }
+            Self::Union { tags, variants } => {
+                parts.push(ColumnData::U8(tags));
+                for (_, values) in variants {
+                    values.take_apart(parts);
+                }
+            }
+            Self::Dictionary {
+                dictionary,
+                indices,
+            } => {
+                dictionary.take_apart(parts);
+                parts.push(ColumnData::U32(indices));
+            }
         }
     }
 
@@ -2302,9 +2464,8 @@ impl LogicalColumn {
 /// count of the outer column, and must be reconstructed from the inner leaves.
 fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usize> {
     if parts.is_empty() {
-        return Err(schema_error(
-            "parts_logical_row_count: empty parts for non-empty type",
-        ));
+        // A struct without fields.
+        return Ok(0);
     }
     match lt {
         LogicalType::Unknown { reason } => Err(schema_error(reason)),
@@ -2326,14 +2487,14 @@ fn parts_logical_row_count(parts: &[ColumnData], lt: &LogicalType) -> Result<usi
         | LogicalType::Map { .. } => Ok(parts[0].len()),
         // Nullable: first leaf is the U8 present bitmap; one entry per row.
         LogicalType::Nullable { .. } => Ok(parts[0].len()),
-        // Struct: recurse on the first field's first leaf (all fields share row count).
+        // Struct: recurse on the first field that has leaves (all fields share row count).
         LogicalType::Struct { fields } => {
-            if fields.is_empty() {
+            let leaves = |field: &FieldSpec| field.logical_type.physical_fields().len();
+            let Some(field) = fields.iter().find(|&field| leaves(field) > 0) else {
                 return Ok(0);
-            }
-            let first_field_leaf_count = fields[0].logical_type.physical_fields().len();
-            let field_parts = &parts[..first_field_leaf_count.min(parts.len())];
-            parts_logical_row_count(field_parts, &fields[0].logical_type)
+            };
+            let field_parts = &parts[..leaves(field).min(parts.len())];
+            parts_logical_row_count(field_parts, &field.logical_type)
         }
         // Union: first leaf is the U8 tag; one entry per row.
         LogicalType::Union { .. } => Ok(parts[0].len()),
@@ -2432,7 +2593,7 @@ fn offsets(lengths: &[u32], row_count: usize) -> Result<Vec<u32>> {
     Ok(offsets)
 }
 
-pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
+fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()> {
     let Some(&last) = offsets.last() else {
         return Err(schema_error("offsets cannot be empty"));
     };
@@ -2450,6 +2611,39 @@ pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn check_present(present: &[bool], value: &LogicalColumn) -> Result<()> {
+    let rows = present.iter().filter(|&&p| p).count();
+    match value.known_row_count() {
+        Some(values) if values != rows => Err(schema_error(&format!(
+            "{values} values for {rows} rows that are not null"
+        ))),
+        None if rows > 0 => Err(schema_error("a struct without fields can only be null")),
+        _ => Ok(()),
+    }
+}
+
+/// Fail if a value of a decimal column has more than `precision` digits.
+fn check_digits<T>(values: &[T], precision: u8, scale: u8) -> Result<()>
+where
+    T: Copy + Ord + FromStr + Into<I256>,
+{
+    let highest = "9".repeat(precision.into());
+    let lowest = format!("-{highest}");
+    let (Ok(lowest), Ok(highest)) = (lowest.parse::<T>(), highest.parse::<T>()) else {
+        // The integers of this type have fewer digits.
+        return Ok(());
+    };
+    match values.iter().find(|&v| *v < lowest || *v > highest) {
+        Some(&value) => {
+            let value = value.into().to_decimal_string(scale);
+            Err(schema_error(&format!(
+                "{value} has more than {precision} digits"
+            )))
+        }
+        None => Ok(()),
+    }
 }
 
 fn bools_to_bytes(values: &[bool]) -> Vec<u8> {
@@ -2580,10 +2774,12 @@ impl LogicalColumn {
     /// **compact** storage is sliced correctly — only the values that actually
     /// exist in the requested row range are copied.
     ///
-    /// Returns a `Format` error if `start + len > self.row_count()`.
+    /// Returns a `Format` error if `start + len > self.row_count()`. A struct without fields
+    /// has every range of rows, because it does not know how many there are.
     pub fn slice(&self, start: usize, len: usize) -> Result<Self> {
-        let total = self.row_count();
-        if start.saturating_add(len) > total {
+        if let Some(total) = self.known_row_count()
+            && start.saturating_add(len) > total
+        {
             return Err(ProtiumError::Format(format!(
                 "LogicalColumn::slice: start={start} + len={len} > row_count={total}"
             )));

@@ -18,6 +18,7 @@ use crate::{
 };
 
 use super::pq_error;
+use crate::schema::columns_in_order;
 
 /// Write a Protium schema + columns to a Parquet file.
 ///
@@ -37,7 +38,8 @@ use super::pq_error;
 ///
 /// # Errors
 ///
-/// - [`ProtiumError::Schema`] for missing columns and for types that Parquet
+/// - [`ProtiumError::Schema`] for missing columns, for columns that do not have
+///   their type or the same number of rows, and for types that Parquet
 ///   cannot hold: structs without fields, and nullable values inside another
 ///   `Nullable` or as a variant of a union.
 /// - [`ProtiumError::Io`] / [`ProtiumError::Format`] for Parquet-level errors.
@@ -54,6 +56,7 @@ pub fn write_parquet<W: std::io::Write + Send>(
                 .map_err(|e| in_column(&spec.name, e))
         })
         .collect::<Result<_>>()?;
+    let (columns, rows) = columns_in_order(schema, columns)?;
     let root = PqType::group_type_builder("schema")
         .with_fields(fields)
         .build()
@@ -65,22 +68,7 @@ pub fn write_parquet<W: std::io::Write + Send>(
         .next_row_group()
         .map_err(|e| pq_error("row group", e))?;
 
-    let mut row_count = None;
-    for spec in &schema.columns {
-        let column = columns
-            .get(&spec.name)
-            .ok_or_else(|| ProtiumError::Schema {
-                column: spec.name.clone(),
-                reason: "column in schema but missing from data map".into(),
-            })?;
-        let rows = column.row_count();
-        let expected = *row_count.get_or_insert(rows);
-        if rows != expected {
-            return Err(ProtiumError::Schema {
-                column: spec.name.clone(),
-                reason: format!("row count mismatch: expected {expected}, got {rows}"),
-            });
-        }
+    for (spec, column) in columns {
         write_column(&mut group, column, &spec.logical_type, Levels::rows(rows))
             .map_err(|e| in_column(&spec.name, e))?;
     }

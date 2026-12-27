@@ -29,7 +29,7 @@
 //! | `List<T>` | `List<T-mapping>` (i32 offsets; errors if offsets exceed `i32::MAX`) |
 //! | `Map<Utf8, V>` | `Map(Struct{ keys: Utf8, values: V })` |
 //! | `Struct { fields }` | `Struct(fields)` |
-//! | `Union { variants }` | `Union(variants, dense)` — dense union |
+//! | `Union { variants }` | `Union(variants, dense)` — dense union (errors if there are more than 128 variants) |
 //! | `Dictionary { inner }` | `Dictionary(UInt32, inner)` |
 //! | `Bool` | `Boolean` |
 //! | `Decimal128`, `Decimal256` | the same |
@@ -50,6 +50,9 @@
 //! Columns without nulls hand over their buffers: numbers, texts and byte
 //! strings are not copied.
 //!
+//! Arrow has only one kind of null. If a `Nullable` is directly inside of another one, the nulls of
+//! both become the same.
+//!
 //! `from_arrow_array` gives a `Nullable` column if the type that it is asked for
 //! is `Nullable`, also if the array has no nulls. Its values are **compact** again.
 //! For any other type, a null in the array is an error.
@@ -63,4 +66,5 @@ pub mod to_arrow;
 pub use from_arrow::from_arrow_array;
 pub use read::read_batches;
 pub use schema::{decode_dictionaries, schema_from_arrow, schema_to_arrow};
+pub(crate) use to_arrow::file_column_to_arrow;
 pub use to_arrow::{to_arrow_array, to_arrow_array_as};

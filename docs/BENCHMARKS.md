@@ -236,7 +236,7 @@ its files are not Protium files.
 
 ```bash
 git clone . ../protium-without-pcodec && cd ../protium-without-pcodec
-git checkout v0.1.0 -- src                      # the patch belongs to this version
+git checkout v0.1.0 -- src python Cargo.toml    # the patch belongs to this version
 git apply scripts/without-pcodec.patch
 cargo build --release --features cli
 python3 -m venv .venv && source .venv/bin/activate

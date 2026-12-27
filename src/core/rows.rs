@@ -119,8 +119,9 @@ fn number<K: Hash + Eq + Copy>(values: impl ExactSizeIterator<Item = K>) -> Vec<
 }
 
 /// Number the distinct values of a column in the order in which they appear. Floats are
-/// compared by their bits. `None` for columns that [`can_group`] does not allow, and if
-/// there are too many rows for the numbers.
+/// compared by their bits. `None` for columns that [`can_group`] does not allow, if there
+/// are too many rows for the numbers, and if there is not one value for every row that is
+/// not null.
 pub(crate) fn number_values(column: &LogicalColumn) -> Option<Vec<u32>> {
     use LogicalColumn as LC;
     u32::try_from(column.row_count()).ok()?;
@@ -138,7 +139,11 @@ pub(crate) fn number_values(column: &LogicalColumn) -> Option<Vec<u32>> {
                     }
                 })
                 .collect();
-            number(with_nulls?.into_iter())
+            let with_nulls = with_nulls?;
+            if values.next().is_some() {
+                return None;
+            }
+            number(with_nulls.into_iter())
         }
         LC::Primitive(values) => match values {
             ColumnData::I8(v) => number(v.iter()),

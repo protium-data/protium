@@ -11,3 +11,6 @@ mod projection;
 mod roundtrip;
 mod schema_overhead;
 mod statistics;
+
+#[path = "../common/samples.rs"]
+mod samples;

@@ -1,9 +1,13 @@
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
+use protium::catalog::Catalog;
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, LogicalColumn, LogicalType, MAGIC,
-    ProtiumError, ProtiumReader, ProtiumWriter, Schema,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, ContainmentFilter, DataType, LogicalColumn,
+    LogicalType, MAGIC, ProtiumError, ProtiumReader, ProtiumWriter, Schema,
 };
+
+use crate::samples;
 
 fn timestamps_column() -> ColumnSpec {
     ColumnSpec::primitive(
@@ -1702,4 +1706,191 @@ fn every_flipped_bit_in_the_header_is_an_error() {
         }
         assert_eq!(by_checksum, (header - 13) * 8, "every bit of the schema");
     }
+}
+
+/// Two stripes with several pages, a column group, a Bloom filter, sets of distinct values
+/// and statistics.
+fn file_with_everything(catalog: Option<&Catalog>) -> Vec<u8> {
+    let number = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let nullable = LogicalType::Nullable {
+        inner: Box::new(number.clone()),
+    };
+    let columns = [
+        ("id", number.clone()),
+        ("signal", nullable),
+        ("cell", LogicalType::Utf8),
+        ("operator", LogicalType::Utf8),
+        ("frequency", number),
+    ];
+    let specs = columns.map(|(name, lt)| {
+        let encodings = default_encodings(&lt);
+        ColumnSpec::new(name, lt, encodings)
+    });
+    let group = ["cell", "operator", "frequency"].map(str::to_owned);
+    let schema = Schema::new(specs.to_vec()).with_column_groups(vec![group.to_vec()]);
+    let registry = CoderRegistry::default();
+    let writer = match catalog {
+        Some(catalog) => catalog.open_writer(Vec::new(), schema, &registry),
+        None => ProtiumWriter::new(Vec::new(), schema, &registry),
+    };
+    let writer = writer.unwrap().with_page_rows(100);
+    let mut writer = writer.with_bloom_filters(&["id"]).unwrap();
+    let numbers = |values: Vec<i64>| LogicalColumn::Primitive(ColumnData::I64(values));
+    for stripe in 0..2 {
+        let rows = || (0..300i64).map(|row| row + stripe * 1000);
+        let cells = || rows().map(|row| row * row % 13);
+        let signal = LogicalColumn::Nullable {
+            present: rows().map(|row| row % 3 > 0).collect(),
+            value: Box::new(numbers((0..200).map(|row| -70 - row % 7).collect())),
+        };
+        let columns = [
+            (
+                "id",
+                numbers(rows().map(|row| row * 7919 % 100_003).collect()),
+            ),
+            ("signal", signal),
+            (
+                "cell",
+                LogicalColumn::utf8(cells().map(|c| format!("cell-{c}"))).unwrap(),
+            ),
+            (
+                "operator",
+                LogicalColumn::utf8(cells().map(|c| format!("mno-{}", c % 4))).unwrap(),
+            ),
+            (
+                "frequency",
+                numbers(cells().map(|c| 800 + c % 5 * 100).collect()),
+            ),
+        ];
+        for (name, column) in columns {
+            writer.write_column(name, column).unwrap();
+        }
+        writer.finish_stripe().unwrap();
+    }
+    let file = writer.finish().unwrap();
+
+    let resolver = |hash: &_| catalog.unwrap().lookup_by_hash(hash);
+    let reader = ProtiumReader::new_with_resolver(Cursor::new(&file), &registry, resolver);
+    let mut reader = reader.unwrap();
+    assert!(reader.bloom_filter_bytes().unwrap() > 0);
+    for stripe in 0..2 {
+        assert_eq!(reader.stripe_column_groups(stripe).len(), 1);
+        let filters = reader.stripe_column_filter(stripe, "signal").unwrap();
+        assert!(matches!(
+            filters[1],
+            Some(ContainmentFilter::DistinctSet(_))
+        ));
+        assert!(
+            reader.stripe_column_stats(stripe, "signal").unwrap()[1]
+                .min
+                .is_some()
+        );
+    }
+    file
+}
+
+/// Files from this library have no byte that a reader ignores.
+#[test]
+fn verify_column_notices_every_changed_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::open(dir.path()).unwrap();
+    let registry = CoderRegistry::default();
+    let verify = |file: &[u8]| {
+        let file = Cursor::new(file);
+        let mut reader = ProtiumReader::new_with_resolver(file, &registry, catalog.resolver())?;
+        let names: Vec<String> = reader.column_names().map(str::to_owned).collect();
+        names.iter().try_for_each(|name| reader.verify_column(name))
+    };
+    for file in [None, Some(&catalog)].map(file_with_everything) {
+        verify(&file).unwrap();
+        let unnoticed = (0..file.len()).filter(|&at| {
+            let mut changed = file.clone();
+            changed[at] ^= 1 << (at % 8);
+            verify(&changed).is_ok()
+        });
+        let unnoticed: Vec<usize> = unnoticed.collect();
+        assert_eq!(unnoticed, [0; 0], "of {} bytes", file.len());
+    }
+}
+
+/// Sets of distinct values are stored in blocks of 32 KiB or more. The last block here is only
+/// about a column with Bloom filters, and reading these does not need it.
+#[test]
+fn verify_column_reads_the_value_sets_of_columns_with_bloom_filters() {
+    let number = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let columns = [("cell", LogicalType::Utf8), ("id", number)].map(|(name, lt)| {
+        let encodings = default_encodings(&lt);
+        ColumnSpec::new(name, lt, encodings)
+    });
+    let registry = CoderRegistry::default();
+    let writer = ProtiumWriter::new(Vec::new(), Schema::new(columns.to_vec()), &registry);
+    let mut writer = writer.unwrap().with_bloom_filters(&["id"]).unwrap();
+    for stripe in 0..5i64 {
+        let rows = stripe * 1000..stripe * 1000 + 300;
+        let cells = rows.clone().map(|row| format!("{:>30}", row % 250));
+        let ids = LogicalColumn::Primitive(ColumnData::I64(rows.collect()));
+        writer
+            .write_column("cell", LogicalColumn::utf8(cells).unwrap())
+            .unwrap();
+        writer.write_column("id", ids).unwrap();
+        writer.finish_stripe().unwrap();
+    }
+    let file = writer.finish().unwrap();
+    let verify = |file: &[u8]| {
+        let mut reader = ProtiumReader::new(Cursor::new(file), &registry)?;
+        reader.verify_column("cell")?;
+        reader.verify_column("id")
+    };
+    verify(&file).unwrap();
+    for at in file.len() - 200..file.len() {
+        let mut changed = file.clone();
+        changed[at] ^= 1;
+        assert!(verify(&changed).is_err(), "byte {at} of {}", file.len());
+    }
+}
+
+/// What a writer gives back is at its end.
+#[test]
+fn a_reader_goes_to_the_start_of_the_file() {
+    let registry = CoderRegistry::default();
+    let schema = Schema::new(vec![value_column()]);
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    let values = LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 3]));
+    writer.write_column("value", values.clone()).unwrap();
+    let file = writer.finish().unwrap();
+    assert!(file.position() > 0);
+    let mut reader = ProtiumReader::new(file, &registry).unwrap();
+    assert_eq!(reader.read_column("value").unwrap(), values);
+}
+
+#[test]
+fn a_file_without_rows_needs_no_columns() {
+    let registry = CoderRegistry::default();
+    for sample in samples::samples() {
+        let schema = sample.schema;
+        let file = Cursor::new(Vec::new());
+        let writer = ProtiumWriter::new(file, schema.clone(), &registry).unwrap();
+        let mut reader = ProtiumReader::new(writer.finish().unwrap(), &registry).unwrap();
+        assert_eq!((reader.row_count(), reader.stripe_count()), (0, 1));
+        for spec in &schema.columns {
+            let column = reader.read_column(&spec.name).unwrap();
+            assert_eq!(column, LogicalColumn::empty(&spec.logical_type).unwrap());
+        }
+    }
+
+    // But all columns of a stripe are needed when there is one of them.
+    let int = LogicalType::Primitive {
+        data_type: DataType::I64,
+    };
+    let spec = |name| ColumnSpec::new(name, int.clone(), default_encodings(&int));
+    let schema = Schema::new(vec![spec("a"), spec("b")]);
+    let mut writer = ProtiumWriter::new(Cursor::new(Vec::new()), schema, &registry).unwrap();
+    let none = LogicalColumn::empty(&int).unwrap();
+    writer.write_column("a", none).unwrap();
+    let error = writer.finish().unwrap_err().to_string();
+    assert!(error.contains("missing from current stripe"), "{error}");
 }

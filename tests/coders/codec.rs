@@ -3,24 +3,29 @@
 //! Covers every `TypedCodec::for_*` constructor, the self-describing contract,
 //! and compression-ratio sanity for timestamp columns.
 
-use protium::{CoderRegistry, CoderSpec, Pipeline};
-use protium::{ColumnData, DataType, TypedCodec, compress, compress_with, decompress};
+use protium::{BlockCoder, Coder, CoderKind, CoderRegistry, CoderSpec, Pipeline, StageCoder};
+use protium::{ColumnData, DataType, TypedCodec, compress, compress_with, decompress, f16};
+use protium::{compress_with_pipeline, decompress_with_pipeline};
 
 // ---------------------------------------------------------------------------
-// Helper: build a pipeline from spec IDs.
+// Helpers: build a pipeline from specs or their IDs.
 // ---------------------------------------------------------------------------
 
-fn make_pipeline(input_type: DataType, ids: &[&str]) -> Pipeline {
+fn build(input_type: DataType, specs: &[CoderSpec]) -> Pipeline {
     let reg = CoderRegistry::with_builtins();
     let mut stages = Vec::new();
     let mut current = input_type;
-    for id in ids {
-        let spec = CoderSpec::new(*id);
-        let stage = reg.build(&spec, current).unwrap();
+    for spec in specs {
+        let stage = reg.build(spec, current).unwrap();
         current = stage.produced_output_type();
         stages.push(stage);
     }
     Pipeline::new(input_type, stages).unwrap()
+}
+
+fn make_pipeline(input_type: DataType, ids: &[&str]) -> Pipeline {
+    let specs: Vec<_> = ids.iter().map(|id| CoderSpec::new(*id)).collect();
+    build(input_type, &specs)
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +137,135 @@ fn self_describing_round_trip_without_pipeline() {
     drop(pipeline);
     let recovered = decompress(&compressed).unwrap();
     assert_eq!(recovered, ColumnData::I64(values));
+}
+
+/// 256 bytes, or the numbers from 0 to 100, which all coders accept.
+fn values(data_type: DataType) -> ColumnData {
+    let numbers = 0..=100u8;
+    match data_type {
+        DataType::I8 => ColumnData::I8(numbers.map(|n| n as i8).collect()),
+        DataType::I16 => ColumnData::I16(numbers.map(i16::from).collect()),
+        DataType::I32 => ColumnData::I32(numbers.map(i32::from).collect()),
+        DataType::I64 => ColumnData::I64(numbers.map(i64::from).collect()),
+        DataType::U8 => ColumnData::U8(numbers.collect()),
+        DataType::U16 => ColumnData::U16(numbers.map(u16::from).collect()),
+        DataType::U32 => ColumnData::U32(numbers.map(u32::from).collect()),
+        DataType::U64 => ColumnData::U64(numbers.map(u64::from).collect()),
+        DataType::F16 => ColumnData::F16(numbers.map(f16::from).collect()),
+        DataType::F32 => ColumnData::F32(numbers.map(f32::from).collect()),
+        DataType::F64 => ColumnData::F64(numbers.map(f64::from).collect()),
+        DataType::Bytes => ColumnData::Bytes((0..=255).collect()),
+    }
+}
+
+/// Every built-in coder with every type that it accepts, in a pipeline that ends in bytes.
+/// Coders with parameters have others than the default ones.
+fn pipelines_with_every_coder() -> Vec<(DataType, Vec<CoderSpec>)> {
+    let types = [
+        DataType::I8,
+        DataType::I16,
+        DataType::I32,
+        DataType::I64,
+        DataType::U8,
+        DataType::U16,
+        DataType::U32,
+        DataType::U64,
+        DataType::F16,
+        DataType::F32,
+        DataType::F64,
+        DataType::Bytes,
+    ];
+    let registry = CoderRegistry::with_builtins();
+    let mut pipelines = Vec::new();
+    for id in registry.ids() {
+        let spec = match id {
+            "bitpack_fixed" => CoderSpec::new(id).with_param("width", 7),
+            "pcodec" => CoderSpec::new(id).with_param("level", 4),
+            "zstd" => CoderSpec::new(id).with_param("level", 9),
+            _ => CoderSpec::new(id),
+        };
+        let built = types.iter().filter_map(|&input_type| {
+            let stage = registry.build(&spec, input_type).ok()?;
+            let mut specs = vec![spec.clone()];
+            if stage.produced_output_type() != DataType::Bytes {
+                specs.push(CoderSpec::new("pcodec"));
+            }
+            (stage.accepted_input_type() == input_type).then_some((input_type, specs))
+        });
+        let before = pipelines.len();
+        pipelines.extend(built);
+        assert!(pipelines.len() > before, "{id} accepts no type");
+    }
+    pipelines
+}
+
+#[test]
+fn compress_with_works_for_every_built_in_coder() {
+    for (input_type, specs) in pipelines_with_every_coder() {
+        let pipeline = build(input_type, &specs);
+        let compressed = compress_with(values(input_type), &pipeline)
+            .unwrap_or_else(|e| panic!("{input_type:?} {specs:?}: {e}"));
+        assert_eq!(
+            decompress(&compressed).unwrap(),
+            values(input_type),
+            "{specs:?}"
+        );
+    }
+}
+
+#[test]
+fn pipelines_know_the_parameters_of_every_coder() {
+    for (input_type, specs) in pipelines_with_every_coder() {
+        assert_eq!(build(input_type, &specs).specs(), specs);
+    }
+    // The default level is not a parameter.
+    let level = |level: i32| CoderSpec::new("zstd").with_param("level", level);
+    let pipeline = build(DataType::Bytes, &[level(3), level(4)]);
+    assert_eq!(pipeline.specs(), [CoderSpec::new("zstd"), level(4)]);
+}
+
+/// A coder that is not in this crate.
+struct Same;
+
+impl Coder for Same {
+    fn id(&self) -> &'static str {
+        "com.example.same"
+    }
+    fn kind(&self) -> CoderKind {
+        CoderKind::Block
+    }
+    fn accepted_input_type(&self) -> DataType {
+        DataType::Bytes
+    }
+    fn produced_output_type(&self) -> DataType {
+        DataType::Bytes
+    }
+}
+
+impl BlockCoder for Same {
+    fn encode_block(&self, input: &ColumnData) -> protium::Result<ColumnData> {
+        Ok(input.clone())
+    }
+    fn decode_block(&self, input: &ColumnData) -> protium::Result<ColumnData> {
+        Ok(input.clone())
+    }
+}
+
+/// `decompress` could not read the buffer.
+#[test]
+fn compress_with_refuses_coders_that_decompress_does_not_know() {
+    let stage = StageCoder::Block(Box::new(Same));
+    let pipeline = Pipeline::new(DataType::Bytes, vec![stage]).unwrap();
+    let data = values(DataType::Bytes);
+    let error = compress_with(data.clone(), &pipeline)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("'com.example.same'") && error.contains("use compress_with_pipeline"),
+        "{error}"
+    );
+    let bytes = compress_with_pipeline(data.clone(), &pipeline).unwrap();
+    assert_eq!(decompress_with_pipeline(&bytes, &pipeline).unwrap(), data);
 }
 
 // ---------------------------------------------------------------------------

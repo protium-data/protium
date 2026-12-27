@@ -75,6 +75,7 @@ pub struct ProtiumWriter<W: Write> {
     pipelines: Vec<Vec<Pipeline>>,
     column_index: HashMap<String, usize>,
     current_written: Vec<Option<ColumnEntry>>,
+    /// The number of rows of the columns in `current_written`.
     current_row_count: Option<usize>,
     stripes: Vec<StripeIndex>,
     stored: StoredLeaves,
@@ -161,6 +162,17 @@ struct ColumnEncoder<'a> {
     page_rows: usize,
 }
 
+/// All columns of a stripe must have as many rows as the first.
+fn check_row_count(name: &str, rows: usize, stripe_rows: Option<usize>) -> Result<()> {
+    match stripe_rows {
+        Some(expected) if expected != rows => Err(ProtiumError::Schema {
+            column: name.into(),
+            reason: format!("row count {rows} != first column's {expected} in this stripe"),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// What [`ProtiumWriter::write_columns`] prepares on its threads.
 enum Prepared {
     Encoded(EncodedColumn, ColumnSummary),
@@ -169,10 +181,17 @@ enum Prepared {
 }
 
 impl ColumnEncoder<'_> {
+    /// Fail if the data does not fit the type of the column.
+    fn check(&self, data: &LogicalColumn) -> Result<()> {
+        data.validate(&self.spec.logical_type)
+            .map_err(|e| in_column(&self.spec.name, e))
+    }
+
     /// Compute the statistics and filters.
     fn summarize(&self, data: &LogicalColumn) -> ColumnSummary {
         let logical_type = &self.spec.logical_type;
         ColumnSummary {
+            rows: data.row_count(),
             stats: self
                 .stats
                 .then(|| compute_stats_for_logical_column(data, logical_type)),
@@ -191,6 +210,7 @@ impl ColumnEncoder<'_> {
 
 /// What the footer says about the values of a column. Each list has one entry per leaf.
 struct ColumnSummary {
+    rows: usize,
     stats: Option<Vec<PhysicalColumnStats>>,
     filters: Option<Vec<Option<ContainmentFilter>>>,
 }
@@ -450,7 +470,9 @@ impl<W: Write> ProtiumWriter<W> {
     /// [`finish_stripe`]: ProtiumWriter::finish_stripe
     pub fn write_column(&mut self, name: &str, data: LogicalColumn) -> Result<()> {
         let idx = self.unwritten_column(name)?;
-        self.check_row_count(name, data.row_count())?;
+        let encoder = self.column_encoder(idx);
+        encoder.check(&data)?;
+        check_row_count(name, data.row_count(), self.stripe_rows())?;
         if self.group_slot(idx).is_some() {
             self.add_to_group(idx, data);
             return match self.take_complete_groups()?.pop() {
@@ -458,7 +480,6 @@ impl<W: Write> ProtiumWriter<W> {
                 None => Ok(()),
             };
         }
-        let encoder = self.column_encoder(idx);
         let summary = encoder.summarize(&data);
         let encoded = encoder.encode_values(data)?;
         self.append_column(idx, encoded, summary)
@@ -499,32 +520,32 @@ impl<W: Write> ProtiumWriter<W> {
         let mut names = Vec::with_capacity(columns.len());
         for (name, data) in columns {
             let idx = self.unwritten_column(name)?;
-            let encoder = match self.group_slot(idx) {
-                Some(_) => None,
-                None => Some(self.column_encoder(idx)),
-            };
-            jobs.push((encoder, data));
+            jobs.push((self.column_encoder(idx), self.group_slot(idx), data));
             names.push((name, idx));
         }
-        let encode = |(encoder, data): (Option<ColumnEncoder<'_>>, F)| -> Result<_> {
+        let encode = |(encoder, group, data): (ColumnEncoder<'_>, Option<_>, F)| -> Result<_> {
             let data = data()?;
+            encoder.check(&data)?;
             let rows = data.row_count();
-            let prepared = match encoder {
-                Some(encoder) => {
-                    let summary = encoder.summarize(&data);
-                    Prepared::Encoded(encoder.encode_values(data)?, summary)
-                }
-                None => Prepared::ForGroup(data),
+            let prepared = if group.is_some() {
+                Prepared::ForGroup(data)
+            } else {
+                let summary = encoder.summarize(&data);
+                Prepared::Encoded(encoder.encode_values(data)?, summary)
             };
             Ok((rows, prepared))
         };
         let encoded = parallel::map(jobs, self.threads, encode);
+        let encoded: Vec<_> = encoded.into_iter().collect::<Result<_>>()?;
+        let mut stripe_rows = self.stripe_rows();
+        for ((name, _), (rows, _)) in names.iter().zip(&encoded) {
+            check_row_count(name, *rows, stripe_rows)?;
+            stripe_rows = Some(*rows);
+        }
         let mut columns = Vec::with_capacity(names.len());
-        for ((name, idx), result) in names.into_iter().zip(encoded) {
-            let (rows, prepared) = result?;
+        for ((name, idx), (_, prepared)) in names.into_iter().zip(encoded) {
             // A name may be in the list twice.
             self.unwritten_column(name)?;
-            self.check_row_count(name, rows)?;
             match prepared {
                 Prepared::Encoded(encoded, summary) => {
                     columns.push((name, idx, Some((encoded, summary))));
@@ -575,16 +596,15 @@ impl<W: Write> ProtiumWriter<W> {
         Ok(idx)
     }
 
-    /// All columns of a stripe must have as many rows as the first.
-    fn check_row_count(&mut self, name: &str, rows: usize) -> Result<()> {
-        let expected = *self.current_row_count.get_or_insert(rows);
-        if rows != expected {
-            return Err(ProtiumError::Schema {
-                column: name.into(),
-                reason: format!("row count {rows} != first column's {expected} in this stripe"),
-            });
-        }
-        Ok(())
+    /// How many rows the columns of the current stripe have, if there are any yet.
+    fn stripe_rows(&self) -> Option<usize> {
+        let mut waiting = self
+            .groups
+            .iter()
+            .flat_map(|group| &group.waiting)
+            .flatten();
+        self.current_row_count
+            .or_else(|| waiting.next().map(LogicalColumn::row_count))
     }
 
     fn column_encoder(&self, idx: usize) -> ColumnEncoder<'_> {
@@ -606,6 +626,7 @@ impl<W: Write> ProtiumWriter<W> {
     ) -> Result<()> {
         let EncodedColumn { pages, leaves } = encoded;
         let parts = self.stored.write(&mut self.body, &leaves)?;
+        self.current_row_count = Some(summary.rows);
         self.current_written[idx] = Some(summary.entry(pages, parts));
         Ok(())
     }
@@ -802,11 +823,16 @@ impl<W: Write> ProtiumWriter<W> {
     }
 
     /// Finalize. If there is an in-progress stripe (at least one column
-    /// written since the last boundary) it is finalized first.
+    /// written since the last boundary) it is finalized first. If no column was ever
+    /// written, the file has no rows.
     pub fn finish(mut self) -> Result<W> {
-        let mut waiting = self.groups.iter().flat_map(|group| &group.waiting);
-        let has_in_progress = self.current_written.iter().any(|w| w.is_some())
-            || waiting.any(|column| column.is_some());
+        let has_in_progress = self.stripe_rows().is_some();
+        if !has_in_progress && self.stripes.is_empty() {
+            // Every file has a stripe.
+            for spec in self.schema.columns.clone() {
+                self.write_column(&spec.name, LogicalColumn::empty(&spec.logical_type)?)?;
+            }
+        }
         if has_in_progress || self.stripes.is_empty() {
             self.finish_stripe()?;
         }

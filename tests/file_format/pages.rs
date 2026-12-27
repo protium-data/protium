@@ -1,5 +1,8 @@
 //! Pages in files: any range of rows comes back, and only its pages are read.
 
+#[path = "../common/damaged.rs"]
+mod damaged;
+
 use std::cell::Cell;
 use std::io::{Cursor, Read, Result as IoResult, Seek, SeekFrom};
 use std::ops::Range;
@@ -10,6 +13,8 @@ use protium::{
     CoderRegistry, ColumnData, ColumnSpec, DataType, FieldSpec, I256, LogicalColumn, LogicalType,
     ProtiumReader, ProtiumWriter, Schema, TimeUnit,
 };
+
+use damaged::damaged_columns;
 
 type Columns = Vec<(&'static str, LogicalType, LogicalColumn)>;
 
@@ -221,6 +226,21 @@ fn columns(rows: usize) -> Columns {
             "empty struct",
             T::Struct { fields: vec![] },
             C::Struct { fields: vec![] },
+        ),
+        (
+            "struct with an empty one",
+            T::Struct {
+                fields: vec![
+                    FieldSpec::new("empty", T::Struct { fields: vec![] }, vec![]),
+                    FieldSpec::new("a", T::Utf8, default_encodings(&T::Utf8)),
+                ],
+            },
+            C::Struct {
+                fields: vec![
+                    ("empty".into(), C::Struct { fields: vec![] }),
+                    ("a".into(), texts(rows)),
+                ],
+            },
         ),
         ("list", list_type, lists),
         ("list of nullable", nested_type, nested),
@@ -491,6 +511,120 @@ fn rows_of_column_groups_come_back() {
         assert_eq!(&reader.read_column(name).unwrap(), column);
         let read = reader.read_rows(name, 1234..1240).unwrap();
         assert_eq!(read, column.slice(1234, 6).unwrap());
+    }
+}
+
+/// Nested columns that need `column`, of type `lt`, to have `rows` rows.
+fn around(rows: usize, lt: &LogicalType, column: &LogicalColumn) -> Columns {
+    use LogicalColumn as C;
+    use LogicalType as T;
+    let number = || primitive(DataType::I64);
+    let field = |name, lt: &LogicalType| FieldSpec::new(name, lt.clone(), default_encodings(lt));
+    let offsets = || vec![0, rows as u32];
+    let inner = || Box::new(column.clone());
+    let with_nulls = |nulls: usize| C::Nullable {
+        present: [vec![true; rows], vec![false; nulls]].concat(),
+        value: inner(),
+    };
+    vec![
+        ("nullable", nullable(lt.clone()), with_nulls(0)),
+        ("nullable with nulls", nullable(lt.clone()), with_nulls(2)),
+        (
+            "list",
+            list(lt.clone()),
+            C::List {
+                offsets: offsets(),
+                values: inner(),
+            },
+        ),
+        (
+            "map",
+            T::Map {
+                key: Box::new(number()),
+                value: Box::new(lt.clone()),
+            },
+            C::Map {
+                offsets: offsets(),
+                keys: Box::new(integers(rows)),
+                values: inner(),
+            },
+        ),
+        (
+            "struct",
+            T::Struct {
+                fields: vec![field("a", &number()), field("b", lt)],
+            },
+            C::Struct {
+                fields: vec![("a".into(), integers(rows)), ("b".into(), column.clone())],
+            },
+        ),
+        (
+            "union",
+            T::Union {
+                variants: vec![("a".into(), number()), ("b".into(), lt.clone())],
+            },
+            C::Union {
+                tags: vec![1; rows],
+                variants: vec![("a".into(), integers(0)), ("b".into(), column.clone())],
+            },
+        ),
+    ]
+}
+
+/// A column whose parts have different numbers of rows is an error that names both numbers,
+/// wherever the parts are. Nothing is cut or filled to make them fit, also if all rows look
+/// equal.
+#[test]
+fn parts_with_different_numbers_of_rows_are_errors() {
+    let write = |lt: &LogicalType, column: LogicalColumn| {
+        let schema = schema(&vec![("c", lt.clone(), column.clone())]);
+        let file = Cursor::new(Vec::new());
+        let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+        writer.write_column("c", column)?;
+        writer.finish().map(Cursor::into_inner)
+    };
+    let in_dictionary = |lt: &LogicalType, column: &LogicalColumn| {
+        let column = LogicalColumn::Dictionary {
+            dictionary: Box::new(column.clone()),
+            indices: vec![0; column.row_count()],
+        };
+        ("dictionary", dictionary(lt.clone()), column)
+    };
+    for (name, lt, column) in columns(1).into_iter().chain(columns(5)) {
+        let values = column.row_count();
+        let mut fitting = around(values, &lt, &column);
+        fitting.push(in_dictionary(&lt, &column));
+        for (outer, lt, column) in fitting {
+            let bytes = write(&lt, column.clone()).unwrap();
+            let read = open(&bytes).read_column("c").unwrap();
+            assert_eq!(read, column, "{outer} of {name}");
+        }
+        for rows in [0, values - 1, values + 1, values + 2] {
+            for (outer, lt, column) in around(rows, &lt, &column) {
+                let mut nested = around(column.row_count(), &lt, &column);
+                nested.push(in_dictionary(&lt, &column));
+                nested.push(("column", lt, column));
+                for (outermost, lt, column) in nested {
+                    let error = write(&lt, column).unwrap_err().to_string();
+                    let expected = ["'c'", &values.to_string(), &rows.to_string()];
+                    assert!(
+                        expected.iter().all(|e| error.contains(e)),
+                        "{outermost} of {outer} of {name}: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn columns_that_do_not_fit_their_type_are_errors() {
+    for (lt, column) in damaged_columns() {
+        let schema = schema(&vec![("c", lt, column.clone())]);
+        let file = Cursor::new(Vec::new());
+        let mut writer = ProtiumWriter::new(file, schema, &CoderRegistry::default()).unwrap();
+        let error = writer.write_column("c", column.clone()).unwrap_err();
+        assert!(error.to_string().contains("'c'"), "{column:?}: {error}");
     }
 }
 

@@ -38,10 +38,12 @@ mod recursive;
 
 use std::cmp::Reverse;
 
+use crate::core::file::in_column;
 use crate::core::pages::{PAGE_ROWS, encode_column};
 use crate::core::parallel;
 use crate::{
-    CoderRegistry, CoderSpec, ColumnSpec, LogicalColumn, LogicalType, ProtiumError, Result, Schema,
+    CoderRegistry, CoderSpec, ColumnSpec, DataType, LogicalColumn, LogicalType, ProtiumError,
+    Result, Schema,
 };
 
 /// How many encodings of a column are measured on all files.
@@ -58,7 +60,7 @@ const MAX_CANDIDATES: usize = 8;
 /// holding the *plain* column must dict-encode it before writing or measuring it
 /// against the optimized schema. This helper performs that reconciliation,
 /// recursing through containers (`Nullable`, `List`, `Struct`, `Map` value,
-/// `Union`) so promotions on inner data columns are also reflected.
+/// `Union`, `Dictionary`) so promotions on inner data columns are also reflected.
 ///
 /// For any `(target, column)` pair that already matches — or that the optimizer
 /// could not have promoted — the column is returned unchanged.
@@ -80,6 +82,16 @@ pub fn reshape_to_schema_type(lc: LogicalColumn, target: &LogicalType) -> Result
             LogicalColumn::dict_encode_primitive(cd)?
         }
         // Recurse through containers.
+        (
+            LogicalType::Dictionary { inner },
+            LogicalColumn::Dictionary {
+                dictionary,
+                indices,
+            },
+        ) => LogicalColumn::Dictionary {
+            dictionary: Box::new(reshape_to_schema_type(*dictionary, inner)?),
+            indices,
+        },
         (LogicalType::Nullable { inner }, LogicalColumn::Nullable { present, value }) => {
             LogicalColumn::Nullable {
                 present,
@@ -145,6 +157,7 @@ pub fn measure_encoding(
     lc: LogicalColumn,
     registry: &CoderRegistry,
 ) -> Result<usize> {
+    lc.check(&spec.logical_type)?;
     let schema = Schema::new(vec![spec.clone()]);
     let all_pipelines = schema.resolve_all(registry)?;
     let pipes = &all_pipelines[0];
@@ -230,7 +243,8 @@ impl Optimizer {
 
     /// Create a new optimizer with a custom terminal compressor.
     ///
-    /// `terminal` must be one of `"zstd"`, `"lz4"`, `"snappy"`.
+    /// `terminal` must be one of `"zstd"`, `"lz4"`, `"snappy"`. With an unknown name,
+    /// [`Optimizer::optimize`] returns an error.
     pub fn with_terminal(terminal: impl Into<String>) -> Self {
         Self::with_config(OptimizerConfig {
             terminal: terminal.into(),
@@ -303,6 +317,8 @@ impl Optimizer {
         files: Vec<Vec<(String, LogicalType, LogicalColumn)>>,
     ) -> Result<Schema> {
         let terminal = self.terminal_spec();
+        // Encodings that do not work are left out, so an unknown name would go unnoticed.
+        self.registry.build(&terminal, DataType::Bytes)?;
         let skeleton = |file: &Vec<(String, LogicalType, _)>| -> Vec<(String, LogicalType)> {
             file.iter()
                 .map(|(n, lt, _)| (n.clone(), lt.clone()))
@@ -325,6 +341,7 @@ impl Optimizer {
         let jobs = columns.iter().zip(&data).enumerate();
         let jobs = jobs.flat_map(|(i, (column, data))| data.iter().map(move |d| (i, column, d)));
         let best = parallel::map(jobs.collect(), self.threads, |(i, (name, lt), data)| {
+            data.check(lt).map_err(|e| in_column(name, e))?;
             let (lt, data) = (lt.clone(), data.clone());
             let spec = recursive::optimize_column(name, lt, data, &terminal, &self.registry)?;
             Ok((i, spec))

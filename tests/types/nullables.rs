@@ -663,7 +663,8 @@ fn nullable_present_value_count_mismatch_in_decompose() {
     };
     let err = data.decompose(&lt).expect_err("should fail");
     assert!(
-        err.to_string().contains("present") || err.to_string().contains("count"),
+        err.to_string()
+            .contains("3 values for 2 rows that are not null"),
         "unexpected: {err}"
     );
 }

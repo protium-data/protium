@@ -12,13 +12,13 @@
     feature = "schema-parquet"
 ))]
 
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read};
 
 use protium::schema::csv::{
-    CsvInferOptions, schema_from_csv_str, schema_from_csv_str_with_options,
+    CsvInferOptions, CsvInferrer, schema_from_csv_str, schema_from_csv_str_with_options,
 };
 use protium::schema::json::{
-    JsonInferOptions, schema_from_json_str, schema_from_json_str_with_options,
+    JsonInferOptions, JsonInferrer, schema_from_json_str, schema_from_json_str_with_options,
 };
 use protium::schema::parquet::schema_from_parquet_schema;
 use protium::{
@@ -106,7 +106,7 @@ fn csv_mixed_int_string_falls_back_to_utf8() {
 
 #[test]
 fn csv_nullable_empty_sentinel() {
-    let csv = "v\n1\n\n3\n";
+    let csv = "v\n1\n\"\"\n3\n";
     let schema = schema_from_csv_str(csv).expect("infer");
     let LogicalType::Nullable { inner } = &schema.columns[0].logical_type else {
         panic!(
@@ -160,7 +160,7 @@ fn csv_multi_column_schema() {
 
 #[test]
 fn csv_all_null_column_defaults_to_nullable_utf8() {
-    let csv = "v\n\n\n\n";
+    let csv = "v\n\"\"\n\"\"\n";
     let schema = schema_from_csv_str(csv).expect("infer");
     let lt = &schema.columns[0].logical_type;
     match lt {
@@ -199,6 +199,61 @@ fn csv_no_header_generates_col_names() {
     assert_eq!(schema.columns.len(), 2);
     assert_eq!(schema.columns[0].name, "col_0");
     assert_eq!(schema.columns[1].name, "col_1");
+}
+
+#[test]
+fn csv_blank_lines_are_not_rows() {
+    let infer = |csv: &str| schema_from_csv_str(csv);
+    for (csv, same) in [
+        ("a,b\n1,2\n\n3,4\n\n\n", "a,b\n1,2\n3,4\n"),
+        ("a,b\r\n1,2\r\n\r\n3,4\r\n", "a,b\n1,2\n3,4\n"),
+        ("\n\na,b\n1,2\n", "a,b\n1,2\n"),
+        ("a\n1\n\n3\n", "a\n1\n3\n"),
+        ("a\n\n\n", "a\n"),
+    ] {
+        assert_eq!(infer(csv).unwrap(), infer(same).unwrap(), "{csv:?}");
+    }
+    // In quotes, they are part of a text.
+    let schema = infer("a,b\n1,\"x\n\ny\"\n").unwrap();
+    assert_eq!(schema.columns[1].logical_type, LogicalType::Utf8);
+
+    // The numbers of rows in messages do not count them either.
+    let error = infer("a,b\n\n1,2\n\n3,4,x\n").unwrap_err().to_string();
+    assert!(error.contains("row 2 has 3 fields"), "{error}");
+}
+
+#[test]
+fn csv_rows_with_more_fields_than_columns_are_an_error() {
+    let infer = |csv: &str, has_header| {
+        let opts = CsvInferOptions {
+            has_header,
+            ..CsvInferOptions::default()
+        };
+        schema_from_csv_str_with_options(csv, &opts)
+    };
+    for (csv, has_header, want) in [
+        (
+            "a,b\n1,2\n3,4,x\n",
+            true,
+            "row 2 has 3 fields, but the first line has 2",
+        ),
+        (
+            "a\n1;5,2;5,,x\n",
+            true,
+            "row 1 has 4 fields, but the first line has 1",
+        ),
+        (
+            "1,2\n3,4\n5,6,x\n",
+            false,
+            "row 3 has 3 fields, but the first line has 2",
+        ),
+    ] {
+        let error = infer(csv, has_header).unwrap_err().to_string();
+        assert!(error.contains(want), "{csv:?}: {error}");
+    }
+    // Some programs end every row with a delimiter. Fields can also be missing.
+    let schema = infer("a,b\n1,2,\n3,4,,\"\"\n5\n", true).expect("infer");
+    assert_eq!(schema, infer("a,b\n1,2\n3,4\n5,\n", true).unwrap());
 }
 
 #[test]
@@ -248,6 +303,33 @@ fn csv_integers_that_a_number_would_change_are_text() {
     assert_eq!(infer(&["-1.5", "1e5"]), number(DataType::F64));
 }
 
+/// As floats, they would become infinite or 0.
+#[test]
+fn csv_numbers_that_are_out_of_range_are_text() {
+    let infer = |value: &str| {
+        let schema = schema_from_csv_str(&format!("a\n1.5\n{value}\n")).unwrap();
+        schema.columns[0].logical_type.clone()
+    };
+    for value in ["1e400", "-1.5E999", "1e-400", "-0.3E-999"] {
+        assert_eq!(infer(value), LogicalType::Utf8, "{value}");
+    }
+    let float = LogicalType::Primitive {
+        data_type: DataType::F64,
+    };
+    for value in [
+        "1e308",
+        "5e-324",
+        "0e999",
+        "-0.0",
+        "0",
+        "inf",
+        "-Infinity",
+        "NaN",
+    ] {
+        assert_eq!(infer(value), float, "{value}");
+    }
+}
+
 #[test]
 fn csv_columns_without_a_name_get_one() {
     let names = |header: &str| {
@@ -277,7 +359,7 @@ fn csv_late_null_promotes_to_nullable() {
     for i in 0..14 {
         csv.push_str(&format!("{}\n", i));
     }
-    csv.push('\n'); // row 15: empty = null sentinel
+    csv.push_str("\"\"\n"); // row 15: empty = null sentinel
     let schema = schema_from_csv_str(&csv).expect("infer");
     assert_eq!(schema.columns.len(), 1);
     let LogicalType::Nullable { inner } = &schema.columns[0].logical_type else {
@@ -368,7 +450,7 @@ fn csv_round_trip_int_utf8() {
 
 #[test]
 fn csv_round_trip_nullable_float() {
-    let csv = "score\n1.5\n\n3.0\n";
+    let csv = "score\n1.5\n\"\"\n3.0\n";
     let schema = schema_from_csv_str(csv).expect("infer");
 
     let col = LogicalColumn::Nullable {
@@ -471,14 +553,11 @@ fn json_nested_object_becomes_struct() {
     let LogicalType::Struct { fields } = &user.logical_type else {
         panic!("expected Struct, got {:?}", user.logical_type)
     };
-    assert_eq!(fields.len(), 2);
-    // serde_json's default Map type (BTreeMap) iterates keys in alphabetical order,
-    // so field order in the inferred Struct matches ASCII-sorted JSON key order.
-    let name_f = fields
-        .iter()
-        .find(|f| f.name == "name")
-        .expect("name field");
-    let age_f = fields.iter().find(|f| f.name == "age").expect("age field");
+    // The fields have the order of the file.
+    let [name_f, age_f] = fields.as_slice() else {
+        panic!("expected two fields, got {fields:?}")
+    };
+    assert_eq!((&*name_f.name, &*age_f.name), ("name", "age"));
     assert_eq!(name_f.logical_type, LogicalType::Utf8);
     assert_eq!(
         age_f.logical_type,
@@ -523,6 +602,19 @@ fn json_ndjson_format() {
 }
 
 #[test]
+fn json_errors_name_the_line_in_the_file() {
+    for (json, reason) in [
+        ("\n\n{\"a\":1}\n\n{\"a\"}\n", "error at line 5"),
+        ("\n\n[1]", "must contain only objects"),
+        ("\n\n{\"a\":1}\n[1]", "line 4 is not a JSON object"),
+        ("\n\n7", "line 3 is not a JSON object"),
+    ] {
+        let error = schema_from_json_str(json).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn json_too_many_variants_falls_back_to_utf8() {
     // 4 distinct kinds with default max 3 → Utf8.
     let json = r#"[{"x": 1}, {"x": "hello"}, {"x": true}, {"x": 3.14}]"#;
@@ -553,6 +645,83 @@ fn json_two_incompatible_types_produce_union() {
     );
 }
 
+/// They are above `i64::MAX` and below 0, and become texts as in CSV files.
+#[test]
+fn json_integers_that_no_type_has_become_texts() {
+    let type_of = |values: &str| {
+        let rows = values.split(' ').map(|v| format!("{{\"x\":{v}}}\n"));
+        let mut schema = schema_from_json_str(&rows.collect::<String>()).expect("infer");
+        schema.columns.remove(0).logical_type
+    };
+    let number = |data_type| LogicalType::Primitive { data_type };
+    let (max, min) = ("18446744073709551615", "-9223372036854775808");
+    assert_eq!(type_of(max), number(DataType::U64));
+    assert_eq!(type_of(&format!("{max} 0")), number(DataType::U64));
+    assert_eq!(
+        type_of(&format!("9223372036854775807 {min}")),
+        number(DataType::I64)
+    );
+
+    let csv = schema_from_csv_str(&format!("x\n{max}\n{min}\n")).expect("infer");
+    assert_eq!(csv.columns[0].logical_type, LogicalType::Utf8);
+    for more in [
+        "",
+        " 1.5",
+        " \"text\"",
+        " \"6fa459ea-ee8a-3ca4-894e-db77e160355e\" 2",
+        " true 1.5",
+    ] {
+        assert_eq!(
+            type_of(&format!("{max} {min}{more}")),
+            LogicalType::Utf8,
+            "{more}"
+        );
+    }
+    // A type for fractions and one for integers are exact too.
+    let variants = vec![
+        ("int".to_string(), number(DataType::U64)),
+        ("float".to_string(), number(DataType::F64)),
+    ];
+    assert_eq!(
+        type_of(&format!("{max} -1.5")),
+        LogicalType::Union { variants }
+    );
+}
+
+/// A struct needs a field, and nothing says what the fields could be.
+#[test]
+fn json_objects_that_are_always_empty_become_maps_of_texts() {
+    let map = LogicalType::Map {
+        key: Box::new(LogicalType::Utf8),
+        value: Box::new(LogicalType::Utf8),
+    };
+    let json = r#"[{"a": {}, "b": [{}], "c": {"d": {}}, "e": {}, "f": 1},
+                   {"a": {}, "b": [], "c": {"d": null}, "e": {"x": 1}, "f": {}}]"#;
+    let schema = schema_from_json_str(json).expect("infer");
+    let type_of = |name: &str| &schema.column(name).unwrap().logical_type;
+    assert_eq!(type_of("a"), &map);
+    let LogicalType::List { inner } = type_of("b") else {
+        panic!("{:?}", type_of("b"))
+    };
+    assert_eq!(**inner, map);
+    let LogicalType::Struct { fields } = type_of("c") else {
+        panic!("{:?}", type_of("c"))
+    };
+    let inner = Box::new(map.clone());
+    assert_eq!(fields[0].logical_type, LogicalType::Nullable { inner });
+    let LogicalType::Struct { fields } = type_of("e") else {
+        panic!("{:?}", type_of("e"))
+    };
+    assert_eq!(fields[0].name, "x");
+    let LogicalType::Union { variants } = type_of("f") else {
+        panic!("{:?}", type_of("f"))
+    };
+    assert_eq!(variants[1], ("object".to_string(), map));
+
+    let error = schema_from_json_str("{}\n{}\n").unwrap_err().to_string();
+    assert!(error.contains("no objects with fields"), "{error}");
+}
+
 #[test]
 fn json_schema_validates_cleanly() {
     let json = r#"[{"id": 1, "name": "Alice", "scores": [9, 10]}]"#;
@@ -576,6 +745,67 @@ fn json_round_trip_flat_record() {
     );
     assert_eq!(results[0], ids);
     assert_eq!(results[1], labels);
+}
+
+// ===========================================================================
+// Inputs that are not in memory
+// ===========================================================================
+
+/// Gives one byte at a time.
+struct Slow<'a>(&'a [u8]);
+
+impl Read for Slow<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = buffer.len().min(1);
+        self.0.read(&mut buffer[..len])
+    }
+}
+
+#[test]
+fn readers_give_the_same_schema_as_text() {
+    for has_header in [true, false] {
+        for csv in [
+            "\u{feff}a,b\r\n1,\"x\r\n\r\ny\"\r\n\r\n2.5\r\n",
+            "a,b\n\"\",ü\n3,NULL",
+            "a\n",
+            "",
+        ] {
+            let opts = CsvInferOptions {
+                has_header,
+                ..CsvInferOptions::default()
+            };
+            let mut inferrer = CsvInferrer::new(opts.clone());
+            let result = inferrer.add_reader(Slow(csv.as_bytes()));
+            let schema = result.and_then(|()| inferrer.schema());
+            let want = schema_from_csv_str_with_options(csv, &opts);
+            assert_eq!(schema.ok(), want.ok(), "{csv:?}");
+        }
+    }
+    for json in [
+        "{\"a\":1}\r\n\r\n{\"a\":\"ü\",\"b\":null}",
+        "\n[{\"a\":1},\n\n{\"a\":\"x\\ny\"}]\n",
+        "[]",
+        "",
+    ] {
+        let mut inferrer = JsonInferrer::new(JsonInferOptions::default());
+        let result = inferrer.add_reader(BufReader::new(Slow(json.as_bytes())));
+        let schema = result.and_then(|()| inferrer.schema());
+        assert_eq!(schema.ok(), schema_from_json_str(json).ok(), "{json:?}");
+    }
+}
+
+/// The error comes although there is always more to read.
+#[test]
+fn readers_are_not_read_to_the_end_first() {
+    let endless = |text: &'static str| text.as_bytes().chain(std::io::repeat(b'\n'));
+    let mut inferrer = CsvInferrer::new(CsvInferOptions::default());
+    let error = inferrer.add_reader(endless("a\n1\n2,3\n")).unwrap_err();
+    assert!(error.to_string().contains("row 2"), "{error}");
+
+    let mut inferrer = JsonInferrer::new(JsonInferOptions::default());
+    let json = BufReader::new(endless("{\"a\":1}\n2\n"));
+    let error = inferrer.add_reader(json).unwrap_err();
+    assert!(error.to_string().contains("line 2"), "{error}");
 }
 
 // ===========================================================================

@@ -395,6 +395,32 @@ fn unknown_values_can_be_skipped() {
     assert!(error.contains("T.b: a component that cannot"), "{error}");
 }
 
+/// It does not matter whether the unknown alternative is inside of one that is known, nor
+/// whether that comes after `...`.
+#[test]
+fn unknown_alternatives_of_a_choice_in_a_choice_are_no_values() {
+    for marks in ["", "...,"] {
+        let body = format!(
+            "T ::= SEQUENCE {{ a [0] U OPTIONAL, b [1] SEQUENCE OF U }}
+             U ::= CHOICE {{ c [0] INTEGER, {marks} d [1] CHOICE {{ e [0] INTEGER, ... }} }}"
+        );
+        let decoder = decoder("IMPLICIT TAGS", &body);
+        let known = "30(A0(A1(80(05))) A1(80(06) A1(80(07))))";
+        let rows = read(&decoder, &hex(known)).unwrap();
+        assert_eq!(rows, ["d:e:5 [c:6 d:e:7]"]);
+
+        let unknown = "30(A0(A1(81(05))) A1(80(06) A1(81(07)) A1(80(08))))";
+        let error = failure(&decoder, unknown);
+        assert!(
+            error.contains("T.a.d: the type does not define the tag [1]"),
+            "{error}"
+        );
+        let decoder = decoder.skip_unknown(true);
+        let rows = read(&decoder, &hex(unknown)).unwrap();
+        assert_eq!(rows, ["- [c:6 d:e:8]"]);
+    }
+}
+
 /// Cutting or changing a file anywhere gives rows or an error, never a panic.
 #[test]
 fn damaged_files_do_not_panic() {
@@ -424,6 +450,8 @@ mod cli {
     use assert_cmd::Command;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
+    use protium::{DataType, LogicalType, Schema, TimeUnit};
+    use serde_json::Value;
 
     fn protium(dir: &tempfile::TempDir, args: &[&str]) -> assert_cmd::assert::Assert {
         Command::cargo_bin("protium")
@@ -483,6 +511,101 @@ mod cli {
         assert_eq!(lines("e.protium"), "");
     }
 
+    /// As with other formats, at every depth.
+    #[test]
+    fn components_that_the_schema_does_not_have_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let infer = |name: &str, id: &str, a: &str, p: &str| {
+            let text = format!(
+                "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+                 T ::= SEQUENCE {{ {id} who [1] SEQUENCE {{ {a} b [1] INTEGER }},
+                     items [2] SEQUENCE OF Item, pick [3] CHOICE {{ x [0] Item, y [1] NULL }} }}
+                 Item ::= SEQUENCE {{ {p} q [1] INTEGER }}
+                 END"
+            );
+            let asn1 = format!("{name}.asn");
+            std::fs::write(dir.path().join(&asn1), text).unwrap();
+            let schema = format!("{name}.json");
+            protium(&dir, &["infer-schema", &asn1, "--out", &schema]).success();
+        };
+        let (a, p) = ("a [0] INTEGER,", "p [0] INTEGER,");
+        infer("all", "id [0] INTEGER,", a, p);
+        infer("columns", "", a, p);
+        infer("fields", "", "", "");
+        let item = "80(03) 81(04)";
+        let record = format!("30(80(05) A1(80(01) 81(02)) A2(30({item})) A3(A0({item})))");
+        std::fs::write(dir.path().join("in.ber"), hex(&record)).unwrap();
+
+        for (schema, names, row) in [
+            (
+                "columns.json",
+                "id",
+                r#"{"who":{"a":1,"b":2},"items":[{"p":3,"q":4}],"pick":{"x":{"p":3,"q":4}}}"#,
+            ),
+            (
+                "fields.json",
+                "id, who.a, items.p, pick.x.p",
+                r#"{"who":{"b":2},"items":[{"q":4}],"pick":{"x":{"q":4}}}"#,
+            ),
+        ] {
+            let args = ["convert", "in.ber", "-o", "o.protium", "--asn1", "all.asn"];
+            let args = [&args[..], &["--schema", schema]].concat();
+            let left_out = format!("because the schema does not have them: {names}\n");
+            protium(&dir, &args).success().stderr(contains(left_out));
+            protium(&dir, &["convert", "o.protium", "-o", "o.json"]).success();
+            let json = std::fs::read_to_string(dir.path().join("o.json")).unwrap();
+            let [json, row] = [&json, row].map(|v| serde_json::from_str::<Value>(v).unwrap());
+            assert_eq!(json, row);
+
+            std::fs::remove_file(dir.path().join("o.protium")).unwrap();
+            let left_out = format!("columns that the schema does not have: {names}\n");
+            protium(&dir, &[&args[..], &["--strict-schema"]].concat())
+                .failure()
+                .stderr(contains(left_out));
+            assert!(!dir.path().join("o.protium").exists());
+        }
+    }
+
+    /// The modules say I64 and seconds.
+    #[test]
+    fn values_get_the_types_of_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+            T ::= SEQUENCE { start [0] TimeStamp, n [1] INTEGER }
+            TimeStamp ::= OCTET STRING (SIZE(9))
+            END";
+        std::fs::write(dir.path().join("m.asn"), text).unwrap();
+        let record = "30(80(240501123456 2B0200) 81(7F))";
+        std::fs::write(dir.path().join("in.ber"), hex(record)).unwrap();
+        let more = format!("{record} 30(80(240501123456 2B0200) 81(0080))");
+        std::fs::write(dir.path().join("large.ber"), hex(&more)).unwrap();
+        protium(&dir, &["infer-schema", "m.asn", "--out", "s.json"]).success();
+        let schema = std::fs::read_to_string(dir.path().join("s.json")).unwrap();
+        let mut schema: Schema = serde_json::from_str(&schema).unwrap();
+        let read = |input, schema: &Schema| {
+            let schema = serde_json::to_string(schema).unwrap();
+            std::fs::write(dir.path().join("s.json"), schema).unwrap();
+            let args = ["convert", input, "-o", "o.protium", "--asn1", "m.asn"];
+            protium(&dir, &[&args[..], &["--schema", "s.json"]].concat())
+        };
+
+        let unit = TimeUnit::Millis;
+        let timezone = Some("UTC".into());
+        schema.columns[0].logical_type = LogicalType::Datetime { unit, timezone };
+        read("in.ber", &schema).success();
+        protium(&dir, &["convert", "o.protium", "-o", "o.csv"]).success();
+        let csv = std::fs::read_to_string(dir.path().join("o.csv")).unwrap();
+        let expected = "start,start_offset,n\n2024-05-01T10:34:56Z,120,127\n";
+        assert_eq!(csv, expected);
+
+        let data_type = DataType::I8;
+        schema.columns[2].logical_type = LogicalType::Primitive { data_type };
+        read("in.ber", &schema).success();
+        read("large.ber", &schema).failure().stderr(contains(
+            "column 'n' does not fit its type I8: row 2 has 128",
+        ));
+    }
+
     #[test]
     fn convert_splits_kinds_of_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -520,9 +643,12 @@ mod cli {
         };
 
         // Nothing is left behind after an error.
-        split("cut.ber", &[])
-            .failure()
-            .stderr(contains("record 10"));
+        for more in [&[][..], &["--stripe-rows", "2", "--catalog", "catalog"]] {
+            split("cut.ber", more)
+                .failure()
+                .stderr(contains("record 10"));
+            assert!(!dir.path().join("catalog").exists());
+        }
         split("in.ber", &["--bloom", "nope"])
             .failure()
             .stderr(contains("nope"));
@@ -558,6 +684,66 @@ mod cli {
                 };
                 assert_eq!(csv, expected, "{more:?}");
             }
+        }
+    }
+
+    /// In Parquet, a union is a struct in which one field is not null.
+    #[test]
+    fn choices_with_an_extension_mark_become_parquet() {
+        use serde_json::{Value, json};
+        fn without_nulls(value: Value) -> Value {
+            match value {
+                Value::Object(fields) => fields
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(name, value)| (name, without_nulls(value)))
+                    .collect(),
+                Value::Array(items) => items.into_iter().map(without_nulls).collect(),
+                other => other,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let text = "M DEFINITIONS IMPLICIT TAGS ::= BEGIN
+            T ::= CHOICE { call [0] Call, ..., cell [1] INTEGER, more [2] Call }
+            Call ::= SEQUENCE { id [0] INTEGER, ..., to [1] Address, all [2] SEQUENCE OF Address }
+            Address ::= CHOICE { number [0] IA5String, ..., port [1] INTEGER, own [2] NULL }
+            END";
+        std::fs::write(dir.path().join("m.asn"), text).unwrap();
+        let call = "A2(80(01) A1(81(05)) A2(82() 81(06) 80(41)))";
+        let input = format!("81(07) {call} A0(80(02)) A0(80(03) A1(82()))");
+        std::fs::write(dir.path().join("in.ber"), hex(&input)).unwrap();
+        let read = ["convert", "in.ber", "-o", "o.protium", "--asn1", "m.asn"];
+        protium(&dir, &read).success();
+        protium(&dir, &[&read[..], &["--split"]].concat()).success();
+
+        let rows = |name: &str| -> Vec<Value> {
+            protium(&dir, &["convert", name, "-o", "rows.json"]).success();
+            let text = std::fs::read_to_string(dir.path().join("rows.json")).unwrap();
+            let rows = text.lines().map(|row| serde_json::from_str(row).unwrap());
+            rows.map(without_nulls).collect()
+        };
+        let call = json!({"id": 1, "to": {"port": 5},
+            "all": [{"own": true}, {"port": 6}, {"number": "A"}]});
+        let others = [json!({"id": 2}), json!({"id": 3, "to": {"own": true}})];
+        for (name, expected) in [
+            ("o.cell.protium", vec![json!({"cell": 7})]),
+            ("o.more.protium", vec![call.clone()]),
+            ("o.call.protium", others.to_vec()),
+            (
+                "o.protium",
+                vec![
+                    json!({"T": {"cell": 7}}),
+                    json!({"T": {"more": call}}),
+                    json!({"T": {"call": others[0]}}),
+                    json!({"T": {"call": others[1]}}),
+                ],
+            ),
+        ] {
+            assert_eq!(rows(name), expected);
+            protium(&dir, &["convert", name, "-o", "o.parquet"]).success();
+            protium(&dir, &["convert", "o.parquet", "-o", "back.protium"]).success();
+            assert_eq!(rows("back.protium"), expected);
         }
     }
 

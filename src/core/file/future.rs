@@ -228,6 +228,54 @@ fn other_mistakes_in_a_schema_are_errors() {
     assert!(error.to_string().contains("ipv6"), "{error}");
 }
 
+/// Files of version 0.1.0 can have decimals with impossible digits. They can be read, but their
+/// schema is not for new files.
+#[test]
+fn impossible_digits_of_decimals_do_not_hide_anything() {
+    let amounts = LogicalColumn::Decimal128 {
+        values: vec![12, -5, 99],
+    };
+    let numbers = LogicalColumn::Primitive(ColumnData::I64(vec![1, 2, 3]));
+    let columns = [
+        (
+            "amount",
+            LogicalType::Decimal128 {
+                precision: 5,
+                scale: 2,
+            },
+            amounts,
+        ),
+        (
+            "number",
+            LogicalType::Primitive {
+                data_type: crate::DataType::I64,
+            },
+            numbers,
+        ),
+    ];
+    let specs = columns
+        .iter()
+        .map(|(name, lt, _)| ColumnSpec::new(*name, lt.clone(), default_encodings(lt)));
+    let schema = Schema::new(specs.collect());
+    let mut writer = ProtiumWriter::new(Vec::new(), schema, &CoderRegistry::default()).unwrap();
+    for (name, _, column) in &columns {
+        writer.write_column(name, column.clone()).unwrap();
+    }
+    let file = with_schema(&writer.finish().unwrap(), |schema| {
+        schema["columns"][0]["logical_type"]["scale"] = json!(7);
+    });
+    let mut reader = open(&file);
+    for (name, _, column) in &columns {
+        assert_eq!(&reader.read_column(name).unwrap(), column, "{name}");
+        assert!(
+            reader.stripe_column_stats(0, name).unwrap()[0]
+                .min
+                .is_some()
+        );
+    }
+    assert!(reader.schema().validate().is_err());
+}
+
 /// Later versions may say more about something in the schema.
 fn add_keys(schema: &mut Value) {
     match schema {

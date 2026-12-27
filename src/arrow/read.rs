@@ -11,8 +11,8 @@ use arrow::error::ArrowError;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use super::memory::Memory;
-use super::schema::logical_type_to_arrow_field;
-use super::to_arrow::{bits, spread_into, to_arrow_array_as};
+use super::schema::logical_type_to_arrow;
+use super::to_arrow::{bits, file_column_to_arrow, spread_into};
 use crate::core::coder::{ColumnData, DataType, NumbersMut};
 use crate::core::error::{ProtiumError, Result};
 use crate::core::file::{FileMetadata, Numbers, ProtiumReader, number_type};
@@ -52,7 +52,7 @@ use crate::core::schema::LogicalType;
 /// let file = writer.finish()?.into_inner();
 ///
 /// let metadata = ProtiumReader::new(Cursor::new(&file), &registry)?.metadata();
-/// let schema = Arc::new(schema_to_arrow(metadata.schema()));
+/// let schema = Arc::new(schema_to_arrow(metadata.schema())?);
 /// let open = || Ok(Cursor::new(&file));
 /// let batches = read_batches(&metadata, open, &[0], &[10..15, 90..100], &schema, 2)?;
 /// assert_eq!((batches[0].num_rows(), batches[1].num_rows()), (5, 10));
@@ -91,7 +91,7 @@ pub fn read_batches<R: Read + Seek>(
             LogicalType::Nullable { inner } => number_type(inner),
             other => number_type(other),
         };
-        let same = logical_type_to_arrow_field("", &spec.logical_type).data_type() == target;
+        let same = logical_type_to_arrow(&spec.logical_type).is_ok_and(|ty| ty == *target);
         // How it is stored, if that is how Arrow has it, and how many bytes a row has.
         Some((number.filter(|_| same), target.primitive_width()?))
     });
@@ -140,7 +140,7 @@ pub fn read_batches<R: Read + Seek>(
         }
         let values = reader.read_rows(&spec.name, rows.clone())?;
         let target = schema.field(field).data_type();
-        let array = to_arrow_array_as(values, &spec.logical_type, target);
+        let array = file_column_to_arrow(values, &spec.logical_type, target);
         let array = array.map_err(|e| ProtiumError::Schema {
             column: spec.name.clone(),
             reason: format!("Arrow conversion: {e}"),

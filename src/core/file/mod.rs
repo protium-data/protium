@@ -154,7 +154,7 @@ pub const CATALOG_SCHEMA_SLOT_LEN: usize = 36;
 type SchemaResolver<'a> = &'a dyn Fn(&blake3::Hash) -> Result<Schema>;
 
 /// Name the column in an error of the schema.
-fn in_column(name: &str, e: ProtiumError) -> ProtiumError {
+pub(crate) fn in_column(name: &str, e: ProtiumError) -> ProtiumError {
     match e {
         ProtiumError::Schema { reason, .. } => ProtiumError::Schema {
             column: name.into(),

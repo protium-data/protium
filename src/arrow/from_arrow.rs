@@ -17,6 +17,8 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, FixedSizeBinaryArray,
     GenericByteArray, Int32Array, ListArray, MapArray, StructArray, UInt32Array, UnionArray,
 };
+use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::compute::TakeOptions;
 use arrow::datatypes::{
     ArrowPrimitiveType, BinaryType, ByteArrayType, DataType as ArrowDataType, Date32Type,
     Date64Type, Decimal128Type, Decimal256Type, DurationMicrosecondType, DurationMillisecondType,
@@ -27,6 +29,7 @@ use arrow::datatypes::{
     UInt32Type, UInt64Type, UnionMode, Utf8Type,
 };
 
+use super::schema::allows_nulls;
 use crate::core::I256;
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
@@ -231,13 +234,7 @@ fn slices<S: Slice + ?Sized, T: ByteArrayType<Offset = i32, Native: AsRef<S>>>(
 // ---------------------------------------------------------------------------
 
 fn from_arrow_nullable(array: &ArrayRef, inner_lt: &LogicalType) -> Result<LogicalColumn> {
-    // The rows of a dictionary are also null if they refer to a value that is.
-    let nulls = match array.data_type() {
-        ArrowDataType::Dictionary(_, _) => array.logical_nulls(),
-        _ => array.nulls().cloned(),
-    };
-    let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
-    let Some(nulls) = nulls else {
+    let Some(nulls) = nulls_of(array) else {
         return Ok(LogicalColumn::Nullable {
             present: vec![true; array.len()],
             value: Box::new(from_arrow_inner(array, inner_lt)?),
@@ -360,32 +357,40 @@ fn from_arrow_union(
         .downcast_ref::<UnionArray>()
         .ok_or_else(|| type_err("UnionArray"))?;
 
-    let n_variants = spec_variants.len();
-
-    // Extract tags
-    let type_ids = arr.type_ids();
-    let tags: Vec<u8> = type_ids
-        .iter()
-        .map(|&t| {
-            u8::try_from(t)
-                .map_err(|_| ProtiumError::Format(format!("Union type_id {t} doesn't fit in u8")))
-        })
-        .collect::<Result<_>>()?;
+    let ArrowDataType::Union(union_fields, _) = arr.data_type() else {
+        return Err(type_err("UnionArray"));
+    };
+    if union_fields.len() != spec_variants.len() {
+        return Err(ProtiumError::Format(format!(
+            "from_arrow_union: expected {} variants but got {}",
+            spec_variants.len(),
+            union_fields.len()
+        )));
+    }
 
     // Protium stores each variant's values in row order. Arrow finds them through
-    // offsets, and the children of a sliced union still hold every row.
+    // offsets, and the children of a sliced union still hold every row. Arrow's numbers
+    // of the variants need not be 0, 1, 2 and so on.
     let offsets = arr.offsets().ok_or_else(|| type_err("dense UnionArray"))?;
-    let mut variants = Vec::with_capacity(n_variants);
-    for (v_idx, (v_name, v_lt)) in spec_variants.iter().enumerate() {
-        let child = arr.child(v_idx as i8);
-        let rows: Int32Array = type_ids
-            .iter()
-            .zip(offsets.iter())
-            .filter(|(t, _)| usize::try_from(**t) == Ok(v_idx))
-            .map(|(_, &o)| o)
-            .collect::<Vec<i32>>()
-            .into();
-        let child = arrow::compute::take(child, &rows, None)
+    let is_known = |id: i8| union_fields.iter().any(|(known, _)| known == id);
+    if let Some(id) = arr.type_ids().iter().find(|id| !is_known(**id)) {
+        return Err(ProtiumError::Format(format!(
+            "a row of the union has the number {id}, which none of its variants has"
+        )));
+    }
+    let mut tags = vec![0; arr.len()];
+    let mut variants = Vec::with_capacity(spec_variants.len());
+    for ((tag, (id, _)), (v_name, v_lt)) in (0u8..).zip(union_fields.iter()).zip(spec_variants) {
+        let mut rows = Vec::new();
+        for ((row_tag, row_id), offset) in tags.iter_mut().zip(arr.type_ids()).zip(offsets) {
+            if *row_id == id {
+                *row_tag = tag;
+                rows.push(*offset);
+            }
+        }
+        // Other programs can give offsets that lead beyond the child.
+        let options = Some(TakeOptions { check_bounds: true });
+        let child = arrow::compute::take(arr.child(id), &Int32Array::from(rows), options)
             .map_err(|e| ProtiumError::Format(format!("reading Arrow union variant: {e}")))?;
         let col = from_arrow_inner(&child, v_lt)?;
         variants.push((v_name.clone(), col));
@@ -419,14 +424,15 @@ fn from_arrow_dict(array: &ArrayRef, inner: &LogicalType) -> Result<LogicalColum
 
     let mut indices: Vec<u32> = arr.keys().values().to_vec();
     let mut dict_array: ArrayRef = arr.values().clone();
-    if dict_array.null_count() > 0 && !matches!(inner, LogicalType::Nullable { .. }) {
+    if let Some(nulls) = nulls_of(&dict_array)
+        && !allows_nulls(inner)
+    {
         // Leave out the null values. No row may refer to them.
-        let arrow_err = |e| ProtiumError::Format(format!("reading Arrow dictionary: {e}"));
-        let valid = arrow::compute::is_not_null(&dict_array).map_err(arrow_err)?;
-        dict_array = arrow::compute::filter(&dict_array, &valid).map_err(arrow_err)?;
+        let valid = BooleanArray::new(nulls.inner().clone(), None);
+        dict_array = arrow::compute::filter(&dict_array, &valid)
+            .map_err(|e| ProtiumError::Format(format!("reading Arrow dictionary: {e}")))?;
         let mut next = 0;
-        let new_indices: Vec<Option<u32>> = valid
-            .values()
+        let new_indices: Vec<Option<u32>> = nulls
             .iter()
             .map(|valid| {
                 let index = next;
@@ -451,8 +457,25 @@ fn from_arrow_dict(array: &ArrayRef, inner: &LogicalType) -> Result<LogicalColum
 }
 
 // ---------------------------------------------------------------------------
-// Helper
+// Helpers
 // ---------------------------------------------------------------------------
+
+/// Which rows are null, if any. Those of a dictionary are also null if they refer to a value
+/// that is. A null inside of a union is a value.
+fn nulls_of(array: &ArrayRef) -> Option<NullBuffer> {
+    let nulls = match array.as_dictionary_opt::<UInt32Type>() {
+        Some(dictionary) => match nulls_of(dictionary.values()) {
+            Some(values) => {
+                let rows = dictionary.keys().iter();
+                let present = rows.map(|row| row.is_some_and(|row| values.is_valid(row as usize)));
+                Some(NullBuffer::from(present.collect::<BooleanBuffer>()))
+            }
+            None => dictionary.nulls().cloned(),
+        },
+        None => array.nulls().cloned(),
+    };
+    nulls.filter(|nulls| nulls.null_count() > 0)
+}
 
 fn null_err(array: &ArrayRef) -> ProtiumError {
     ProtiumError::Format(format!(

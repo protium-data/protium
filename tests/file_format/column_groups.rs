@@ -491,7 +491,41 @@ fn wrong_groups_are_errors() {
     assert!(missing.to_string().contains("'i16'"), "{missing}");
 }
 
-/// Changed row numbers are found by their checksum.
+/// A column must have one value for every row that is not null, also if the table of its
+/// distinct rows would not need the values that are too many.
+#[test]
+fn nulls_that_do_not_fit_the_values_are_errors() {
+    let texts = per_row(|row| format!("{} {}", combination(row), "text".repeat(20)));
+    let texts = LogicalColumn::utf8(texts).unwrap();
+    for count in [ROWS - 1, ROWS, ROWS + 1] {
+        let numbers = LogicalColumn::Nullable {
+            present: vec![true; ROWS],
+            value: Box::new(LogicalColumn::Primitive(ColumnData::U8(vec![7; count]))),
+        };
+        let nullable = LogicalType::Nullable {
+            inner: Box::new(primitive(DataType::U8)),
+        };
+        let columns = vec![
+            ("text", LogicalType::Utf8, texts.clone()),
+            ("number", nullable, numbers),
+        ];
+        // One thread stops to encode the columns alone as soon as they are too large.
+        let mut writer = writer(&columns, &[vec!["text", "number"]]).with_threads(1);
+        writer.write_column("text", columns[0].2.clone()).unwrap();
+        let result = writer.write_column("number", columns[1].2.clone());
+        if count == ROWS {
+            result.unwrap();
+            let bytes = writer.finish().unwrap().into_inner();
+            assert_eq!(open(&bytes).stripe_column_groups(0).len(), 1);
+            continue;
+        }
+        let error = result.unwrap_err().to_string();
+        let expected = ["'number'", &count.to_string(), &ROWS.to_string()];
+        assert!(expected.iter().all(|e| error.contains(e)), "{error}");
+    }
+}
+
+/// Changed row numbers are found by their checksum, also when columns are copied.
 #[test]
 fn damaged_row_numbers_are_found() {
     let columns = all_types();
@@ -500,8 +534,14 @@ fn damaged_row_numbers_are_found() {
     // They are the first thing in the body.
     let (header, _, _) = open(&bytes).region_sizes();
     bytes[header as usize + 5] ^= 1;
-    let error = open(&bytes).read_column("i8").unwrap_err().to_string();
-    assert!(error.contains("column group"), "{error}");
+    let mut reader = open(&bytes);
+    let error = reader.read_column("i8").unwrap_err().to_string();
+    assert!(
+        error.contains("column group") && error.contains("stripe 0"),
+        "{error}"
+    );
+    let copied = reader.project_to(&["i8"], Vec::new(), &CoderRegistry::default());
+    assert_eq!(copied.unwrap_err().to_string(), error);
 }
 
 #[cfg(feature = "cli")]

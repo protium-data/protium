@@ -126,6 +126,17 @@ jobs:
           tar -xzf duckdb.tar.gz -C duckdb-cli
           echo "$RUNNER_TEMP/duckdb-cli" >> "$GITHUB_PATH"
 
+      # This version loads the extension, but does not know all of its types.
+      - name: Install DuckDB 1.4.3
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o duckdb-1.4.3.gz \
+            https://github.com/duckdb/duckdb/releases/download/v1.4.3/duckdb_cli-linux-amd64.gz
+          echo "c479794045d094058d3092e404e696508d6310b5d234a8c1945b745678f09d8d  duckdb-1.4.3.gz" | sha256sum -c -
+          gunzip duckdb-1.4.3.gz
+          chmod +x duckdb-1.4.3
+          echo "OLD_DUCKDB=$RUNNER_TEMP/duckdb-1.4.3" >> "$GITHUB_ENV"
+
       # Compiling does not show wrong query results, so load the extension and
       # compare what it reads.
       - name: Query .protium files in DuckDB

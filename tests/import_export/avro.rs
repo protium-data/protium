@@ -123,52 +123,26 @@ fn time_millis_to_time() {
     );
 }
 
+/// A `timestamp` is a point in time, a `local-timestamp` the time on a local clock.
 #[test]
-fn timestamp_millis_to_datetime() {
-    let avsc = r#"{"type": "long", "logicalType": "timestamp-millis"}"#;
-    assert_eq!(
-        lt(avsc),
-        LogicalType::Datetime {
-            unit: TimeUnit::Millis,
-            timezone: None
+fn timestamps_to_datetimes_with_or_without_time_zone() {
+    for (suffix, unit) in [
+        ("millis", TimeUnit::Millis),
+        ("micros", TimeUnit::Micros),
+        ("nanos", TimeUnit::Nanos),
+    ] {
+        for (kind, timezone) in [
+            ("timestamp", Some("UTC".to_owned())),
+            ("local-timestamp", None),
+        ] {
+            let avsc = format!(r#"{{"type": "long", "logicalType": "{kind}-{suffix}"}}"#);
+            assert_eq!(
+                lt(&avsc),
+                LogicalType::Datetime { unit, timezone },
+                "{avsc}"
+            );
         }
-    );
-}
-
-#[test]
-fn timestamp_micros_to_datetime() {
-    let avsc = r#"{"type": "long", "logicalType": "timestamp-micros"}"#;
-    assert_eq!(
-        lt(avsc),
-        LogicalType::Datetime {
-            unit: TimeUnit::Micros,
-            timezone: None
-        }
-    );
-}
-
-#[test]
-fn local_timestamp_millis_to_datetime() {
-    let avsc = r#"{"type": "long", "logicalType": "local-timestamp-millis"}"#;
-    assert_eq!(
-        lt(avsc),
-        LogicalType::Datetime {
-            unit: TimeUnit::Millis,
-            timezone: None
-        }
-    );
-}
-
-#[test]
-fn local_timestamp_micros_to_datetime() {
-    let avsc = r#"{"type": "long", "logicalType": "local-timestamp-micros"}"#;
-    assert_eq!(
-        lt(avsc),
-        LogicalType::Datetime {
-            unit: TimeUnit::Micros,
-            timezone: None
-        }
-    );
+    }
 }
 
 #[test]
@@ -309,6 +283,66 @@ fn enum_via_named_reference() {
     };
     assert_eq!(status_col.logical_type, dict_utf8);
     assert_eq!(prev_col.logical_type, dict_utf8);
+}
+
+/// A name without a dot belongs to the namespace of the type around it.
+#[test]
+fn named_references_find_types_with_a_namespace() {
+    let schema = avsc_to_schema(
+        r#"{"type": "record", "name": "Row", "namespace": "a.b", "fields": [
+            {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["X"]}},
+            {"name": "short", "type": "Kind"},
+            {"name": "full", "type": "a.b.Kind"},
+            {"name": "other", "type": {"type": "record", "name": "Other", "namespace": "c", "fields": [
+                {"name": "kind", "type": {"type": "fixed", "name": "Kind", "size": 4}},
+                {"name": "inside", "type": "Kind"},
+                {"name": "outside", "type": "a.b.Kind"}]}},
+            {"name": "again", "type": "c.Other"},
+            {"name": "bytes", "type": "c.Kind"},
+            {"name": "dots", "type": {"type": "fixed", "name": "d.Hash", "size": 4}},
+            {"name": "same", "type": "d.Hash"},
+            {"name": "union", "type": ["null", "Kind", "c.Other"]}]}"#,
+    )
+    .unwrap();
+    let kind = LogicalType::Dictionary {
+        inner: Box::new(LogicalType::Utf8),
+    };
+    let column = |name: &str| schema.column(name).unwrap().logical_type.clone();
+    for name in ["kind", "short", "full"] {
+        assert_eq!(column(name), kind, "{name}");
+    }
+    for name in ["bytes", "dots", "same"] {
+        assert_eq!(column(name), LogicalType::Binary, "{name}");
+    }
+    let LogicalType::Struct { fields } = column("other") else {
+        panic!("{:?}", column("other"))
+    };
+    let types: Vec<_> = fields.iter().map(|f| &f.logical_type).collect();
+    assert_eq!(types, [&LogicalType::Binary, &LogicalType::Binary, &kind]);
+    assert_eq!(column("again"), column("other"));
+    // The variants have the names of the types without their namespaces, as where they are defined.
+    assert_eq!(
+        column("union"),
+        LogicalType::Nullable {
+            inner: Box::new(LogicalType::Union {
+                variants: vec![("Kind".into(), kind), ("Other".into(), column("other"))],
+            }),
+        }
+    );
+}
+
+/// Such a name is also found if its type has no namespace.
+#[test]
+fn named_references_find_types_without_a_namespace() {
+    let row = r#"{"type": "record", "name": "Row", "fields": [
+        {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["X"]}},
+        {"name": "part", "type": {"type": "record", "name": "a.Part", "fields": [
+            {"name": "kind", "type": "Kind"}]}}]}"#;
+    let schema = avsc_to_schema(row).unwrap();
+    let LogicalType::Struct { fields } = &schema.columns[1].logical_type else {
+        panic!("{:?}", schema.columns[1])
+    };
+    assert_eq!(fields[0].logical_type, schema.columns[0].logical_type);
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +667,7 @@ fn mr_schema_1_server_log() {
         ts.logical_type,
         LogicalType::Datetime {
             unit: TimeUnit::Millis,
-            timezone: None
+            timezone: Some("UTC".into())
         },
         "timestamp must be Datetime(Millis)"
     );
@@ -959,6 +993,17 @@ fn recursive_schema_rejected() {
         err.contains("recursive") || err.contains("Node"),
         "expected recursion error, got: {err}"
     );
+}
+
+#[test]
+fn recursive_schema_with_a_namespace_rejected() {
+    for next in ["Node", "a.Node"] {
+        let err = schema_err(&format!(
+            r#"{{"type": "record", "name": "Node", "namespace": "a", "fields": [
+                {{"name": "next", "type": ["null", "{next}"]}}]}}"#
+        ));
+        assert!(err.contains("recursive Avro schema: type"), "{err}");
+    }
 }
 
 #[test]

@@ -5,6 +5,7 @@ mod arrow_record_batch;
 mod asn1_ber;
 mod asn1_schema;
 mod avro;
+mod damaged_columns;
 mod inferrers;
 mod more_types;
 mod nullable_rows;

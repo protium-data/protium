@@ -26,8 +26,8 @@
 //! |---|---|
 //! | `SEQUENCE`, `SET` | `Struct`; `Binary` when no components are defined |
 //! | `SEQUENCE OF`, `SET OF` | `List` |
-//! | `CHOICE` | `Union` |
-//! | `OPTIONAL`, `DEFAULT`, components after `...` | `Nullable` |
+//! | `CHOICE` | `Union`; its alternatives are never `Nullable` |
+//! | `OPTIONAL`, `DEFAULT`, components of a `SEQUENCE` or `SET` after `...` | `Nullable` |
 //! | `BOOLEAN` | `Bool` |
 //! | `NULL` | `Bool`, true when present; `NULL OPTIONAL` is not `Nullable` |
 //! | `INTEGER` | `I64`; `U64` or `Binary` when its range needs it |
@@ -829,7 +829,12 @@ impl<'a> Converter<'a> {
                 NodeKind::Struct(self.fields(module, components, depth)?)
             }
             (Kind::Choice(components), _) => {
-                NodeKind::Choice(self.fields(module, components, depth)?)
+                let mut fields = self.fields(module, components, depth)?;
+                for field in &mut fields {
+                    // `...` means that others can follow. The one in the record has a value.
+                    field.nullable = false;
+                }
+                NodeKind::Choice(fields)
             }
             (Kind::List(inner), _) => {
                 NodeKind::List(Box::new(self.convert(module, *inner, None, depth + 1)?))

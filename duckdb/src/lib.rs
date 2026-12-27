@@ -31,7 +31,8 @@
 //! - Scalar: all primitives, `Utf8`, `Binary`, `Nullable`,
 //!   `Dictionary`, and the semantic types (`Decimal128`, `Date`, `Datetime`).
 //! - Nested: `Struct`, `List`, and `Map` map onto DuckDB STRUCT / LIST / MAP
-//!   vectors. `Union` is rejected at bind time with a clear message.
+//!   vectors. `Union` is rejected at bind time with a clear message, and so are types
+//!   that the version of DuckDB does not know.
 //! - Catalog-mode files are read by passing `catalog := '<dir>'`.
 
 use std::cell::UnsafeCell;
@@ -42,7 +43,9 @@ use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab};
 use duckdb::{Connection, Result as DuckResult, duckdb_entrypoint_c_api};
 
 use protium::catalog::Catalog;
-use protium::{CoderRegistry, DateUnit, LogicalColumn, LogicalType, ProtiumReader, TimeUnit};
+use protium::{
+    CoderRegistry, DateUnit, LogicalColumn, LogicalType, ProtiumError, ProtiumReader, TimeUnit,
+};
 
 mod prune;
 mod writer;
@@ -131,15 +134,24 @@ fn open_reader(
     let file = File::open(path).map_err(|e| format!("read_protium: cannot open '{path}': {e}"))?;
     match catalog_dir {
         Some(dir) => {
-            let catalog = Catalog::open(dir)
+            let catalog = Catalog::open_existing(dir)
                 .map_err(|e| format!("read_protium: cannot open catalog '{dir}': {e}"))?;
             let resolver = catalog.resolver();
             ProtiumReader::new_with_resolver(file, registry, resolver).map_err(|e| {
                 format!("read_protium: cannot read '{path}' via catalog '{dir}': {e}").into()
             })
         }
-        None => ProtiumReader::new(file, registry)
-            .map_err(|e| format!("read_protium: cannot read '{path}': {e}").into()),
+        None => {
+            let schema_from_catalog = |_: &_| {
+                Err(ProtiumError::Format(
+                    "the schema is in a catalog. Name its directory: \
+                     read_protium('<file>', catalog := '<directory>')"
+                        .into(),
+                ))
+            };
+            ProtiumReader::new_with_resolver(file, registry, schema_from_catalog)
+                .map_err(|e| format!("read_protium: cannot read '{path}': {e}").into())
+        }
     }
 }
 
@@ -165,7 +177,9 @@ impl VTab for ProtiumVTab {
 
         let mut columns = Vec::with_capacity(schema.columns.len());
         for col_spec in &schema.columns {
-            let ltype = logical_type_to_duckdb(&col_spec.logical_type)?;
+            check_name(&col_spec.name)?;
+            let ltype = logical_type_to_duckdb(&col_spec.logical_type)
+                .map_err(|e| format!("read_protium: column '{}': {e}", col_spec.name))?;
             bind.add_result_column(col_spec.name.as_str(), ltype);
             columns.push((col_spec.name.clone(), col_spec.logical_type.clone()));
         }
@@ -312,9 +326,27 @@ impl VTab for ProtiumVTab {
 // Type mapping: Protium LogicalType → DuckDB LogicalTypeHandle
 // ---------------------------------------------------------------------------
 
-pub(crate) fn logical_type_to_duckdb(
-    lt: &LogicalType,
-) -> Result<LogicalTypeHandle, Box<dyn std::error::Error>> {
+/// Names go to DuckDB as C strings, and duckdb-rs would end the process for a zero byte.
+fn check_name(name: &str) -> Result<(), BoxErr> {
+    if name.contains('\0') {
+        return Err(format!("read_protium: the name {name:?} has a zero byte").into());
+    }
+    Ok(())
+}
+
+/// The DuckDB type for `lt`. DuckDB would leave out a column of a type that it does not know,
+/// and all columns after it would get the values of the one before.
+pub(crate) fn logical_type_to_duckdb(lt: &LogicalType) -> Result<LogicalTypeHandle, BoxErr> {
+    let handle = new_duckdb_type(lt)?;
+    if handle.id() == LogicalTypeId::Invalid {
+        return Err(
+            "this version of DuckDB does not know its type. DuckDB 2.0 or later is needed".into(),
+        );
+    }
+    Ok(handle)
+}
+
+fn new_duckdb_type(lt: &LogicalType) -> Result<LogicalTypeHandle, BoxErr> {
     use LogicalType::*;
     match lt {
         Primitive { data_type } => Ok(primitive_dt_to_duckdb(*data_type)),
@@ -339,6 +371,7 @@ pub(crate) fn logical_type_to_duckdb(
             let mut names: Vec<String> = Vec::with_capacity(fields.len());
             let mut handles: Vec<LogicalTypeHandle> = Vec::with_capacity(fields.len());
             for f in fields {
+                check_name(&f.name)?;
                 names.push(f.name.clone());
                 handles.push(logical_type_to_duckdb(&f.logical_type)?);
             }
@@ -358,7 +391,7 @@ pub(crate) fn logical_type_to_duckdb(
             let v = logical_type_to_duckdb(value)?;
             Ok(LogicalTypeHandle::map(&k, &v))
         }
-        Union { .. } => Err("read_protium: Union columns not yet supported".into()),
+        Union { .. } => Err("Union columns are not supported yet".into()),
 
         // Semantic types
         Bool => Ok(LogicalTypeHandle::from(LogicalTypeId::Boolean)),

@@ -38,7 +38,7 @@ mod avro_semantic {
         );
     }
 
-    // Avro `timestamp-millis` over `long` → Datetime { Millis, None }
+    // Avro `timestamp-millis` over `long` → Datetime { Millis, UTC }
     #[test]
     fn avro_timestamp_millis_maps_to_datetime() {
         let avsc = r#"{"type": "long", "logicalType": "timestamp-millis"}"#;
@@ -46,12 +46,12 @@ mod avro_semantic {
             lt(avsc),
             LogicalType::Datetime {
                 unit: TimeUnit::Millis,
-                timezone: None
+                timezone: Some("UTC".into())
             }
         );
     }
 
-    // Avro `timestamp-micros` over `long` → Datetime { Micros, None }
+    // Avro `timestamp-micros` over `long` → Datetime { Micros, UTC }
     #[test]
     fn avro_timestamp_micros_maps_to_datetime() {
         let avsc = r#"{"type": "long", "logicalType": "timestamp-micros"}"#;
@@ -59,7 +59,7 @@ mod avro_semantic {
             lt(avsc),
             LogicalType::Datetime {
                 unit: TimeUnit::Micros,
-                timezone: None
+                timezone: Some("UTC".into())
             }
         );
     }
@@ -123,6 +123,26 @@ mod avro_semantic {
             ),
             "expected Decimal128(10, 0), got {result:?}"
         );
+    }
+
+    // Digits that no decimal has: the Avro specification demands the type without the
+    // annotation.
+    #[test]
+    fn avro_decimal_with_impossible_digits_is_binary() {
+        for digits in [
+            r#""precision": 0"#,
+            r#""precision": 4, "scale": 6"#,
+            r#""precision": 50, "scale": 51"#,
+            r#""precision": 77"#,
+        ] {
+            let bytes = format!(r#"{{"type": "bytes", "logicalType": "decimal", {digits}}}"#);
+            assert_eq!(lt(&bytes), LogicalType::Binary, "{digits}");
+            let fixed = bytes.replace(
+                r#""type": "bytes""#,
+                r#""type": "fixed", "name": "f", "size": 16"#,
+            );
+            assert_eq!(lt(&fixed), LogicalType::Binary, "{digits}");
+        }
     }
 
     // Avro `decimal` over `string` (fixed) → Decimal128 when precision is present
@@ -191,7 +211,7 @@ mod avro_semantic {
             schema.column("updated_at").unwrap().logical_type,
             LogicalType::Datetime {
                 unit: TimeUnit::Millis,
-                timezone: None
+                timezone: Some("UTC".into())
             }
         );
     }

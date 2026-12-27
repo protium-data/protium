@@ -20,14 +20,15 @@ use arrow::array::{
     MapArray, PrimitiveArray, StructArray, UnionArray,
 };
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Fields, UnionFields, i256};
+use arrow::compute::take;
+use arrow::datatypes::{DataType, Field, Fields, i256};
 use arrow::error::ArrowError;
 
-use super::schema::logical_type_to_arrow_field;
+use super::schema::{arrow_field, logical_type_to_arrow, union_fields};
 use crate::core::coder::ColumnData;
 use crate::core::error::{ProtiumError, Result};
 use crate::core::rows::{can_group, take_rows};
-use crate::core::schema::{LogicalColumn, LogicalType, TimeUnit, validate_offsets};
+use crate::core::schema::{LogicalColumn, LogicalType, TimeUnit};
 use crate::core::slices::{Slice, SliceColumn};
 
 /// Like [`to_arrow_array`], but returns an array of type `target`, which may have
@@ -37,47 +38,22 @@ pub fn to_arrow_array_as(
     lt: &LogicalType,
     target: &DataType,
 ) -> Result<ArrayRef> {
-    let wanted = matches!(target, DataType::Dictionary(..));
-    let array = match (column, lt) {
-        // Not through an Arrow dictionary, which takes longer.
-        (LogicalColumn::Nullable { present, value }, LogicalType::Nullable { inner })
-            if !wanted && matches!(**inner, LogicalType::Dictionary { .. }) =>
-        {
-            let (value, inner) = decode_dictionary(*value, inner)?;
-            let inner = Box::new(inner.clone());
-            let value = Box::new(value);
-            let column = LogicalColumn::Nullable { present, value };
-            to_arrow_array(column, &LogicalType::Nullable { inner })?
-        }
-        (column, lt) if !wanted => {
-            let (column, lt) = decode_dictionary(column, lt)?;
-            to_arrow_array(column, lt)?
-        }
-        (column, lt) => to_arrow_array(column, lt)?,
-    };
+    check(&column, lt)?;
+    file_column_to_arrow(column, lt, target)
+}
+
+/// [`to_arrow_array_as`] for a column that was read from a file. The reader has made sure that
+/// it has the type `lt`.
+pub(crate) fn file_column_to_arrow(
+    column: LogicalColumn,
+    lt: &LogicalType,
+    target: &DataType,
+) -> Result<ArrayRef> {
+    let array = convert(column, lt, target, None)?;
     if array.data_type() == target {
         return Ok(array);
     }
-    arrow::compute::cast(&array, target)
-        .map_err(|e| ProtiumError::Format(format!("decoding dictionary: {e}")))
-}
-
-/// The values that a dictionary column stands for, and their type. Leaves other columns, and
-/// dictionaries with nested values, as they are.
-fn decode_dictionary(
-    column: LogicalColumn,
-    lt: &LogicalType,
-) -> Result<(LogicalColumn, &LogicalType)> {
-    match (column, lt) {
-        (
-            LogicalColumn::Dictionary {
-                dictionary,
-                indices,
-            },
-            LogicalType::Dictionary { inner },
-        ) if can_group(inner) => Ok((take_rows(&dictionary, &indices)?, inner)),
-        (column, lt) => Ok((column, lt)),
-    }
+    arrow::compute::cast(&array, target).map_err(arrow_error)
 }
 
 /// Convert a Protium [`LogicalColumn`] of type `lt` to an Arrow [`ArrayRef`].
@@ -90,7 +66,15 @@ fn decode_dictionary(
 /// Returns [`ProtiumError::Format`] if the column does not have the type `lt`, and if Arrow
 /// cannot hold it, for example because an offset exceeds `i32::MAX`.
 pub fn to_arrow_array(column: LogicalColumn, lt: &LogicalType) -> Result<ArrayRef> {
-    convert(column, lt, None)
+    check(&column, lt)?;
+    convert(column, lt, &logical_type_to_arrow(lt)?, None)
+}
+
+fn check(column: &LogicalColumn, lt: &LogicalType) -> Result<()> {
+    column.check(lt).map_err(|e| match e {
+        ProtiumError::Schema { reason, .. } => format_error(&reason),
+        e => e,
+    })
 }
 
 /// Which rows of an array have a value in a column. A column with nulls holds only the
@@ -103,8 +87,14 @@ struct Rows<'a> {
     null: bool,
 }
 
-/// Without `rows` every row has a value.
-fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Result<ArrayRef> {
+/// Without `rows` every row has a value. `column` has the type `lt`. A dictionary is replaced by
+/// the values that it stands for if `target` has no dictionary in the same place.
+fn convert(
+    column: LogicalColumn,
+    lt: &LogicalType,
+    target: &DataType,
+    rows: Option<Rows>,
+) -> Result<ArrayRef> {
     use LogicalColumn as LC;
     use LogicalType as LT;
     Ok(match (column, lt) {
@@ -191,12 +181,11 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
                 null: true,
             };
             let any_null = present.contains(&false);
-            convert(*value, inner, any_null.then_some(rows))?
+            convert(*value, inner, target, any_null.then_some(rows))?
         }
         (LC::List { offsets, values }, LT::List { inner }) => {
-            validate_offsets(&offsets, values.row_count())?;
-            let values = convert(*values, inner, None)?;
-            let item = Arc::new(logical_type_to_arrow_field("item", inner));
+            let values = convert(*values, inner, part(target, 0), None)?;
+            let item = Arc::new(field("item", inner, &values));
             let array =
                 ListArray::try_new(item, arrow_offsets(offsets, rows)?, values, nulls(rows));
             Arc::new(array.map_err(arrow_error)?)
@@ -209,13 +198,11 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             },
             LT::Map { key, value },
         ) => {
-            validate_offsets(&offsets, keys.row_count())?;
-            let fields = Fields::from(vec![
-                logical_type_to_arrow_field("key", key),
-                logical_type_to_arrow_field("value", value),
-            ]);
-            let columns = vec![convert(*keys, key, None)?, convert(*values, value, None)?];
-            let entries = StructArray::try_new(fields.clone(), columns, None);
+            let keys = convert(*keys, key, part(target, 0), None)?;
+            let values = convert(*values, value, part(target, 1), None)?;
+            let fields = vec![field("key", key, &keys), field("value", value, &values)];
+            let fields = Fields::from(fields);
+            let entries = StructArray::try_new(fields.clone(), vec![keys, values], None);
             let field = Field::new("entries", DataType::Struct(fields), false);
             let array = MapArray::try_new(
                 Arc::new(field),
@@ -227,24 +214,22 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             Arc::new(array.map_err(arrow_error)?)
         }
         (LC::Struct { fields }, LT::Struct { fields: specs }) => {
-            if fields.len() != specs.len() {
-                return Err(format_error("a struct has the wrong number of fields"));
-            }
             let mut arrow_fields = Vec::with_capacity(fields.len());
             let mut arrays = Vec::with_capacity(fields.len());
             let inside = rows.map(|rows| Rows {
                 null: false,
                 ..rows
             });
-            for ((name, column), spec) in fields.into_iter().zip(specs) {
-                arrow_fields.push(logical_type_to_arrow_field(&name, &spec.logical_type));
-                arrays.push(convert(column, &spec.logical_type, inside)?);
+            for (i, ((name, column), spec)) in fields.into_iter().zip(specs).enumerate() {
+                let array = convert(column, &spec.logical_type, part(target, i), inside)?;
+                arrow_fields.push(field(&name, &spec.logical_type, &array));
+                arrays.push(array);
             }
             let array = StructArray::try_new(arrow_fields.into(), arrays, nulls(rows));
             Arc::new(array.map_err(arrow_error)?)
         }
         (LC::Union { tags, variants }, LT::Union { variants: specs }) => {
-            union(tags, variants, specs, rows)?
+            union(tags, variants, specs, target, rows)?
         }
         (
             LC::Dictionary {
@@ -253,24 +238,62 @@ fn convert(column: LogicalColumn, lt: &LogicalType, rows: Option<Rows>) -> Resul
             },
             LT::Dictionary { inner },
         ) => {
+            let is_kept = matches!(target, DataType::Dictionary(..));
+            if !is_kept && has_fixed_size(inner) {
+                // Not through an Arrow dictionary, which takes longer.
+                return convert(take_rows(&dictionary, &indices)?, inner, target, rows);
+            }
             // The rows without a value have index 0, which must be there.
             let one_unused = Rows {
                 present: &[false],
                 null: false,
             };
             let empty = rows.is_some() && dictionary.row_count() == 0;
-            let values = convert(*dictionary, inner, empty.then_some(one_unused))?;
+            let unused = empty.then_some(one_unused);
+            let target = if is_kept { part(target, 0) } else { target };
+            let entries = convert(*dictionary, inner, target, unused)?;
             let indices = primitive::<UInt32Type>(indices, rows)?;
-            let array = DictionaryArray::<UInt32Type>::try_new(indices, values);
-            Arc::new(array.map_err(arrow_error)?)
+            if is_kept {
+                let array = DictionaryArray::<UInt32Type>::try_new(indices, entries);
+                Arc::new(array.map_err(arrow_error)?)
+            } else {
+                if matches!(entries.data_type(), DataType::Union(..)) {
+                    check_union(rows)?;
+                }
+                take(&entries, &indices, None).map_err(arrow_error)?
+            }
         }
-        (column, lt) => {
-            return Err(ProtiumError::Format(format!(
-                "to_arrow_array: logical type {lt:?} does not match column variant {}",
-                variant_name(&column)
-            )));
-        }
+        _ => return Err(format_error("a column does not have its type")),
     })
+}
+
+/// The type of a part of a nested type: the items of a list, the keys and the values of a map,
+/// a field of a struct, a variant of a union, or the entries of a dictionary. Other types stay
+/// as they are.
+fn part(ty: &DataType, number: usize) -> &DataType {
+    let field = match ty {
+        DataType::List(item) => Some(item),
+        DataType::Map(entry, _) => return part(entry.data_type(), number),
+        DataType::Struct(fields) => fields.get(number),
+        DataType::Union(variants, _) => variants.iter().nth(number).map(|(_, field)| field),
+        DataType::Dictionary(_, entries) => return entries,
+        _ => None,
+    };
+    field.map_or(ty, |field| field.data_type())
+}
+
+/// The field for a part of a nested type, with the values in `array`.
+fn field(name: &str, lt: &LogicalType, array: &ArrayRef) -> Field {
+    arrow_field(name, lt, array.data_type().clone())
+}
+
+/// Whether every value needs the same memory, as numbers and the indices of a dictionary do.
+fn has_fixed_size(lt: &LogicalType) -> bool {
+    match lt {
+        LogicalType::Nullable { inner } => has_fixed_size(inner),
+        LogicalType::Utf8 | LogicalType::Binary => false,
+        other => can_group(other),
+    }
 }
 
 /// `values` at the places of their rows, and defaults at the others.
@@ -435,14 +458,10 @@ fn union(
     tags: Vec<u8>,
     variants: Vec<(String, LogicalColumn)>,
     specs: &[(String, LogicalType)],
+    target: &DataType,
     rows: Option<Rows>,
 ) -> Result<ArrayRef> {
-    if variants.len() != specs.len() {
-        return Err(format_error("a union has the wrong number of variants"));
-    }
-    if rows.is_some_and(|rows| rows.null) {
-        return Err(format_error("Arrow unions cannot be null"));
-    }
+    check_union(rows)?;
     let mut next = vec![0; variants.len()];
     let mut offsets = Vec::with_capacity(tags.len());
     for &tag in &tags {
@@ -470,17 +489,26 @@ fn union(
     let mut fields = Vec::with_capacity(variants.len());
     let mut children = Vec::with_capacity(variants.len());
     for (id, ((name, column), (_, lt))) in variants.into_iter().zip(specs).enumerate() {
-        fields.push((id as i8, Arc::new(logical_type_to_arrow_field(&name, lt))));
         let with_unused = rows.is_some() && id == 0;
-        children.push(convert(column, lt, with_unused.then_some(first))?);
+        let rows = with_unused.then_some(first);
+        let child = convert(column, lt, part(target, id), rows)?;
+        fields.push(field(&name, lt, &child));
+        children.push(child);
     }
     let array = UnionArray::try_new(
-        fields.into_iter().collect::<UnionFields>(),
+        union_fields(fields)?,
         tags.into_iter().map(|tag| tag as i8).collect(),
         Some(offsets.into()),
         children,
     );
     Ok(Arc::new(array.map_err(arrow_error)?))
+}
+
+fn check_union(rows: Option<Rows>) -> Result<()> {
+    match rows {
+        Some(Rows { null: true, .. }) => Err(format_error("Arrow unions cannot be null")),
+        _ => Ok(()),
+    }
 }
 
 fn format_error(message: &str) -> ProtiumError {
@@ -489,29 +517,6 @@ fn format_error(message: &str) -> ProtiumError {
 
 fn arrow_error(e: ArrowError) -> ProtiumError {
     ProtiumError::Format(format!("converting to Arrow: {e}"))
-}
-
-fn variant_name(column: &LogicalColumn) -> &'static str {
-    match column {
-        LogicalColumn::Primitive(_) => "Primitive",
-        LogicalColumn::Utf8(_) => "Utf8",
-        LogicalColumn::Binary(_) => "Binary",
-        LogicalColumn::Dictionary { .. } => "Dictionary",
-        LogicalColumn::Struct { .. } => "Struct",
-        LogicalColumn::List { .. } => "List",
-        LogicalColumn::Map { .. } => "Map",
-        LogicalColumn::Nullable { .. } => "Nullable",
-        LogicalColumn::Union { .. } => "Union",
-        LogicalColumn::Bool(_) => "Bool",
-        LogicalColumn::Decimal128 { .. } => "Decimal128",
-        LogicalColumn::Date32 { .. } => "Date32",
-        LogicalColumn::Date64 { .. } => "Date64",
-        LogicalColumn::Datetime { .. } => "Datetime",
-        LogicalColumn::Time { .. } => "Time",
-        LogicalColumn::Duration { .. } => "Duration",
-        LogicalColumn::Decimal256 { .. } => "Decimal256",
-        LogicalColumn::Uuid(_) => "Uuid",
-    }
 }
 
 // ---------------------------------------------------------------------------

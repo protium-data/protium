@@ -50,7 +50,7 @@ pub fn measure_pipeline(
 /// Try a list of candidates and return `(best_label, best_coders)` for the one
 /// producing the smallest encoded byte count.
 ///
-/// Candidates that fail encoding (e.g. an unknown terminal coder) are silently
+/// Candidates that fail encoding (e.g. because they do not suit the data) are silently
 /// skipped.  Returns an error only if **all** candidates fail.
 pub fn pick_from_candidates(
     input_type: DataType,

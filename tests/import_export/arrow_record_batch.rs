@@ -17,11 +17,15 @@ use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::datatypes::{DataType, Field, Fields, UnionFields};
 use arrow::record_batch::RecordBatch;
 
-use protium::arrow::{from_arrow_array, schema_from_arrow, schema_to_arrow};
+use protium::arrow::{
+    decode_dictionaries, from_arrow_array, schema_from_arrow, schema_to_arrow, to_arrow_array,
+    to_arrow_array_as,
+};
 use protium::core::coder::DataType as HDataType;
+use protium::schema::encodings::default_encodings;
 use protium::{
-    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, LogicalColumn, LogicalType, ProtiumReader,
-    ProtiumWriter, Schema,
+    CoderRegistry, CoderSpec, ColumnData, ColumnSpec, FieldSpec, LogicalColumn, LogicalType,
+    ProtiumReader, ProtiumWriter, Schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -343,7 +347,7 @@ fn schema_roundtrip_via_arrow() {
         ),
     ]);
 
-    let arrow_schema = schema_to_arrow(&schema);
+    let arrow_schema = schema_to_arrow(&schema).unwrap();
     let back = schema_from_arrow(&arrow_schema).unwrap();
 
     // Compare column count and logical types (not encodings — those are rebuilt from defaults)
@@ -705,6 +709,170 @@ fn null_dictionary_values_survive() {
         }),
     };
     assert_eq!(from_arrow_array(&array, &lt).unwrap(), expected);
+
+    // The values of a dictionary can be a dictionary too.
+    let array: ArrayRef = Arc::new(DictionaryArray::new(
+        UInt32Array::from(vec![2, 1, 0]),
+        array,
+    ));
+    let lt = LogicalType::Nullable {
+        inner: Box::new(LogicalType::Dictionary {
+            inner: Box::new(LogicalType::Dictionary {
+                inner: Box::new(LogicalType::Utf8),
+            }),
+        }),
+    };
+    let back = to_arrow_array(from_arrow_array(&array, &lt).unwrap(), &lt).unwrap();
+    let texts = to_arrow_array_as(from_arrow_array(&back, &lt).unwrap(), &lt, &DataType::Utf8);
+    assert_eq!(&texts.unwrap(), &strings(&[None, None, Some("b")]));
+
+    // Here, the entries can be null.
+    let entries = LogicalColumn::Dictionary {
+        dictionary: Box::new(LogicalColumn::Nullable {
+            present: vec![false, true],
+            value: Box::new(LogicalColumn::utf8(["a"]).unwrap()),
+        }),
+        indices: vec![1, 0],
+    };
+    let column = LogicalColumn::Dictionary {
+        dictionary: Box::new(entries),
+        indices: vec![0, 1, 0],
+    };
+    let lt = LogicalType::Dictionary {
+        inner: Box::new(LogicalType::Dictionary {
+            inner: Box::new(LogicalType::Nullable {
+                inner: Box::new(LogicalType::Utf8),
+            }),
+        }),
+    };
+    let array = to_arrow_array(column.clone(), &lt).unwrap();
+    assert_eq!(from_arrow_array(&array, &lt).unwrap(), column);
+}
+
+/// Python and SQL get the values that a dictionary stands for. The rows are null, UUID 8, 9,
+/// null and 8, and the first entry of the dictionary is another one.
+#[test]
+fn nulls_stay_null_without_the_dictionary_at_any_depth() {
+    use LogicalColumn as C;
+    use LogicalType as T;
+    let nullable = |inner| T::Nullable {
+        inner: Box::new(inner),
+    };
+    let dictionary = |inner| T::Dictionary {
+        inner: Box::new(inner),
+    };
+    let rows = |value| C::Nullable {
+        present: vec![false, true, true, false, true],
+        value: Box::new(value),
+    };
+    let entries = |entries, indices: &[u32]| C::Dictionary {
+        dictionary: Box::new(entries),
+        indices: indices.to_vec(),
+    };
+    let stored = rows(entries(C::Uuid(vec![7, 8, 9]), &[1, 2, 1]));
+    let plain = rows(C::Uuid(vec![8, 9, 8]));
+    // What is around the rows.
+    let list = |rows| C::List {
+        offsets: vec![0, 2, 5],
+        values: Box::new(rows),
+    };
+    let map = |rows| C::Map {
+        offsets: vec![0, 1, 5],
+        keys: Box::new(C::utf8(["a", "b", "c", "d", "e"]).unwrap()),
+        values: Box::new(rows),
+    };
+    let record = |rows| C::Struct {
+        fields: vec![("a".into(), rows)],
+    };
+    let list_type = |inner| T::List {
+        inner: Box::new(inner),
+    };
+    let map_type = |value| T::Map {
+        key: Box::new(T::Utf8),
+        value: Box::new(value),
+    };
+    let record_type = |a| T::Struct {
+        fields: vec![FieldSpec::new("a", a, vec![])],
+    };
+    let twice = |rows| C::Nullable {
+        present: vec![true; 5],
+        value: Box::new(rows),
+    };
+    let last_first = |rows| entries(record(rows), &[4, 3, 2, 1, 0]);
+    let of = |ty: &dyn Fn(T) -> T| (ty(nullable(dictionary(T::Uuid))), ty(nullable(T::Uuid)));
+    let reversed = C::Nullable {
+        present: vec![true, false, true, true, false],
+        value: Box::new(C::Uuid(vec![8, 9, 8])),
+    };
+    let cases = [
+        (stored.clone(), plain.clone(), of(&|ty| ty)),
+        (twice(stored.clone()), twice(plain.clone()), of(&nullable)),
+        (list(stored.clone()), list(plain.clone()), of(&list_type)),
+        (map(stored.clone()), map(plain.clone()), of(&map_type)),
+        (record(stored.clone()), record(plain), of(&record_type)),
+        (
+            last_first(stored),
+            record(reversed),
+            (
+                dictionary(record_type(nullable(dictionary(T::Uuid)))),
+                record_type(nullable(T::Uuid)),
+            ),
+        ),
+    ];
+    for (stored, plain, (lt, plain_type)) in cases {
+        let expected = to_arrow_array(plain, &plain_type).unwrap();
+        let array = to_arrow_array_as(stored, &lt, expected.data_type()).unwrap();
+        assert_eq!(&array, &expected, "{lt:?}");
+    }
+
+    // Unions have no nulls in Arrow, only dictionaries of them.
+    let union = |flags: &[bool]| C::Union {
+        tags: vec![0; flags.len()],
+        variants: vec![("a".into(), C::Bool(flags.to_vec()))],
+    };
+    let union_type = T::Union {
+        variants: vec![("a".into(), T::Bool)],
+    };
+    let expected = to_arrow_array(union(&[true, false, false]), &union_type).unwrap();
+    let stored = entries(union(&[true, false]), &[0, 1, 1]);
+    let lt = dictionary(union_type);
+    let array = to_arrow_array_as(stored.clone(), &lt, expected.data_type()).unwrap();
+    assert_eq!(&array, &expected);
+
+    // Only the outer one of two dictionaries is replaced.
+    let texts = |indices: &[u32]| C::Union {
+        tags: vec![0; indices.len()],
+        variants: vec![("a".into(), entries(C::utf8(["x", "y"]).unwrap(), indices))],
+    };
+    let texts_type = T::Union {
+        variants: vec![("a".into(), dictionary(T::Utf8))],
+    };
+    let expected = to_arrow_array(texts(&[1, 0, 0]), &texts_type).unwrap();
+    let twice = entries(texts(&[0, 1]), &[1, 0, 0]);
+    let twice_type = dictionary(texts_type);
+    let array = to_arrow_array_as(twice.clone(), &twice_type, expected.data_type()).unwrap();
+    assert_eq!(&array, &expected);
+
+    // Readers that ask for no dictionaries get none.
+    let schema = Schema::new(vec![ColumnSpec::new("u", twice_type.clone(), vec![])]);
+    let plain = decode_dictionaries(&schema_to_arrow(&schema).unwrap(), |_| true);
+    let array = to_arrow_array_as(twice, &twice_type, plain.field(0).data_type()).unwrap();
+    let plain_type = T::Union {
+        variants: vec![("a".into(), T::Utf8)],
+    };
+    let plain = C::Union {
+        tags: vec![0; 3],
+        variants: vec![("a".into(), C::utf8(["y", "x", "x"]).unwrap())],
+    };
+    let expected = to_arrow_array(plain, &plain_type).unwrap();
+    assert_eq!(array.data_type(), expected.data_type());
+    assert_eq!(&array, &expected);
+
+    let (stored, lt) = (rows(stored), nullable(lt));
+    let array = to_arrow_array(stored.clone(), &lt).unwrap();
+    assert_eq!(array.null_count(), 2);
+    let error = to_arrow_array_as(stored, &lt, expected.data_type()).unwrap_err();
+    assert!(error.to_string().contains("unions cannot be null"));
 }
 
 /// Arrow keeps a value, usually 0 or "", in the place of a null. Writing it would
@@ -756,10 +924,131 @@ fn nulls_are_an_error_where_the_type_has_none() {
     }
 }
 
+/// Arrow numbers the variants of a union from 0 to 127. Protium allows more of them.
+#[test]
+fn unions_with_too_many_variants_are_errors() {
+    let union = |count: u8| {
+        let names = || (0..count).map(|i| format!("v{i}"));
+        let lt = LogicalType::Union {
+            variants: names().map(|name| (name, LogicalType::Bool)).collect(),
+        };
+        let variants = names().map(|name| (name, LogicalColumn::Bool(vec![true])));
+        let column = LogicalColumn::Union {
+            tags: (0..count).collect(),
+            variants: variants.collect(),
+        };
+        (lt, column)
+    };
+    let alone_and_nested = |(lt, column): (LogicalType, LogicalColumn), rows: u32| {
+        let list = LogicalType::List {
+            inner: Box::new(lt.clone()),
+        };
+        let lists = LogicalColumn::List {
+            offsets: (0..=rows).collect(),
+            values: Box::new(column.clone()),
+        };
+        let fields = vec![FieldSpec::new("f", lt.clone(), default_encodings(&lt))];
+        let structs = LogicalColumn::Struct {
+            fields: vec![("f".into(), column.clone())],
+        };
+        [
+            (lt, column),
+            (list, lists),
+            (LogicalType::Struct { fields }, structs),
+        ]
+    };
+    for count in [2, 128, 129, 200, 255] {
+        for (lt, column) in alone_and_nested(union(count), count.into()) {
+            let schema = Schema::new(vec![ColumnSpec::new(
+                "u",
+                lt.clone(),
+                default_encodings(&lt),
+            )]);
+            let file = write_read_back(schema.clone(), vec![("u", column.clone())]);
+            let mut reader = ProtiumReader::new(Cursor::new(file), &make_registry()).unwrap();
+            assert_eq!(reader.read_column("u").unwrap(), column);
+            let array = to_arrow_array(column.clone(), &lt);
+            let batch = reader.read_record_batch(0);
+            if count <= 128 {
+                assert_eq!(from_arrow_array(&array.unwrap(), &lt).unwrap(), column);
+                let batch = batch.unwrap();
+                assert_eq!(from_arrow_array(batch.column(0), &lt).unwrap(), column);
+                continue;
+            }
+            let reason = format!("at most 128 variants in Arrow, not {count}");
+            let error = array.unwrap_err().to_string();
+            assert!(error.contains(&reason), "{error}");
+            for error in [batch.unwrap_err(), schema_to_arrow(&schema).unwrap_err()] {
+                let error = error.to_string();
+                assert!(
+                    error.contains("column 'u'") && error.contains(&reason),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+/// The numbers of the variants need not be 0, 1, 2 and so on in Arrow.
+#[test]
+fn unions_can_have_any_type_numbers() {
+    let fields = [
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, false),
+    ];
+    let union = |ids: [i8; 2]| -> ArrayRef {
+        let rows = [ids[0], ids[1], ids[1], ids[0]];
+        let array = UnionArray::try_new(
+            UnionFields::new(ids, fields.clone()),
+            Int8Array::from(rows.to_vec()).values().clone(),
+            Some(Int32Array::from(vec![0, 0, 1, 1]).values().clone()),
+            vec![ints(&[None, Some(7)]), ints(&[Some(8), Some(9)])],
+        );
+        Arc::new(array.unwrap())
+    };
+    let lt = |array: &ArrayRef| {
+        let field = Field::new("x", array.data_type().clone(), false);
+        let schema = schema_from_arrow(&arrow::datatypes::Schema::new(vec![field])).unwrap();
+        schema.columns[0].logical_type.clone()
+    };
+    let numbers = |values: Vec<i64>| Box::new(LogicalColumn::Primitive(ColumnData::I64(values)));
+    let expected = LogicalColumn::Union {
+        tags: vec![0, 1, 1, 0],
+        variants: vec![
+            (
+                "a".into(),
+                LogicalColumn::Nullable {
+                    present: vec![false, true],
+                    value: numbers(vec![7]),
+                },
+            ),
+            ("b".into(), *numbers(vec![8, 9])),
+        ],
+    };
+    for ids in [[0, 1], [1, 0], [5, 7], [127, 3]] {
+        let array = union(ids);
+        assert_eq!(
+            from_arrow_array(&array, &lt(&array)).unwrap(),
+            expected,
+            "{ids:?}"
+        );
+        let rows = from_arrow_array(&array.slice(1, 2), &lt(&array)).unwrap();
+        assert_eq!(rows, expected.clone().slice(1, 2).unwrap(), "{ids:?}");
+    }
+
+    let array = union([0, 1]);
+    let LogicalType::Union { mut variants } = lt(&array) else {
+        panic!("not a union");
+    };
+    variants.push(("c".into(), LogicalType::Utf8));
+    let error = from_arrow_array(&array, &LogicalType::Union { variants }).unwrap_err();
+    assert!(error.to_string().contains("3 variants"), "{error}");
+}
+
 /// Every way to split the work gives the same batches.
 #[test]
 fn batches_read_on_several_threads() {
-    use protium::arrow::{decode_dictionaries, read_batches};
+    use protium::arrow::read_batches;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let schema = Schema::new(vec![
@@ -794,7 +1083,7 @@ fn batches_read_on_several_threads() {
     let metadata = reader.metadata();
     assert_eq!(metadata.row_count(), 3000);
 
-    let all = schema_to_arrow(metadata.schema());
+    let all = schema_to_arrow(metadata.schema()).unwrap();
     let all = Arc::new(decode_dictionaries(&all, |_| true));
     let s_and_x = Arc::new(all.project(&[1, 0]).unwrap());
     let rows = [0..1, 950..2100, 3000..3000, 2990..3000];

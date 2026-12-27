@@ -8,10 +8,12 @@
 //! - multi-stripe write/read concatenation
 //! - schema JSON round-trip preservation with `serde(tag = "kind")`
 //! - `physical_fields()` dotted-path leaf names
-//! - validation: duplicate field names, wrong encodings count, name mismatch
+//! - validation: duplicate field names, wrong encodings count, name mismatch, fields with
+//!   different numbers of rows
 
 use std::io::Cursor;
 
+use protium::schema::encodings::default_encodings;
 use protium::{
     CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DataType, FieldSpec, LogicalColumn,
     LogicalType, ProtiumReader, ProtiumWriter, Schema,
@@ -259,6 +261,24 @@ fn empty_struct_file_roundtrip_zero_rows() {
         panic!("expected Struct");
     };
     assert!(fields.is_empty(), "empty struct should have no fields");
+}
+
+/// Nothing would tell how many of them there are.
+#[test]
+fn structs_without_fields_can_only_be_null() {
+    let lt = LogicalType::Nullable {
+        inner: Box::new(LogicalType::Struct { fields: vec![] }),
+    };
+    let write = |present: Vec<bool>| {
+        let spec = ColumnSpec::new("e", lt.clone(), default_encodings(&lt));
+        let mut writer = ProtiumWriter::new(Vec::new(), Schema::new(vec![spec]), &registry())?;
+        let value = Box::new(LogicalColumn::Struct { fields: vec![] });
+        writer.write_column("e", LogicalColumn::Nullable { present, value })
+    };
+    write(vec![false, false]).unwrap();
+    let error = write(vec![true, false]).unwrap_err().to_string();
+    let expected = "'e': a struct without fields can only be null";
+    assert!(error.contains(expected), "{error}");
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +558,45 @@ fn struct_field_count_mismatch_in_decompose() {
         msg.contains("field") || msg.contains("2") || msg.contains("1"),
         "unexpected error: {msg}"
     );
+}
+
+/// All fields must have the same number of rows. The error names the one that does not, also
+/// for a struct inside of a list.
+#[test]
+fn struct_fields_with_different_row_counts_are_errors() {
+    let names = ["a", "b", "c"];
+    let field = |name| FieldSpec::primitive(name, DataType::I32, delta_leb_zstd());
+    let struct_type = LogicalType::Struct {
+        fields: names.map(field).into(),
+    };
+    let list_type = LogicalType::List {
+        inner: Box::new(struct_type.clone()),
+    };
+    for (rows, expected) in [
+        ([1, 1, 2], "field 'c' has 2 rows, but field 'a' has 1"),
+        ([2, 1, 2], "field 'b' has 1 rows, but field 'a' has 2"),
+        ([0, 3, 0], "field 'b' has 3 rows, but field 'a' has 0"),
+    ] {
+        let numbers = |rows| LogicalColumn::Primitive(ColumnData::I32(vec![7; rows]));
+        let fields = names.into_iter().zip(rows);
+        let data = LogicalColumn::Struct {
+            fields: fields
+                .map(|(name, rows)| (name.into(), numbers(rows)))
+                .collect(),
+        };
+        let list = LogicalColumn::List {
+            offsets: vec![0, rows[0] as u32],
+            values: Box::new(data.clone()),
+        };
+        for (lt, data) in [(&struct_type, data), (&list_type, list)] {
+            let encodings = default_encodings(lt);
+            let schema = Schema::new(vec![ColumnSpec::new("rec", lt.clone(), encodings)]);
+            let mut writer = ProtiumWriter::new(Vec::new(), schema, &registry()).unwrap();
+            let error = writer.write_column("rec", data).unwrap_err().to_string();
+            assert!(error.contains("'rec'"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
