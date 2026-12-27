@@ -147,6 +147,9 @@ command that they come from; [the benchmark guide](docs/BENCHMARKS.md) has the r
 
 ## Rules for the code
 
+Read the [coding style guide](STYLE.md) for naming, module boundaries, errors and examples of
+what to check in a review. The following rules apply to every change.
+
 - **No `unwrap`, `expect` or `panic!` in `src/`**, apart from tests. Return a `ProtiumError` that
   names the column. There is also no `unsafe` code in `src/`.
 - **Never return wrong values.** Damaged files, and data that does not fit a type, are errors.
