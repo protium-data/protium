@@ -69,7 +69,12 @@ pub fn run(
     let columns = col_byte_sizes.into_iter().zip(&schema.columns);
     let col_stats: Vec<ColumnStats> = columns
         .map(|((name, bytes), spec)| {
-            let values = column_values(&mut reader, spec, !no_values).unwrap_or_else(|e| {
+            // Only JSON output shows how many rows are not null.
+            let values = match no_values && !as_json {
+                true => Ok(ColumnValues::default()),
+                false => column_values(&mut reader, spec, !no_values),
+            };
+            let values = values.unwrap_or_else(|e| {
                 eprintln!("warning: the values of column '{name}' are not known: {e}");
                 ColumnValues::default()
             });

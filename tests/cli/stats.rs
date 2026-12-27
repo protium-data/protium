@@ -1050,6 +1050,33 @@ fn stats_counts_the_rows_that_are_not_null() {
     }
 }
 
+/// The table does not show how many rows are not null, so nothing is read to count them.
+#[test]
+fn stats_without_values_reads_no_data() {
+    let dir = TempDir::new().unwrap();
+    let values = vec![with_nulls(9, i64s([1, 2, 3]))];
+    let column = ("x", nullable(primitive(DataType::I64)), values);
+    let [_, file] = write_both(&dir, vec![column]);
+    let reader = ProtiumReader::new(File::open(&file).unwrap(), &CoderRegistry::default());
+    let (header, body, _) = reader.unwrap().region_sizes();
+    let mut bytes = std::fs::read(&file).unwrap();
+    for byte in &mut bytes[header as usize..(header + body) as usize] {
+        *byte ^= 1;
+    }
+    std::fs::write(&file, bytes).unwrap();
+    for (options, warns) in [
+        (&["--no-values"][..], false),
+        (&[], true),
+        (&["--no-values", "--json"], true),
+    ] {
+        let mut command = protium_cmd();
+        let out = command.arg("stats").args(options).arg(&file).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{options:?}");
+        assert_eq!(out.stderr.is_empty(), !warns, "{options:?}");
+    }
+}
+
 /// Wherever the metadata is damaged. Damage in what `stats` does not need is no error.
 #[test]
 fn stats_names_the_damaged_file() {
