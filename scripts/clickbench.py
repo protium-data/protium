@@ -14,10 +14,10 @@ Needs no Python packages, 400 MB of disk space for a while, and runs on Linux an
 import os
 import re
 import statistics
-import subprocess
 import sys
 import tempfile
-import time
+
+import measure_command
 
 PROTIUM = os.environ.get(
     "PROTIUM_BIN",
@@ -50,19 +50,8 @@ QUERIES = [
 
 def run(*arguments):
     """Seconds, peak memory in bytes and output of one command."""
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as messages:
-        start = time.perf_counter()
-        process = subprocess.Popen([PROTIUM, *arguments], stdout=output, stderr=messages)
-        _, status, usage = os.wait4(process.pid, 0)
-        seconds = time.perf_counter() - start
-        process.returncode = os.waitstatus_to_exitcode(status)
-        if process.returncode:
-            messages.seek(0)
-            sys.exit(f"failed: protium {' '.join(arguments)}\n{messages.read().decode()}")
-        output.seek(0)
-        text = output.read().decode()
-    # Linux counts in KB, macOS in bytes.
-    return seconds, usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024), text
+    text, cost = measure_command.run(PROTIUM, *arguments)
+    return cost["wall_ms"] / 1000, cost["peak_bytes"], text
 
 
 def sql(query, path):
