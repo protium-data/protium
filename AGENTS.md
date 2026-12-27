@@ -25,6 +25,13 @@ rules for the code. This file only adds what is easy to get wrong.
   DataFusion alone is wrong. If one fails after an update because DataFusion is right now, remove
   the correction.
 
+## Review guidelines
+
+Use the [review checklist](STYLE.md#what-to-check-in-review). Flag new dependencies of the
+[core data model](STYLE.md#the-core-data-model) on input formats, the CLI, SQL or bindings.
+If a caller repeats a conversion, point to the existing rule. If the results differ, give an
+input that shows it.
+
 ## Testing
 
 - Run the tests of your topic while you work, and all checks in CONTRIBUTING.md before you finish.
