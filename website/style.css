@@ -1,5 +1,4 @@
-/* Black on white, or white on black. Colour is only for the columns in the first figure: it has
-   the four visible lines of hydrogen. */
+/* The colours of the columns in the first figure are the four visible lines of hydrogen. */
 @font-face { font-family: "B612"; src: url("fonts/b612-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap }
 @font-face { font-family: "B612"; src: url("fonts/b612-Bold.woff2") format("woff2"); font-weight: 700; font-display: swap }
 
@@ -70,6 +69,9 @@ figcaption { margin-bottom: 18px; font-weight: 700 }
 .legend li:not(.head) span:first-child::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 10px; background: var(--kind) }
 .legend span:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums }
 .legend .head { color: var(--muted) }
+@media (max-width: 400px) {
+  .legend { width: 100%; gap: 5px 10px; grid-template-columns: 1fr max-content max-content; font-size: .85rem }
+}
 
 .ratios .band { fill: var(--wash) }
 .ratios .mark { stroke: var(--ink); stroke-width: 2 }
@@ -77,6 +79,54 @@ figcaption { margin-bottom: 18px; font-weight: 700 }
 .ratios .picked .mark.on { opacity: 1; stroke-width: 3 }
 .ratios .label { paint-order: stroke; stroke: var(--wash); stroke-width: 6 }
 .ratios .equal { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 6 4 }
+
+.layout {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px 48px; margin: 28px 0 56px; --accent: #2536c4;
+}
+@media (prefers-color-scheme: dark) { .layout { --accent: #9aa8ff } }
+.file-map { display: block; width: 100%; max-width: 510px; height: auto }
+.file-map [role="button"] { cursor: pointer; user-select: none }
+.file-map .pages text { font: 14px var(--code); text-anchor: middle; fill: var(--ink) }
+.file-map .pages .selected { fill: var(--paper); font-weight: 700 }
+.file-map [role="button"]:hover .part, .file-map [aria-pressed="true"] .part { text-decoration: underline }
+.file-map [aria-pressed="true"] > rect { stroke: var(--radio); stroke-width: 3px }
+.file-map [role="button"]:focus:not(:focus-visible) { outline: none }
+.file-map [role="button"]:focus-visible { outline-offset: -6px }
+.scale { margin: 12px 0 0; color: var(--muted); font-size: .88rem }
+.parts h3 {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 2px 12px; margin: 0 0 12px; font-size: 1.24rem;
+}
+.parts h3 span { color: var(--muted); font-size: .88rem; font-weight: 400 }
+.parts table { width: 100%; margin-bottom: 16px; font-size: .95rem }
+.parts th, .parts td { padding: 6px 4px }
+.fields { display: flex; gap: 4px; margin: 16px 0; font-size: .9rem }
+.fields > div { flex: 1 1 auto; background: var(--wash); padding: 14px 4px; text-align: center }
+.fields b, .fields code { display: block }
+.fields code { padding: 6px 0; color: var(--accent) }
+.examples { margin: 0 0 8px; border-bottom: 1px solid var(--line) }
+.examples:not([hidden]) { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 8px }
+.examples button {
+  background: none; border: 0; border-bottom: 3px solid transparent;
+  cursor: pointer; color: inherit; padding: 8px 0; font: inherit; font-size: .88rem;
+}
+.examples button:hover { border-color: var(--line) }
+.examples button[aria-pressed="true"] { border-color: currentColor; color: var(--accent) }
+.parts .weather { border-collapse: separate; border-spacing: 4px; margin: 0 -4px 12px; width: calc(100% + 8px) }
+.weather td, .weather th { border: 0; text-align: center; padding: 5px 2px }
+.weather th { font-size: .87rem }
+.weather th:first-child { text-align: center }
+.weather td { word-spacing: .45em; background: var(--wash); width: 23% }
+.weather tbody + tbody tr:first-child > * { border-top: 6px solid var(--paper) }
+.weather .read { background: var(--accent); color: var(--paper); font-weight: 700 }
+.cost { color: var(--accent); font-weight: 700; margin-bottom: 4px }
+@media (max-width: 420px) {
+  .cost { font-size: .9rem }
+  .parts .weather { font-size: .86rem }
+  .weather td { word-spacing: .1em }
+  .fields, .examples button, .weather th { font-size: .8rem }
+}
 
 .file { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 24px 48px; margin: 28px 0 40px }
 .file .unread { fill: var(--line) }
@@ -111,7 +161,7 @@ footer { padding: 28px 0 56px; border-top: 1px solid var(--line); color: var(--m
   .plate .legend { position: absolute; right: 0; margin: 0 }
 }
 @media (max-width: 759px) {
-  .file { grid-template-columns: minmax(0, 1fr) }
+  .layout, .file { grid-template-columns: minmax(0, 1fr) }
   dl { grid-template-columns: 1fr; gap: 0 }
   dd { margin-bottom: 14px }
   .guides li { grid-template-columns: 1fr; padding: 9px 0 }

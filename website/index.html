@@ -88,10 +88,123 @@ protium sql "SELECT count(*) FROM events" events.protium</code></pre>
 </section>
 
 <section id="format">
+  <h2>Inside a Protium file</h2>
+  <p>This 323-byte file holds eight weather readings. The writer goes from top to bottom.
+  The arrows show how a reader finds a page. <strong id="pick-part" hidden>Choose a part to look inside.</strong></p>
+  <div class="layout">
+    <div>
+      {{file_map}}
+      <p class="scale"><a href="guide/file-layout.svg">Open diagram</a> · Sizes are not to scale.</p>
+    </div>
+    <div class="parts" aria-live="polite">
+      <section id="detail-header">
+        <h3>Header <span>9 bytes · offsets 0–8</span></h3>
+        <p>The first seven bytes identify the file as Protium. The next two give the version and flags.</p>
+        <div class="fields">
+          <div><b>Magic</b><code>PROTIUM</code>7 bytes</div>
+          <div><b>Version</b><code>01</code>1 byte</div>
+          <div><b>Flags</b><code>00</code>1 byte</div>
+        </div>
+        <p>Version 1 tells the reader which format to use. Here all flags are zero, so the schema
+        follows the header in the file.</p>
+      </section>
+      <section id="detail-schema">
+        <h3>Schema <span>132 bytes · offsets 9–140</span></h3>
+        <div class="fields">
+          <div><b>Length</b>4 bytes</div>
+          <div><b>JSON compressed with zstd</b>128 bytes</div>
+        </div>
+        <p>The schema tells the reader how to decode each column.</p>
+        <table>
+          <thead><tr><th>Column</th><th>Type</th><th>Encoding</th></tr></thead>
+          <tbody>
+            <tr><td>hour</td><td>u8</td><td>LEB128</td></tr>
+            <tr><td>temp</td><td>u8</td><td>LEB128</td></tr>
+            <tr><td>wind</td><td>u8</td><td>LEB128</td></tr>
+          </tbody>
+        </table>
+        <p>Files that use a catalog store a 32-byte schema hash and a 4-byte checksum here.</p>
+      </section>
+      <section id="detail-body">
+        <h3>Body <span>24 bytes · offsets 141–164</span></h3>
+        <p>Each stripe holds four rows. Each box is a page with two values from one column.</p>
+        <div class="examples" role="group" aria-label="Read examples" hidden>
+          <button type="button" data-pages="8">One value</button>
+          <button type="button" data-pages="6 8 10">One row</button>
+          <button type="button" data-pages="2 3 8 9">One column</button>
+          <button type="button" data-pages="5 10">A range</button>
+        </div>
+        <table class="weather" aria-label="Two stripes with two pages per column in each stripe">
+          <thead><tr><th>Stripe</th><th>Rows</th><th>hour</th><th>temp</th><th>wind</th></tr></thead>
+          <tbody>
+            <tr><th rowspan="2">1</th><th>1–2</th><td>8 9</td><td>16 17</td><td>5 3</td></tr>
+            <tr><th>3–4</th><td>10 11</td><td>19 21</td><td>7 10</td></tr>
+          </tbody>
+          <tbody>
+            <tr><th rowspan="2">2</th><th>5–6</th><td>12 13</td><td>24 26</td><td>12 14</td></tr>
+            <tr><th>7–8</th><td>14 15</td><td>25 23</td><td>8 6</td></tr>
+          </tbody>
+        </table>
+        <p class="cost"></p>
+        <p class="example">For the temperature in row 6, the reader decodes <code>18 1a</code> as 24 and 26. It returns <b>26</b>.</p>
+        <p class="example">Row 6 takes one page from each column. The result is <b>13, 26, 14</b>.</p>
+        <p class="example">All eight temperatures fit in four pages. The reader skips <b>hour</b> and <b>wind</b>.</p>
+        <p class="example">Wind in rows 3–6 crosses a stripe boundary. One page in each stripe gives <b>7, 10, 12, 14</b>.</p>
+      </section>
+      <section id="detail-metadata">
+        <h3>Metadata <span>98 bytes · offsets 165–262</span></h3>
+        <div class="fields">
+          <div><b>Locations</b>80 bytes</div>
+          <div><b>Statistics</b>18 bytes</div>
+        </div>
+        <p>The temperature page for rows 5–6 starts 16 bytes into the body. The reader goes to
+        byte 141 + 16 = <b>157</b> and reads two bytes.</p>
+        <table>
+          <thead><tr><th>Temperature</th><th>Min</th><th>Max</th></tr></thead>
+          <tbody>
+            <tr><td>Stripe 1</td><td>16</td><td>21</td></tr>
+            <tr><td>Stripe 2</td><td>23</td><td>26</td></tr>
+          </tbody>
+        </table>
+        <p>Statistics are optional. Here they let a query for <code>temp = 26</code> skip the first stripe.</p>
+      </section>
+      <section id="detail-footer">
+        <h3>Footer <span>39 bytes · offsets 263–301</span></h3>
+        <p>The footer records the schema checksum, writer, page size and rows in each stripe.</p>
+        <div class="fields">
+          <div><b>Rows per page</b>2</div>
+          <div><b>Stripe 1</b>4 rows</div>
+          <div><b>Stripe 2</b>4 rows</div>
+        </div>
+        <p>It also lists the metadata blocks in file order. They end where the footer begins.</p>
+        <table>
+          <thead><tr><th>Block</th><th>Columns</th><th>Bytes</th></tr></thead>
+          <tbody>
+            <tr><td>Locations</td><td>3</td><td>80</td></tr>
+            <tr><td>Statistics</td><td>3</td><td>18</td></tr>
+          </tbody>
+        </table>
+        <p>The first block starts at byte 263 − 80 − 18 = <b>165</b>.</p>
+      </section>
+      <section id="detail-trailer">
+        <h3>Trailer <span>21 bytes · offsets 302–322</span></h3>
+        <p>After the header and schema, the reader jumps to the last 21 bytes.</p>
+        <div class="fields">
+          <div><b>Footer length</b><code>39</code>8 bytes</div>
+          <div><b>Footer CRC32C</b><code>1de53318</code>4 bytes</div>
+          <div><b>Header copy</b><code>PROTIUM…</code>9 bytes</div>
+        </div>
+        <p>The footer starts at byte 302 − 39 = <b>263</b>. The reader checks the footer against
+        its checksum and compares the last nine bytes with the first nine.</p>
+        <p>With the footer and trailer at the end, a writer can send the file straight to a pipe.</p>
+      </section>
+    </div>
+  </div>
+
   <h2>A query reads only the parts it needs</h2>
-  <p>This is a file with one million rows and 105 columns of ClickBench, drawn to scale. Every band is
-  a stripe, every column is as wide as its bytes, and the thin rows are pages. Choose a query to see
-  what it reads.</p>
+  <p>This file has one million rows and 105 columns of ClickBench. The drawing groups the data by
+  stripe and column. Each band is a stripe, each column is as wide as its bytes, and the thin rows
+  are pages. Choose a query to see what it reads.</p>
   <figure id="file" class="file">
     <div class="drawing" role="img" aria-label="A file with eight stripes. Every stripe has all columns, and every column is cut into pages."></div>
     <fieldset>
@@ -101,18 +214,16 @@ protium sql "SELECT count(*) FROM events" events.protium</code></pre>
   </figure>
   <dl>
     <dt>Stripe</dt>
-    <dd>131,072 rows. Every stripe can be read alone, so threads can work on different ones, and a
-    query can leave out those that cannot match.</dd>
+    <dd>Up to 131,072 rows in this example. Each stripe can be read alone. Threads can work on
+    different stripes and skip those that cannot match.</dd>
     <dt>Page</dt>
-    <dd>16,384 rows of one column. A single row is read without the rest of the stripe.</dd>
+    <dd>Up to 16,384 rows of one column here. To read one row, a query can skip the other pages.</dd>
     <dt>Encodings</dt>
     <dd>Every column has its own, for its type or chosen by measuring. Decimal numbers are stored as
     digits, repeated texts once.</dd>
     <dt>Statistics</dt>
     <dd>The smallest and the largest value of every column in every stripe, and the values themselves
     if there are few.</dd>
-    <dt>Footer</dt>
-    <dd>Says where everything is. It is written last, so a file can also be written to a pipe.</dd>
     <dt>Checksums</dt>
     <dd>Cover the schema, the statistics, the footer and every page. Damaged data is an error and never
     a wrong value.</dd>

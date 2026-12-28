@@ -20,7 +20,7 @@ ROOT = HERE.parent
 CODE = "https://github.com/protium-data/protium/blob/main/"
 FILES = ["style.css", "figures.js", "icon.svg", "fonts"]
 
-# The queries of the third figure: how the report writes them, and in full.
+# The queries of the ClickBench figure: how the report writes them, and in full.
 QUERIES = {
     "SELECT count(*) FROM hits": "SELECT count(*) FROM hits",
     "SELECT max(EventTime), min(EventTime) FROM hits":
@@ -94,6 +94,7 @@ def first_page(report):
         "speed": as_html(speed, "CPU time with one thread", ' class="second"'),
         "ratios_label": f"Protium files are {min(every)} to {max(every)} % smaller than Parquet files.",
         "queries": "\n".join(queries),
+        "file_map": (ROOT / "docs/file-layout.svg").read_text().strip(),
         "clickbench": (HERE / "clickbench.json").read_text().strip(),
     }
 
