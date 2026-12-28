@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="510" height="465" viewBox="0 0 408 372"
+     class="file-map" role="img" aria-labelledby="map-title map-description">
+  <title id="map-title">Inside a Protium file</title>
+  <desc id="map-description">The file runs from top to bottom. After reading the header and schema,
+    follow the arrows from the trailer to the footer, a locations block and a page in the body.</desc>
+  <style>
+    .file-map {
+      --paper: #fff; --ink: #000; --line: #cfd3db; --wash: #f1f2f5; --accent: #2536c4;
+      font: 19px system-ui, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      .file-map {
+        --paper: #000; --ink: #fff; --line: #3a3e48; --wash: #17191e; --accent: #9aa8ff;
+      }
+    }
+    .file-map text { fill: var(--ink) }
+    .file-map .end text { fill: var(--paper) }
+    .file-map .part { font-weight: 700 }
+    .file-map .read { fill: var(--accent) }
+  </style>
+
+  <rect width="408" height="372" fill="var(--paper)"/>
+  <rect x="1" y="1" width="360" height="370" fill="var(--paper)" stroke="var(--ink)" stroke-width="2"/>
+  <g data-part="header" class="end">
+    <rect width="362" height="48" fill="var(--ink)"/>
+    <text class="part" x="16" y="31">Header</text>
+    <text x="158" y="31">9 bytes</text>
+  </g>
+  <g data-part="schema">
+    <rect x="2" y="48" width="358" height="48" fill="var(--paper)"/>
+    <text class="part" x="16" y="79">Schema</text>
+    <text x="158" y="79">JSON or hash</text>
+  </g>
+  <g data-part="body">
+    <rect x="2" y="96" width="358" height="132" fill="var(--wash)"/>
+    <text class="part" x="16" y="128">Body</text>
+    <text x="158" y="128">Column pages</text>
+    <g class="pages" fill="var(--line)">
+      <path d="M16 144h50v31H16z"/>
+      <path d="M70 144h50v31H70z"/>
+      <path d="M129 144h50v31h-50z"/>
+      <path d="M183 144h50v31h-50z"/>
+      <path d="M242 144h50v31h-50z"/>
+      <path d="M296 144h50v31h-50z"/>
+      <path d="M16 181h50v31H16z"/>
+      <path d="M70 181h50v31H70z"/>
+      <path class="read" d="M129 181h50v31h-50z"/>
+      <path d="M183 181h50v31h-50z"/>
+      <path d="M242 181h50v31h-50z"/>
+      <path d="M296 181h50v31h-50z"/>
+    </g>
+  </g>
+  <g data-part="metadata">
+    <rect x="2" y="228" width="358" height="48" fill="var(--paper)"/>
+    <text class="part" x="16" y="259">Metadata</text>
+    <text x="158" y="259">Page locations</text>
+  </g>
+  <g data-part="footer">
+    <rect x="2" y="276" width="358" height="48" fill="var(--paper)"/>
+    <path d="M2 276H360" stroke="var(--line)" stroke-width="2"/>
+    <text class="part" x="16" y="307">Footer</text>
+    <text x="158" y="307">Block lengths</text>
+  </g>
+  <g data-part="trailer" class="end">
+    <rect y="324" width="362" height="48" fill="var(--ink)"/>
+    <text class="part" x="16" y="355">Trailer</text>
+    <text x="158" y="355">21 bytes</text>
+  </g>
+
+  <g fill="none" stroke="var(--accent)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M368 348h18q12 0 12-12v-17q0-12-12-12h-18m8-7-8 7 8 7"/>
+    <path d="M368 293h18q12 0 12-12v-10q0-12-12-12h-18m8-7-8 7 8 7"/>
+    <path d="M368 245h18q12 0 12-12v-26q0-12-12-12h-18m8-7-8 7 8 7"/>
+  </g>
+</svg>

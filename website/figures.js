@@ -1,4 +1,4 @@
-// Draws the three figures of the page from its tables. Without this script, the tables remain.
+// Adds interaction to the figures. Without this script, the tables remain.
 "use strict";
 
 const number = (text) => Number(text.replace(/[^\d.]/g, ""));
@@ -245,7 +245,70 @@ function ratios(figure) {
   });
 }
 
-/** The third figure: a file to scale, and what a query reads of it. */
+/** The guide uses the same SVG on its own. Here each part opens its example. */
+function layout(figure) {
+  const map = figure.querySelector(".file-map");
+  map.setAttribute("role", "group");
+  const parts = map.querySelectorAll("[data-part]");
+  function select(part) {
+    for (const other of parts) {
+      other.setAttribute("aria-pressed", other === part);
+      document.getElementById(other.getAttribute("aria-controls")).hidden = other !== part;
+    }
+  }
+  for (const part of parts) {
+    part.setAttribute("tabindex", "0");
+    part.setAttribute("role", "button");
+    part.setAttribute("aria-label", part.querySelector(".part").textContent);
+    part.setAttribute("aria-controls", `detail-${part.dataset.part}`);
+    part.onclick = () => select(part);
+    part.onkeydown = (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        select(part);
+      }
+    };
+  }
+  select(map.querySelector('[data-part="body"]'));
+  document.getElementById("pick-part").hidden = false;
+
+  // The writer puts the two pages of a column together within each stripe.
+  const cells = [];
+  for (const stripe of figure.querySelectorAll(".weather tbody")) {
+    const [first, second] = [...stripe.rows].map(row => row.querySelectorAll("td"));
+    first.forEach((cell, i) => cells.push(cell, second[i]));
+  }
+  const pages = map.querySelectorAll(".pages path");
+  // These weather readings are all below 128, so LEB128 takes one byte per value.
+  const hex = cells.map((cell, i) => {
+    const { x, y, width, height } = pages[i].getBBox();
+    const bytes = cell.textContent.split(" ").map(value => Number(value).toString(16).padStart(2, "0"));
+    return add(pages[i].parentNode, "text", { x: x + width / 2, y: y + height / 2 + 5 }, bytes.join(" "));
+  });
+  map.querySelector('[data-part="body"] > text:last-of-type').textContent = "Pages in hex";
+  const buttons = figure.querySelectorAll(".examples button");
+  const examples = figure.querySelectorAll(".example");
+  function read(button) {
+    const selected = button.dataset.pages.split(" ").map(Number);
+    cells.forEach((cell, i) => {
+      const readPage = selected.includes(i);
+      cell.classList.toggle("read", readPage);
+      pages[i].classList.toggle("read", readPage);
+      hex[i].classList.toggle("selected", readPage);
+    });
+    buttons.forEach((other, i) => {
+      other.setAttribute("aria-pressed", other === button);
+      examples[i].hidden = other !== button;
+    });
+    figure.querySelector(".cost").textContent =
+      `${selected.length} of 12 pages · ${selected.length * 2} of 24 body bytes`;
+  }
+  for (const button of buttons) button.onclick = () => read(button);
+  figure.querySelector(".examples").hidden = false;
+  read(buttons[0]);
+}
+
+/** The bytes in each column and what a query reads. */
 function file(figure) {
   const box = figure.querySelector(".drawing");
   const { columns } = JSON.parse(document.getElementById("clickbench").textContent);
@@ -317,4 +380,5 @@ function file(figure) {
 
 plate(document.getElementById("plate"));
 ratios(document.getElementById("ratios"));
+layout(document.querySelector(".layout"));
 file(document.getElementById("file"));

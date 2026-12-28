@@ -57,6 +57,10 @@ take.
 
 ## The parts of a file
 
+[![File order from header to trailer, with arrows from the trailer through the footer and metadata to one page in the body.](file-layout.svg)](file-layout.svg)
+
+The file runs from top to bottom. The arrows show how to find a page. The sizes are not to scale.
+
 ```text
 header            magic "PROTIUM" (7 bytes), version: u8 = 1, flags: u8
 schema            [length: u32] [zstd frame with the schema as JSON]
