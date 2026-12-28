@@ -53,7 +53,9 @@
 
 <section class="start">
   <h2>Try it on your own table</h2>
-  <pre><code>cargo install --locked --git https://github.com/protium-data/protium-cli.git protium-cli
+  <p>Install with Rust 1.95 or later. If you have Protium 0.1, follow the
+  <a href="https://github.com/protium-data/protium/blob/main/RELEASES.md#upgrading-the-cli">CLI upgrade instructions</a> first.</p>
+  <pre><code>cargo install --locked protium-cli
 
 protium convert events.csv -o events.protium
 protium stats events.protium

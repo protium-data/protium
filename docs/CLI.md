@@ -5,10 +5,13 @@ The [Protium CLI](https://github.com/protium-data/protium-cli) converts files, r
 
 ## Install
 
+If you installed the CLI with Protium 0.1, read the
+[upgrade instructions](../RELEASES.md#upgrading-the-cli) first.
+
 With Rust 1.95 or later, run
 
 ```bash
-cargo install --locked --git https://github.com/protium-data/protium-cli.git protium-cli
+cargo install --locked protium-cli
 ```
 
 The program is called `protium`. To build without SQL, add `--no-default-features`.
