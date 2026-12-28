@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="512" height="512" role="img">
+  <title>Protium — Spectral P</title>
+  <path fill="#0c0d10" d="M0 0h32v32H0z"/>
+  <path fill="#be78e8" d="M8 6h4v21H8z"/>
+  <path fill="#4659e2" d="M12 6h4v21h-4z"/>
+  <path fill="#00a3bd" d="M16 6h4v5h-4zM16 16h4v5h-4z"/>
+  <path fill="#f0485a" d="M20 6a7.5 7.5 0 0 1 0 15v-5a2.5 2.5 0 0 0 0-5z"/>
+</svg>
