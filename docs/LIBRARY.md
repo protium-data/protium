@@ -2,7 +2,7 @@
 
 The crate `protium` writes and reads `.protium` files, and compresses single arrays. This guide
 shows how, with complete programs: the tests of the project compile and run all of them.
-[docs.rs](https://docs.rs/protium) has every type and function.
+[docs.rs](https://docs.rs/protium) documents the published release.
 
 - [Add it to a project](#add-it-to-a-project)
 - [Write a file and read it back](#write-a-file-and-read-it-back)
@@ -24,14 +24,25 @@ shows how, with complete programs: the tests of the project compile and run all 
 
 ## Add it to a project
 
-For a local checkout, use `protium = { path = "../protium" }` from a sibling project.
-See the [migration guide](../RELEASES.md#moving-from-01-to-02) for changes since 0.1.
-After 0.2 is published, use this dependency.
+For the [current release](https://crates.io/crates/protium), add this to your project's
+`Cargo.toml`.
 
 ```toml
 [dependencies]
-protium = "0.2"
+protium = "0.1"
 ```
+
+For the 0.2 development version used in this guide, use this dependency instead.
+Cargo fetches the source from Git.
+
+```toml
+[dependencies]
+protium = { git = "https://github.com/protium-data/protium.git" }
+```
+
+For [SQL](#sql), use the matching Git revisions in the
+[provider example](https://github.com/protium-data/protium-datafusion#run-a-query).
+See the [migration guide](../RELEASES.md#moving-from-01-to-02) for changes since 0.1.
 
 The crate needs Rust 1.88 or later. What you do not use can be left out
 with cargo features:
@@ -46,7 +57,8 @@ with cargo features:
 | `schema-asn1` | `protium::schema::asn1`: ASN.1 modules, and records in BER and DER | 46 |
 | `arrow` | `protium::arrow`: Arrow arrays and record batches, reading with several threads | 86 |
 
-Protium uses Arrow 60. Use the same major version for arrays that you pass to Protium.
+Protium 0.1 uses Arrow 55 and Protium 0.2 uses Arrow 60. Use the same major version as
+Protium for arrays that you pass to it.
 
 ### Faster builds for x86-64
 
