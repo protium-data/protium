@@ -28,8 +28,7 @@ print(table.to_pandas())
 
 ## Install
 
-The package is not on PyPI yet. To build it you need Python 3.9 or later and
-[Rust](https://rustup.rs) 1.88 or later:
+To build from source, use Python 3.9 or later and [Rust](https://rustup.rs) 1.88 or later.
 
 ```bash
 git clone https://github.com/protium-data/protium && cd protium/python
@@ -38,8 +37,9 @@ pip install maturin numpy pyarrow pandas
 maturin develop --release
 ```
 
-Do not leave out `--release`: without it, reading takes about 30 times as long. `write_table` and
-`read_table` need pyarrow 16 or later. The [functions for numpy](#without-pyarrow) work without it.
+Use `--release` for performance. The table functions, `read_schema`, `iter_batches` and
+`optimize_schema` need PyArrow 16 or later. The [NumPy functions](#without-pyarrow),
+`read_metadata` and `verify` work without it.
 
 On x86-64, this library runs on every CPU. If yours has AVX2, like most since 2015, reading takes
 about 20 % less time when it is built for it, more or less depending on the data:
@@ -80,6 +80,37 @@ The table for `optimize_schema` should be about as large as one of the files. Th
 types must be the same as in the files, but new values are fine. `sample_rows`, `zstd_level` and
 `threads` work as for `write_table`, and `protium convert --schema` reads the result too.
 
+## Inspect and verify files
+
+`read_metadata(path)` returns a dict without decoding any column data.
+`read_schema(path)` returns the PyArrow schema you would get from `read_table`. Dictionary
+columns appear with the type of their values. Use `optimize_schema` above to choose encodings.
+
+```python
+info = pyprotium.read_metadata("cells.protium")
+print(info["num_rows"], info["num_columns"], info["num_stripes"])
+print(info["columns"]["rsrp"]["null_count"])
+print(pyprotium.read_schema("cells.protium").names)
+pyprotium.verify("cells.protium")
+```
+
+```text
+3 3 1
+1
+['cell', 'operator', 'rsrp']
+```
+
+The dict also contains `format_version`, `written_by`, `stripe_row_counts`, `page_rows`,
+`size_bytes`, `header_bytes`, `body_bytes` and `footer_bytes`. The body includes Bloom filters.
+Each column has `encoded_bytes`, `null_count`, `min` and `max`. Shared bytes count for each
+column that uses them. Null counts describe the outer column. Bounds are available for
+numbers, booleans, strings and binary values when the file records exact values in every
+stripe that has data. Missing or uncertain statistics are `None`.
+
+`verify(path)` reads and checks every column, including checksums and filters. It returns
+`None` on success and raises `ValueError` on the first failure. All these functions require
+a file with its schema inside. For an external catalog, use the CLI to make a self-contained copy.
+
 ## Read tables
 
 `read_table(path)` returns a pyarrow `Table`. It reads only the parts of the file that it needs:
@@ -91,17 +122,20 @@ types must be the same as in the files, but new values are fine. `sample_rows`, 
 | `stripe_range` | `None` | The same for stripes |
 | `threads` | `1` | The most threads to use |
 
-A file that is larger than the memory can be read in parts:
+Use `iter_batches` to process a large file without holding the whole table in memory.
+It yields PyArrow `RecordBatch` objects. Each batch has at most `batch_size` rows
+(65,536 by default) and ends at or before a stripe boundary. Empty selections yield no
+batches. You can select `columns` and either `row_range` or `stripe_range` as above.
+The iterator keeps the file open. Call `close()` if you stop early.
 
 ```python
-rows = pyprotium.read_table("cells.protium", columns=[]).num_rows
-for start in range(0, rows, 131_072):
-    part = pyprotium.read_table("cells.protium", row_range=(start, min(start + 131_072, rows)))
-    print(part.num_rows, "rows")
+for batch in pyprotium.iter_batches("cells.protium", batch_size=2, columns=["cell"]):
+    print(batch.column(0).to_pylist())
 ```
 
 ```text
-3 rows
+[101, 102]
+[103]
 ```
 
 On Linux, the columns of numbers of a large table share blocks of memory. A block is in use as long

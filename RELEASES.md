@@ -1,10 +1,16 @@
 # Versions and releases
 
 The [library](https://github.com/protium-data/protium), the
-[DataFusion provider](https://github.com/protium-data/protium-datafusion) and the
-[CLI](https://github.com/protium-data/protium-cli) each have a version and a changelog.
-The first release after the split is 0.2.0 for all three. Later, release only the
-packages that changed. A CLI fix can ship without a new library.
+[DataFusion provider](https://github.com/protium-data/protium-datafusion), the
+[CLI](https://github.com/protium-data/protium-cli) and the [Python package](python/README.md)
+share a major and minor version when they target the same library series. The first Python
+release targets Protium 0.2 and starts at `pyprotium 0.2.0`.
+
+Release only the packages that changed. Each has its own patch number. For example, a pandas
+fix can ship as `pyprotium 0.2.1` while the library stays at `0.2.0`. Move a package to the
+next series after testing it against that library. Plan breaking Python API changes for the
+next minor series before 1.0. Use the [Python release process](python/PACKAGING.md) and a
+separate `pyprotium-v*` tag in this repository.
 
 ## Compatibility
 
@@ -30,7 +36,7 @@ properties separately.
 ## Moving from 0.1 to 0.2
 
 The file format is still version 1. Keep the existing files, schemas and catalogs.
-The Rust packages change together in 0.2.0. Python and DuckDB have separate versions.
+The Rust packages change together in 0.2.0. DuckDB has its own release process.
 
 - **Rust library.** Keep `protium` and remove its `cli` and `datafusion` features.
   Keep any format features you use, such as `schema-parquet`. If you use Arrow
@@ -124,4 +130,5 @@ Publish the library first, then the provider, then the CLI. Before each upload, 
 that the previous package resolves from the registry. Install the CLI with its lock file,
 try the public examples and verify the archive checksums. Follow the
 [CLI release guide](https://github.com/protium-data/protium-cli/blob/main/CONTRIBUTING.md#make-a-release)
-for tags and draft releases. Python wheels have their own version and release process.
+for tags and draft releases. Publish Python wheels separately with the matching
+`pyprotium-v*` tag.

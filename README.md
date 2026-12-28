@@ -96,8 +96,9 @@ shows what every column needs. More in the [command line guide](https://github.c
 
 ## Python
 
-The package `pyprotium` reads and writes pyarrow tables and pandas data frames. It is not on PyPI
-yet; [python/README.md](python/README.md) says how to build it.
+The [Python package](python/README.md) reads and writes PyArrow tables and pandas data frames.
+Use `iter_batches` to read large files in parts. You can also inspect and verify a file with
+NumPy alone. See the [build instructions](python/README.md#install).
 
 ```python
 import pyprotium
