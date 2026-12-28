@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 # Keep the CLI used by benchmarks and downstream tests at the same revision.
 set -euo pipefail
-revision=66963d4b3f24959a87db0b68bd0417916b5e8da6
+revision=decf883690a17d401ebb3999ef80c685e5aa1f16
 exec python3 "$(dirname "$0")/downstream.py" "$revision" "$@"

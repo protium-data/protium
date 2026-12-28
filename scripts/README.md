@@ -8,8 +8,8 @@ scripts. They are not in the package on crates.io.
 | Script | What it does |
 |---|---|
 | [`fetch-fixtures.sh`](#fetch-fixturessh) | Downloads the data |
-| [`refactor_baseline.py`](#refactor_baselinepy) | Check file bytes, schema hashes and query results across builds |
-| [`clickbench.py`](#clickbenchpy) | Memory, sizes and SQL queries on web analytics |
+| [Command baseline](#command-baseline) | Check file bytes, schema hashes and query results across builds |
+| [ClickBench](#clickbench) | Memory, sizes and SQL queries on web analytics |
 | [`vortex_comparison.py`](#vortex_comparisonpy) | Compares with Vortex, Parquet and Avro on 5G measurements |
 | [`drive_tests.py`](#drive_testspy) | Compares with Parquet and Vortex on eight other 4G/5G tables |
 | [`donext_benchmark.sh`](#donext_benchmarksh) | Compares with `csv.zst` and Avro on one CSV file |
@@ -50,7 +50,11 @@ With `hits_1.parquet`, `PROTIUM_PARQUET_PATH=hits_1.parquet cargo test --release
 runs some of the tests on real data. If the program is already built, the script converts the file
 to `hits_1.protium` for the Arrow examples.
 
-## `refactor_baseline.py`
+## Command baseline
+
+The [CLI repository](https://github.com/protium-data/protium-cli#readme) owns both
+measurement scripts. These commands fetch the same revision as the build and run
+the scripts on the program and data in this checkout.
 
 Run from the root of the repository on Linux or macOS with Python 3.12 or later. Use the
 same machine, compiler, [build flags](../docs/BENCHMARKS.md#3-set-up) and number of threads
@@ -58,13 +62,14 @@ for both runs. Record the commit and settings with each report.
 
 ```bash
 bash scripts/build-cli.sh
-python3 scripts/refactor_baseline.py > target/before.json
+bash scripts/build-cli.sh --baseline > target/before.json
 # After the change, build again with the same options.
 bash scripts/build-cli.sh
-python3 scripts/refactor_baseline.py --compare target/before.json > target/after.json
+bash scripts/build-cli.sh --baseline --compare target/before.json > target/after.json
 ```
 
 The script imports the [DTU and UCC tables](../data/README.md) from Parquet, CSV and JSON.
+It exports all three formats and checks the Speed column through Avro.
 It also converts one integer column to double precision and counts rows with a filter in SQL.
 It checks each output file with `verify`. A change in the input or output bytes, catalog schema
 hash or query result stops the comparison. A matching result only shows that the two builds
@@ -72,19 +77,24 @@ agree. The tests in [measurements.rs](https://github.com/protium-data/protium-cl
 
 Each command runs once to warm up, then five times. The report gives medians for elapsed time,
 CPU time and peak resident memory, including startup. Change the sample count with `--runs`
-or choose another executable with `--program`. Compare the numbers separately from the checks.
+or choose another executable with `--program`. A rise over 5% in CPU time or peak memory, or
+over 1% in encoded size, prints a warning. Repeat the run before drawing conclusions.
+
+When the library version changes, use `--allow-version-change` with `--compare`.
+The writer version in the footer changes the file bytes. The script still checks
+the values, types, schema hashes and query results.
 
 To time schema validation and splitting and rebuilding columns without reading a file each
 time, run `cargo bench --features schema-parquet --bench schema`. This uses the first 1,024
 rows of the same tables. Criterion keeps the measurements in `target/`.
 
-## `clickbench.py`
+## ClickBench
 
 Measures how much memory `convert` needs, how large the files are, and how long SQL queries take.
 Needs no Python packages:
 
 ```bash
-python3 scripts/clickbench.py hits_1.parquet
+bash scripts/build-cli.sh --clickbench hits_1.parquet
 ```
 
 ## `vortex_comparison.py`
