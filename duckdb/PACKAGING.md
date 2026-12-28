@@ -12,8 +12,9 @@ An extension works on one platform. Run `bash duckdb/packaging/package.sh` on a 
 | `osx_amd64` | macOS on x86-64 | `macos-15-intel` |
 
 CI builds and tests the extension only on `linux_amd64`, with DuckDB 2.0.1.
-[ci/extension-matrix.yml](ci/extension-matrix.yml) has a job for all four platforms. To use it, copy
-its `jobs:` entry into `.github/workflows/ci.yml`.
+[ci/extension-matrix.yml](ci/extension-matrix.yml) has an optional job for Linux and Apple
+Silicon. To use it, copy its `jobs:` entry into `.github/workflows/ci.yml`. Add the
+`osx_amd64` row above if you need an Intel Mac build.
 
 ## Versions of DuckDB
 
