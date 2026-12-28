@@ -1,0 +1,33 @@
+name: Downstream
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.*"
+      - "scripts/build-cli.sh"
+      - "scripts/downstream.py"
+      - ".github/workflows/downstream.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "35 4 * * 2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: downstream-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integrations:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/build-cli.sh --check-downstream

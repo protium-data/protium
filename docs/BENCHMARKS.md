@@ -32,7 +32,7 @@ scripts/fetch-fixtures.sh                      # ClickBench, 175 MB
 python3 scripts/clickbench.py hits_1.parquet   # size, memory and SQL queries
 ```
 
-This needs no Python packages. The comparisons with Parquet, Vortex, ORC and Avro need the
+This needs Git and Python 3.11 or later with only its standard library. The comparisons with Parquet, Vortex, ORC and Avro need the
 steps below.
 
 ## 1. What you need
