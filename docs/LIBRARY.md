@@ -626,7 +626,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 [example](https://github.com/protium-data/protium-datafusion#run-a-query) shows how to register a file and run a query with
 `ProtiumTableProvider`, `session_context` and `create_logical_plan`. Use these functions
 to avoid known errors in DataFusion. The [command line guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results)
-describes the remaining limits.
+compares the queries affected in 0.2.0 with the Git build and shows how to write them in both.
 
 ## Parquet, Avro, CSV, JSON and ASN.1
 
