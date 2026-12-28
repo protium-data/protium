@@ -3,7 +3,7 @@
 //! # Feature flag: `schema-parquet`
 //!
 //! ```toml
-//! protium = { version = "0.1", features = ["schema-parquet"] }
+//! protium = { version = "0.2", features = ["schema-parquet"] }
 //! ```
 //!
 //! # Overview

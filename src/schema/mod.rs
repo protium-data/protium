@@ -16,9 +16,9 @@
 //! Cargo.toml examples:
 //! ```toml
 //! # All adapters:
-//! protium = { version = "0.1", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
+//! protium = { version = "0.2", features = ["schema-avro", "schema-csv", "schema-json", "schema-parquet", "schema-asn1"] }
 //! # CSV only (no Avro):
-//! protium = { version = "0.1", default-features = false, features = ["schema-csv"] }
+//! protium = { version = "0.2", default-features = false, features = ["schema-csv"] }
 //! ```
 //!
 //! # Architecture

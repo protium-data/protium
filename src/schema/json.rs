@@ -3,7 +3,7 @@
 //! # Feature flag: `schema-json`
 //!
 //! ```toml
-//! protium = { version = "0.1", features = ["schema-json"] }
+//! protium = { version = "0.2", features = ["schema-json"] }
 //! ```
 //!
 //! # Input format

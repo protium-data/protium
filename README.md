@@ -59,10 +59,12 @@ all numbers, and [BENCHMARKS.md](docs/BENCHMARKS.md) shows how to get them yours
 
 ## Command line
 
-The [CLI](https://github.com/protium-data/protium-cli) needs Rust 1.95 or later with SQL. To install it, run
+The [CLI](https://github.com/protium-data/protium-cli) needs Rust 1.95 or later with SQL.
+If you installed the CLI with Protium 0.1, follow the [upgrade instructions](RELEASES.md#upgrading-the-cli).
+For a new installation, run
 
 ```bash
-cargo install --locked --git https://github.com/protium-data/protium-cli.git protium-cli
+cargo install --locked protium-cli
 ```
 
 ```console
@@ -111,7 +113,7 @@ Add the [current release](https://crates.io/crates/protium) to your project's `C
 
 ```toml
 [dependencies]
-protium = "0.1"
+protium = "0.2"
 ```
 
 This example writes three rows to a file and reads one column back.
@@ -146,8 +148,8 @@ fn main() -> protium::Result<()> {
 }
 ```
 
-The [library guide](docs/LIBRARY.md#add-it-to-a-project) shows how to try the 0.2 development
-version from Git and covers nulls, nested types, large files, threads, Arrow and SQL.
+The [library guide](docs/LIBRARY.md#add-it-to-a-project) covers nulls, nested types,
+large files, threads, Arrow and SQL. It also shows how to try the latest code from Git.
 See the [migration guide](RELEASES.md#moving-from-01-to-02) for changes since 0.1.
 
 ## DuckDB
