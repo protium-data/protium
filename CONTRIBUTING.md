@@ -208,6 +208,8 @@ cargo bench --all-features --bench compression_report
 
 ## Make a release
 
+See the [version and release policy](RELEASES.md) for the order of the three packages.
+
 Check the version in `Cargo.toml`, `Cargo.lock` and the changelog. Run `cargo publish --dry-run`
 before publishing the library. The [CLI release guide](https://github.com/protium-data/protium-cli/blob/main/CONTRIBUTING.md#make-a-release)
 describes the program archives.
