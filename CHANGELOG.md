@@ -49,15 +49,16 @@ and `cli` features from the `protium` dependency.
   threads.
 - SQL: `ORDER BY` with `LIMIT` reads the stripes with the best values first, and then only what can
   still be in the result. `min` and `max` with a condition do the same. Programs need
-  `protium::sql::session_context` for it.
+  `protium_datafusion::session_context` for it.
 - SQL: on computers with more than 16 CPUs, queries that read few rows do not use all of them. On
   a server with 96 threads, they take a sixth to a quarter less time and a third to two thirds less
   CPU time (21 queries over tables with 10,000 to 16 million rows). Programs need
-  `protium::sql::session_context` for it.
+  `protium_datafusion::session_context` for it.
 - The repository is at <https://github.com/protium-data/protium>. The old address leads there.
 - The supported systems are Linux and macOS, on x86-64 and ARM. Windows is not supported.
-- The README is short. [`docs/CLI.md`](docs/CLI.md) describes the program, and
-  [`docs/LIBRARY.md`](docs/LIBRARY.md) the library. The help of the program is easier to read.
+- The README is short. The [CLI guide](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md)
+  describes the program and the [library guide](docs/LIBRARY.md) covers Rust.
+  The help of the program is easier to read.
 
 ### Added
 - `ColumnData::cast_exact` checks numeric conversions and `TimeUnit::convert_exact` checks time
@@ -80,10 +81,10 @@ and `cli` features from the `protium` dependency.
 - `LogicalColumn::validate`, which tells whether a file can have the column.
 - `LogicalColumn::empty` and `ColumnData::empty`: columns of any type without rows.
 - `Catalog::open_existing`, which does not create the directory.
-- `protium::sql::session_context`, the session of `protium sql`, which avoids errors of DataFusion
+- `protium_datafusion::session_context`, the session of `protium sql`, which avoids errors of DataFusion
   56. It also runs queries that DataFusion alone refuses: with `IN (SELECT count(*) …)`, with
   several tables in a subquery that uses columns from outside, and all those for which one of its
-  optimizations fails. `protium::sql::create_logical_plan` plans the text of a query for it.
+  optimizations fails. `protium_datafusion::create_logical_plan` plans the text of a query for it.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), a guide to reproduce all measurements.
 - [`data/`](data/README.md): two tables of real 4G measurements (CC BY 4.0) for tests and
   benchmarks. They are in the repository, not in the package.

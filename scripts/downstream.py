@@ -1,6 +1,7 @@
 """Build the CLI and test consumers with this checkout of the core library."""
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -79,6 +80,16 @@ def run(work, revision, args):
     cli = work / "protium-cli"
     provider = work / "protium-datafusion"
     checkout(cli, revision)
+    benchmarks = {"--baseline": "refactor_baseline.py", "--clickbench": "clickbench.py"}
+    if args and args[0] in benchmarks:
+        # Use the data and the program from this checkout, even though the
+        # measurement scripts belong to the CLI.
+        env = os.environ.copy()
+        env.setdefault("PROTIUM_BIN", str(ROOT / "target/release/protium"))
+        script = cli / "scripts" / benchmarks[args[0]]
+        result = subprocess.run([sys.executable, script, *args[1:]], cwd=ROOT, env=env)
+        sys.exit(result.returncode)
+
     manifest = cli / "Cargo.toml"
     dependency = tomllib.loads(manifest.read_text())["dependencies"]["protium-datafusion"]
     checkout(provider, dependency["rev"])

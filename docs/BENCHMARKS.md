@@ -29,7 +29,7 @@ target/release/protium convert data/ucc-4g.parquet -o ucc.protium --optimize
 target/release/protium stats ucc.protium --no-values
 
 scripts/fetch-fixtures.sh                      # ClickBench, 175 MB
-python3 scripts/clickbench.py hits_1.parquet   # size, memory and SQL queries
+bash scripts/build-cli.sh --clickbench hits_1.parquet   # size, memory and SQL queries
 ```
 
 This needs Git and Python 3.11 or later with only its standard library. The comparisons with Parquet, Vortex, ORC and Avro need the
@@ -158,7 +158,7 @@ Close other programs, connect the power supply, and run one command at a time:
 python3 scripts/vortex_comparison.py parquet-speed "$DONEXT"   # read and write against Parquet
 python3 scripts/vortex_comparison.py read          "$DONEXT"   # whole tables and single rows
 python3 scripts/vortex_comparison.py write         "$DONEXT"   # 1 and 8 threads
-python3 scripts/clickbench.py hits_1.parquet                   # SQL queries, and memory of convert
+bash scripts/build-cli.sh --clickbench hits_1.parquet                   # SQL queries, and memory of convert
 ```
 
 - `parquet-speed` gives CPU time with one thread, `read` and `write` give wall time and CPU
@@ -203,7 +203,7 @@ The times are for an Apple M1 Max, without building.
 | Against Vortex: [writing](PERFORMANCE.md#writing) | `python3 scripts/vortex_comparison.py write "$DONEXT"` | 85 s |
 | Against Vortex: [many small files](PERFORMANCE.md#many-small-files) | `python3 scripts/vortex_comparison.py small "$DONEXT"` | 45 s |
 | [Drive tests](PERFORMANCE.md#drive-tests-from-four-other-sources) | `python3 scripts/drive_tests.py "$DRIVE_TESTS"` | 26 s |
-| [SQL queries](PERFORMANCE.md#sql-queries), and [memory](PERFORMANCE.md#memory-and-size-by-rows-per-stripe) | `python3 scripts/clickbench.py hits_1.parquet` | 22 s |
+| [SQL queries](PERFORMANCE.md#sql-queries), and [memory](PERFORMANCE.md#memory-and-size-by-rows-per-stripe) | `bash scripts/build-cli.sh --clickbench hits_1.parquet` | 22 s |
 | [Single arrays](PERFORMANCE.md#single-arrays) | `cargo run --release --example codec_sizes` | 1 s |
 | [Size of the metadata](PERFORMANCE.md#size-of-the-metadata) | `target/release/protium convert hits_1.parquet -o hits_1.protium`, then `target/release/protium stats --no-values hits_1.protium` | 2 s |
 
