@@ -34,9 +34,9 @@ cargo build --all-features
 
 ## Check a change
 
-These must pass. Pull requests that change code and manual CI runs test on Linux and
-Apple Silicon. Pushes to main run on Linux. Warnings are errors, and every feature must
-also compile without the others.
+These checks must pass. Pull requests that change code and pushes to main run on Linux.
+Start CI manually to test on both Linux and Apple Silicon. Warnings are errors, and every
+feature must also compile without the others.
 
 ```bash
 cargo fmt --check
