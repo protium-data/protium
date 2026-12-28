@@ -12,6 +12,8 @@ of stable releases, from 1.0 on, will stay readable for the long term.
   `verify`. Both work without PyArrow.
 - Read the decoded Arrow schema with `read_schema`. Use `iter_batches` to process selected
   columns and rows one record batch at a time.
+- Filter rows with `read_table` and `iter_batches`. Both can skip stripes and pages
+  and filter on columns outside the result.
 
 ## [0.2.0] - 2026-12-28
 

@@ -1,5 +1,7 @@
 //! Projected Arrow reads, either for a whole table or one batch at a time.
 
+mod scan;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
@@ -9,13 +11,15 @@ use std::sync::Arc;
 
 use arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
 use arrow::pyarrow::ToPyArrow;
-use arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use protium::arrow::{decode_dictionaries, read_batches, schema_to_arrow, to_arrow_array_as};
-use protium::{ProtiumError, Schema};
+use arrow::record_batch::RecordBatch;
+use protium::Schema;
+use protium::arrow::{decode_dictionaries, read_batches, schema_to_arrow};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use self::scan::Scan;
+use crate::filters::Filters;
 use crate::{Reader, open_reader, protium_err};
 
 /// Return the pyarrow.Schema that read_table would produce, without reading any column data.
@@ -26,7 +30,7 @@ pub(crate) fn read_schema(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> 
     Ok(schema.to_pyarrow(py)?.unbind())
 }
 
-fn decoded_schema(schema: &Schema) -> PyResult<ArrowSchema> {
+pub(crate) fn decoded_schema(schema: &Schema) -> PyResult<ArrowSchema> {
     let encoded = schema_to_arrow(schema).map_err(protium_err)?;
     Ok(decode_dictionaries(&encoded, |_| true))
 }
@@ -64,8 +68,7 @@ fn projection(
 /// path : str | os.PathLike
 ///     A ``.protium`` file. Its schema must be inside, not in a catalog.
 /// columns : list[str], optional
-///     When given, only these columns are decoded (column pruning — Protium
-///     reads only the bytes for the requested columns). Order is preserved.
+///     Return these columns in order. Filters may read other columns.
 /// stripe_range : tuple[int, int], optional
 ///     ``(start, end)`` half-open stripe index range. When given, only stripes
 ///     ``start..end`` are read. Defaults to all stripes.
@@ -75,14 +78,18 @@ fn projection(
 ///     stripe. Not together with ``stripe_range``.
 /// threads : int, optional
 ///     Use at most this many threads. The default is one.
+/// filters : list, optional
+///     A list of (column, operator, value) tuples means AND. Use a list of
+///     lists for OR. Ranges select rows before filtering. The operators are
+///     ==, !=, <, <=, >, >=, in, not in, is null and is not null.
 ///
 /// Returns
 /// -------
 /// pyarrow.Table
-///     A table with one chunk per stripe. Nullable, nested, and semantic
+///     A table with one chunk per matching stripe. Nullable, nested, and semantic
 ///     columns are reconstructed via Protium's Arrow bridge.
 #[pyfunction]
-#[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None, threads=1))]
+#[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None, threads=1, *, filters=None))]
 pub(crate) fn read_table(
     py: Python<'_>,
     path: PathBuf,
@@ -90,17 +97,17 @@ pub(crate) fn read_table(
     stripe_range: Option<(usize, usize)>,
     row_range: Option<(u64, u64)>,
     threads: usize,
+    filters: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let protium_reader = open_reader(&path)?;
     let (projected, arrow_schema) = projection(&path, protium_reader.schema(), columns)?;
     let metadata = protium_reader.metadata();
-    let batch_rows: Vec<_> =
-        selected_stripes(metadata.stripe_row_counts(), stripe_range, row_range)?
-            .map(|stripe| stripe.rows)
-            .collect();
-    // Other Python threads can run while this one works.
-    let batches = py
-        .detach(|| {
+    let stripes = selected_stripes(metadata.stripe_row_counts(), stripe_range, row_range)?;
+    let filters = Filters::parse(filters, metadata.schema())?;
+    // Keep the parallel column reader and its shared buffers for unfiltered tables.
+    let batches = if filters.is_empty() {
+        let batch_rows: Vec<_> = stripes.map(|stripe| stripe.rows).collect();
+        py.detach(|| {
             read_batches(
                 &metadata,
                 || File::open(&path).map(BufReader::new),
@@ -110,7 +117,16 @@ pub(crate) fn read_table(
                 threads,
             )
         })
-        .map_err(protium_err)?;
+    } else {
+        let scan = Scan {
+            columns: projected,
+            schema: arrow_schema.clone(),
+            filters,
+        };
+        let stripes: Vec<_> = stripes.filter(|s| !s.rows.is_empty()).collect();
+        py.detach(|| scan.table(protium_reader, &path, &stripes, threads))
+    }
+    .map_err(|error| PyValueError::new_err(format!("cannot read {path:?}: {error}")))?;
 
     // Assemble a pyarrow.Table from the batches (one chunk per stripe).
     let pa = py.import("pyarrow")?;
@@ -132,6 +148,16 @@ struct Stripe {
     index: usize,
     first_row: u64,
     rows: Range<u64>,
+}
+
+impl Stripe {
+    fn local_rows(&self, rows: Range<u64>) -> protium::Result<Range<usize>> {
+        let offset = |row: u64| {
+            usize::try_from(row - self.first_row)
+                .map_err(|_| protium::ProtiumError::Format("stripe too large".into()))
+        };
+        Ok(offset(rows.start)?..offset(rows.end)?)
+    }
 }
 
 fn selected_stripes(
@@ -181,10 +207,10 @@ fn selected_stripes(
 
 /// Yield pyarrow.RecordBatch objects with at most batch_size rows each.
 ///
-/// Columns and half-open row or stripe ranges work as in read_table. Each batch
+/// Columns, filters and half-open ranges work as in read_table. Each nonempty batch
 /// ends at or before a stripe boundary. Call close() if you stop reading early.
 #[pyfunction]
-#[pyo3(signature = (path, batch_size=65_536, columns=None, stripe_range=None, row_range=None))]
+#[pyo3(signature = (path, batch_size=65_536, columns=None, stripe_range=None, row_range=None, *, filters=None))]
 pub(crate) fn iter_batches(
     py: Python<'_>,
     path: PathBuf,
@@ -192,12 +218,14 @@ pub(crate) fn iter_batches(
     columns: Option<Vec<String>>,
     stripe_range: Option<(usize, usize)>,
     row_range: Option<(u64, u64)>,
+    filters: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<BatchIterator> {
     if batch_size <= 0 {
         return Err(PyValueError::new_err("batch_size must be positive"));
     }
     let reader = open_reader(&path)?;
     let (columns, schema) = projection(&path, reader.schema(), columns)?;
+    let filters = Filters::parse(filters, reader.schema())?;
     let stripes = selected_stripes(
         reader.metadata().stripe_row_counts(),
         stripe_range,
@@ -209,8 +237,12 @@ pub(crate) fn iter_batches(
     Ok(BatchIterator {
         path,
         reader: Some(reader),
-        columns,
-        schema,
+        scan: Scan {
+            columns,
+            schema,
+            filters,
+        },
+        groups: Vec::new(),
         stripes,
         batch_size: batch_size as u64,
     })
@@ -221,8 +253,9 @@ pub(crate) struct BatchIterator {
     path: PathBuf,
     // Keep the open file so replacing the path cannot change the data between batches.
     reader: Option<Reader>,
-    columns: Vec<usize>,
-    schema: SchemaRef,
+    scan: Scan,
+    // Reuse the surviving filter groups until we leave the stripe.
+    groups: Vec<usize>,
     stripes: VecDeque<Stripe>,
     batch_size: u64,
 }
@@ -237,22 +270,14 @@ impl BatchIterator {
         let Some(mut reader) = self.reader.take() else {
             return Ok(None);
         };
-        let Some(stripe) = self.stripes.front_mut() else {
-            return Ok(None);
-        };
-        let start = stripe.rows.start;
-        let end = start.saturating_add(self.batch_size).min(stripe.rows.end);
-        let rows = (start - stripe.first_row) as usize..(end - stripe.first_row) as usize;
-        let index = stripe.index;
-        stripe.rows.start = end;
-        if stripe.rows.is_empty() {
-            self.stripes.pop_front();
-        }
         let batch = py
-            .detach(|| self.read_batch(&mut reader, index, rows))
+            .detach(|| self.next_batch(&mut reader))
             .map_err(|error| {
                 PyValueError::new_err(format!("cannot read {:?}: {error}", self.path))
             })?;
+        let Some(batch) = batch else {
+            return Ok(None);
+        };
         let batch = batch.to_pyarrow(py)?;
         // An error ends the iterator too. Never silently skip the failed batch.
         if !self.stripes.is_empty() {
@@ -268,30 +293,28 @@ impl BatchIterator {
 }
 
 impl BatchIterator {
-    fn read_batch(
-        &self,
-        reader: &mut Reader,
-        stripe: usize,
-        rows: Range<usize>,
-    ) -> protium::Result<RecordBatch> {
-        let meta = reader.metadata();
-        let mut arrays = Vec::with_capacity(self.columns.len());
-        for (field, &column) in self.columns.iter().enumerate() {
-            let spec = &meta.schema().columns[column];
-            let values =
-                reader.read_rows_at_stripe(&spec.name, stripe, std::slice::from_ref(&rows))?;
-            let ty = self.schema.field(field).data_type();
-            let array = to_arrow_array_as(values, &spec.logical_type, ty).map_err(|error| {
-                ProtiumError::Schema {
-                    column: spec.name.clone(),
-                    reason: error.to_string(),
+    fn next_batch(&mut self, reader: &mut Reader) -> protium::Result<Option<RecordBatch>> {
+        while let Some(stripe) = self.stripes.front_mut() {
+            if self.groups.is_empty() && !self.scan.filters.is_empty() {
+                self.groups = self.scan.filters.candidates(reader, stripe.index)?;
+                if self.groups.is_empty() {
+                    self.stripes.pop_front();
+                    continue;
                 }
-            })?;
-            arrays.push(array);
+            }
+            let start = stripe.rows.start;
+            let end = start.saturating_add(self.batch_size).min(stripe.rows.end);
+            let rows = stripe.local_rows(start..end)?;
+            let batch = self.scan.read(reader, stripe.index, rows, &self.groups)?;
+            stripe.rows.start = end;
+            if stripe.rows.is_empty() {
+                self.stripes.pop_front();
+                self.groups.clear();
+            }
+            if batch.is_some() {
+                return Ok(batch);
+            }
         }
-        // A projection with no columns still has a row count.
-        let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
-        RecordBatch::try_new_with_options(self.schema.clone(), arrays, &options)
-            .map_err(|error| ProtiumError::Format(error.to_string()))
+        Ok(None)
     }
 }

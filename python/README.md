@@ -64,7 +64,7 @@ complete, so it stays if anything goes wrong.
 | `zstd_level` | `None` | The level where zstd is used, 1 to 22. By default 3, or 7 where that saves more than 3 % |
 | `schema` | `None` | Encodings that `optimize_schema` has chosen before |
 | `stripe_rows` | `None` | Rows per stripe, by default 131,072. `0` puts all into one |
-| `bloom_filters` | `None` | Names of columns in which SQL looks for single values, such as subscriber IDs. `protium sql` can then skip stripes without the value |
+| `bloom_filters` | `None` | Names of columns used for equality tests, such as subscriber IDs. Python and SQL can then skip stripes without the value |
 | `threads` | `None` | The most threads to use, by default one per CPU |
 
 To write many files of one kind, choose the encodings once. This saves most of the time:
@@ -121,11 +121,12 @@ a file with its schema inside. For an external catalog, use the CLI to make a se
 | `row_range` | `None` | `(start, end)`: the rows from `start` up to, but not including, `end` |
 | `stripe_range` | `None` | The same for stripes |
 | `threads` | `1` | The most threads to use |
+| `filters` | `None` | Keep matching rows within the selected range. Pass this argument by name |
 
 Use `iter_batches` to process a large file without holding the whole table in memory.
 It yields PyArrow `RecordBatch` objects. Each batch has at most `batch_size` rows
 (65,536 by default) and ends at or before a stripe boundary. Empty selections yield no
-batches. You can select `columns` and either `row_range` or `stripe_range` as above.
+batches. You can use `columns`, `filters` and either `row_range` or `stripe_range` as above.
 The iterator keeps the file open. Call `close()` if you stop early.
 
 ```python
@@ -138,7 +139,7 @@ for batch in pyprotium.iter_batches("cells.protium", batch_size=2, columns=["cel
 [103]
 ```
 
-On Linux, the columns of numbers of a large table share blocks of memory. A block is in use as long
+On Linux, the columns of numbers of a large unfiltered table share blocks of memory. A block is in use as long
 as one of its columns is, so a single column that you keep can hold up to 32 MiB of others. To keep
 only that one, copy it, for example with `pyarrow.compute.take`, or read only the columns that you
 need.
@@ -146,6 +147,50 @@ need.
 For SQL, see the [DuckDB
 extension](https://github.com/protium-data/protium/blob/main/duckdb/README.md) and [`protium
 sql`](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#sql).
+
+## Filter rows
+
+Both `read_table` and `iter_batches` accept a list of conditions. All conditions in the
+list must hold. You can filter on columns that you leave out of the result.
+
+```python
+weak = pyprotium.read_table(
+    "cells.protium",
+    columns=["cell"],
+    filters=[("operator", "==", "B"), ("rsrp", "<", -100)],
+)
+print(weak["cell"].to_pylist())
+```
+
+```text
+[102]
+```
+
+For OR, give a list of lists. A row that matches several lists appears once, in file order.
+The following example keeps weak readings and rows that lack a reading.
+
+```python
+conditions = [[("rsrp", "<", -100)], [("rsrp", "is null")]]
+for batch in pyprotium.iter_batches("cells.protium", columns=["cell"], filters=conditions):
+    print(batch.column(0).to_pylist())
+```
+
+```text
+[102, 103]
+```
+
+- Use `==`, `!=`, `<`, `<=`, `>` or `>=` with one value. Use `in` or `not in` with a
+  list or tuple of values. Use the type of the column, such as a Python `datetime` for
+  a timestamp, a `Decimal` for a decimal or 16 bytes for a UUID.
+- Nulls fail all comparisons, including `!=` and `not in`. Use `is null` or `is not null`
+  with no value or with `None`. Nested columns support these two tests only.
+- Floating point comparisons treat the two zeroes as equal. NaN matches `!=` and
+  `not in` only. Integer values must fit the column. A comparison with a float keeps
+  the precision of the Python float.
+
+Ranges refer to the original file. The reader uses statistics, sets of distinct values
+and Bloom filters to rule out stripes. It checks the remaining rows before reading
+pages of the other requested columns. To read all rows, omit `filters` or pass `None`.
 
 ## Types
 

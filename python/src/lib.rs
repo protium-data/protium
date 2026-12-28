@@ -12,8 +12,8 @@
 //! - `write_table(path, table_or_df, optimize=True, stripe_rows=None, ...) -> None`
 //! - `optimize_schema(table_or_df) -> str`
 //! - `read_schema(path) -> pyarrow.Schema`
-//! - `iter_batches(path, ...)` yields `pyarrow.RecordBatch` values
-//! - `read_table(path, columns=None, stripe_range=None, row_range=None, threads=1) -> pyarrow.Table`
+//! - `iter_batches(path, ..., filters=None)` yields `pyarrow.RecordBatch` values
+//! - `read_table(path, ..., filters=None) -> pyarrow.Table`
 //!
 //! The Arrow path reuses Protium's `arrow` bridge (`LogicalColumn` <-> `ArrayRef`),
 //! moving arrays across the FFI boundary via the Arrow C Data Interface, so it
@@ -42,6 +42,7 @@ use protium::{
     LogicalColumn, ProtiumReader, ProtiumWriter, Schema, StringColumn, f16,
 };
 
+mod filters;
 mod inspect;
 mod output;
 mod reader;
