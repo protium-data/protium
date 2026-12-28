@@ -51,6 +51,9 @@ cargo test --all-features --test types
 cargo test --all-features --test types lists::
 ```
 
+Run `bash scripts/build-cli.sh --check-downstream` to test the provider and CLI with
+this library. The script needs Git and Python 3.11 or later.
+
 After a change of the library, also check the Python package and the DuckDB extension.
 [python/README.md](python/README.md) and [duckdb/README.md](duckdb/README.md) say what they need:
 

@@ -19,8 +19,15 @@ scripts. They are not in the package on crates.io.
 | [`without-pcodec.patch`](#without-pcodecpatch) | Replaces pcodec, to measure what it contributes |
 | [`csv_to_avro.py`](#csv_to_avropy) | Writes a CSV file as Avro, for `donext_benchmark.sh` |
 
-The script `build-cli.sh` fetches a fixed revision of the CLI and builds it with the local
-library. This lets the benchmarks measure changes in this checkout.
+The script [build-cli.sh](build-cli.sh) needs Git and Python 3.11 or later. It fetches a
+fixed revision of the CLI and the provider that the CLI uses. In temporary copies it
+points both at this checkout of the library, including the test dependencies. This lets
+benchmarks measure local changes even when the library version changes.
+
+Run `bash scripts/build-cli.sh --check-downstream` to test the provider, both CLI builds
+and the SQL example from the provider README. The example runs from a new project with
+its own lock file. The downstream workflow runs these checks on library changes and
+weekly. The CLI's own CI checks the original Git dependencies without replacements.
 
 Most scripts need the program and some Python packages. `requirements.txt` names the versions
 that were measured:
