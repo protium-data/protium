@@ -3,7 +3,7 @@
 //! # Feature flag: `schema-csv`
 //!
 //! ```toml
-//! protium = { version = "0.1", features = ["schema-csv"] }
+//! protium = { version = "0.2", features = ["schema-csv"] }
 //! ```
 //!
 //! # Algorithm

@@ -3,7 +3,7 @@
 The [library](https://github.com/protium-data/protium), the
 [DataFusion provider](https://github.com/protium-data/protium-datafusion) and the
 [CLI](https://github.com/protium-data/protium-cli) each have a version and a changelog.
-The first release after the split targets 0.2.0 for all three. Later, release only the
+The first release after the split is 0.2.0 for all three. Later, release only the
 packages that changed. A CLI fix can ship without a new library.
 
 ## Compatibility
@@ -39,13 +39,12 @@ The Rust packages change together in 0.2.0. Python and DuckDB have separate vers
   `use protium::sql::ProtiumTableProvider;` with
   `use protium_datafusion::ProtiumTableProvider;`. The
   [provider example](https://github.com/protium-data/protium-datafusion#run-a-query)
-  shows the dependencies to use before publication. Use its exact library revision
-  to avoid having two copies of `Schema` in one program.
+  shows how to register a file and run a query.
 - **Command line.** Install the [CLI](https://github.com/protium-data/protium-cli)
   separately. The executable is still called `protium`. SQL is on by default.
-  Add `--no-default-features` to install without SQL.
+  See [Upgrading the CLI](#upgrading-the-cli) if you used the old package.
 
-After publication, a Rust application using the library and SQL can use these dependencies.
+A Rust application using the library and SQL can use these dependencies.
 
 ```toml
 [dependencies]
@@ -68,13 +67,31 @@ fn check_arrow(schema: &Schema, column: &LogicalType) -> protium::Result<()> {
 }
 ```
 
+### Upgrading the CLI
+
+Both packages install a program named `protium`. Run `cargo install --list` to see
+which package owns it. If `protium v0.1.0` owns the program, run `cargo uninstall protium`
+first. This removes the old executable and leaves your data files alone. If a different
+package owns the program, check its origin before replacing it.
+
+Install the new package and check the version.
+
+```bash
+cargo install --locked protium-cli
+protium --version
+```
+
+The default build includes SQL and needs Rust 1.95. With Rust 1.88 or later you can
+install without SQL by running `cargo install --locked --no-default-features protium-cli`.
+
 ## Updating dependencies
 
 The CLI and provider exchange Rust values. They must resolve to one copy of `protium`,
 including its source. Two Git revisions can have the same version and different Rust types.
 
 1. Merge the library change first. During development, pin its full commit ID in the
-   provider. Update the example, lock file and compatibility notes together.
+   provider. Update the Git example in the provider's contributor guide, its lock
+   file and compatibility notes together.
 2. After the provider change lands, point the CLI at that provider commit and use the
    same library revision as the provider for normal and test dependencies. Check both
    CLI builds. Commit each lock file with its manifest.

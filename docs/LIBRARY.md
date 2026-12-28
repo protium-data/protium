@@ -29,19 +29,19 @@ For the [current release](https://crates.io/crates/protium), add this to your pr
 
 ```toml
 [dependencies]
-protium = "0.1"
+protium = "0.2"
 ```
 
-For the 0.2 development version used in this guide, use this dependency instead.
-Cargo fetches the source from Git.
+To try the latest library code from Git, replace the dependency above with this one.
 
 ```toml
 [dependencies]
 protium = { git = "https://github.com/protium-data/protium.git" }
 ```
 
-For [SQL](#sql), use the matching Git revisions in the
+For [SQL](#sql), use the dependencies in the
 [provider example](https://github.com/protium-data/protium-datafusion#run-a-query).
+The application and the provider must use the same copy of `protium`.
 See the [migration guide](../RELEASES.md#moving-from-01-to-02) for changes since 0.1.
 
 The crate needs Rust 1.88 or later. What you do not use can be left out

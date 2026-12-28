@@ -6,7 +6,7 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 **0.x minor releases may include breaking changes of the API and of the file format.** Files
 of stable releases, from 1.0 on, will stay readable for the long term.
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-28
 
 See the [migration guide](RELEASES.md#moving-from-01-to-02) for the new packages,
 the Arrow conversions and the command line.
