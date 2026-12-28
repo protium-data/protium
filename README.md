@@ -98,7 +98,11 @@ shows what every column needs. More in the [command line guide](https://github.c
 
 The [Python package](python/README.md) reads and writes PyArrow tables and pandas data frames.
 Use `iter_batches` to read large files in parts. You can also inspect and verify a file with
-NumPy alone. See the [build instructions](python/README.md#install).
+NumPy alone. Install the pandas extra to run this example.
+
+```bash
+python -m pip install "pyprotium[pandas]"
+```
 
 ```python
 import pyprotium

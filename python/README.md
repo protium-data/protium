@@ -1,8 +1,22 @@
 # pyprotium
 
-Reads and writes [Protium](https://github.com/protium-data/protium) files with pyarrow, pandas and
-numpy. `.protium` is a columnar file format. Measurements, such as those of mobile networks, need
+Reads and writes [Protium](https://github.com/protium-data/protium) files with PyArrow, pandas and
+NumPy. `.protium` is a columnar file format. Measurements, such as those of mobile networks, need
 about half as much space in it as in Parquet.
+
+## Install
+
+Use Python 3.9 or later. To run all the examples, install the pandas extra. It includes PyArrow.
+
+```bash
+python -m pip install "pyprotium[pandas]"
+```
+
+For Arrow tables, batches and filters without pandas, use `python -m pip install "pyprotium[arrow]"`.
+For the [NumPy functions](#without-pyarrow), `read_metadata` and `verify`, use
+`python -m pip install pyprotium`.
+
+## Write and read a file
 
 ```python
 import pandas as pd
@@ -26,9 +40,9 @@ print(table.to_pandas())
 2   103    NaN
 ```
 
-## Install
+## Build from source
 
-To build from source, use Python 3.9 or later and [Rust](https://rustup.rs) 1.88 or later.
+To build from source, install [Rust](https://rustup.rs) 1.88 or later.
 
 ```bash
 git clone https://github.com/protium-data/protium && cd protium/python
