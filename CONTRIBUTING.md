@@ -34,8 +34,9 @@ cargo build --all-features
 
 ## Check a change
 
-These must pass. GitHub runs them on Linux and macOS for every pull request that changes more than
-documents. There, warnings are errors, and every feature must also compile without the others:
+These must pass. Pull requests that change code and manual CI runs test on Linux and
+Apple Silicon. Pushes to main run on Linux. Warnings are errors, and every feature must
+also compile without the others.
 
 ```bash
 cargo fmt --check

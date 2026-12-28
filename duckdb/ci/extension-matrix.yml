@@ -2,7 +2,7 @@
 #
 # The root `.github/workflows/ci.yml` runs duckdb/smoke.sh on linux_amd64 only.
 # Copy the `duckdb-extension:` entry below into its `jobs:` map to test and
-# package the extension on every platform.
+# package the extension on Linux and Apple Silicon.
 # It lives here (not in the root workflow) so the binding work stays inside
 # `duckdb/`.
 #
@@ -22,7 +22,6 @@ jobs:
       matrix:
         include:
           - { platform: osx_arm64,   runner: macos-15 }
-          - { platform: osx_amd64,   runner: macos-15-intel }
           - { platform: linux_amd64, runner: ubuntu-latest }
           - { platform: linux_arm64, runner: ubuntu-24.04-arm }
     steps:
