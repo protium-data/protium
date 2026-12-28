@@ -177,6 +177,13 @@ cargo bench --bench pipelines -- timestamps   # one group
 cargo bench --bench compression_report        # ratio and MB/s per coder
 ```
 
+For the cost of each table operation, run
+`cargo bench --locked --features schema-parquet --bench table_io`. It reads each DTU and
+UCC table from Parquet, writes its columns to an in-memory Protium file and reads the
+Speed column. The single-row benchmark visits 64 fixed offsets. It checks each result
+against the original column before timing. The writer takes a copy of the input columns
+prepared outside the timer. The reader reuses the open file.
+
 ## 6. Which command makes which table
 
 The times are for an Apple M1 Max, without building.
