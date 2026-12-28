@@ -6,7 +6,7 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 **0.x minor releases may include breaking changes of the API and of the file format.** Files
 of stable releases, from 1.0 on, will stay readable for the long term.
 
-## Python 0.2.0 (unreleased)
+## pyprotium 0.2.0 - 2026-12-28
 
 - Inspect the file and its column statistics with `read_metadata` and check its contents with
   `verify`. Both work without PyArrow.
