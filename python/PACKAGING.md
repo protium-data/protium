@@ -6,8 +6,9 @@ per platform works with every CPython from 3.9 on (`abi3`).
 ## Wheels
 
 [pyprotium-wheels.yml](../.github/workflows/pyprotium-wheels.yml) builds wheels for Linux and macOS,
-each on x86-64 and ARM, and a source package. It runs for a tag `pyprotium-v*`, or when it is
-started by hand on GitHub. The settings are in `pyproject.toml`, under `[tool.cibuildwheel]`. The
+each on x86-64 and ARM, and a source package. Push a `pyprotium-v*` tag to build for all four platforms.
+A manual run builds for both Linux platforms and Apple Silicon and does not publish.
+The settings are in `pyproject.toml`, under `[tool.cibuildwheel]`. The
 tests in `python/tests` run with every wheel. On pull requests, only the wheel for Linux on x86-64
 is built.
 
