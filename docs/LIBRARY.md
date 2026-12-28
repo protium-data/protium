@@ -24,9 +24,13 @@ shows how, with complete programs: the tests of the project compile and run all 
 
 ## Add it to a project
 
+For a local checkout, use `protium = { path = "../protium" }` from a sibling project.
+See the [migration guide](../RELEASES.md#moving-from-01-to-02) for changes since 0.1.
+After 0.2 is published, use this dependency.
+
 ```toml
 [dependencies]
-protium = "0.1"
+protium = "0.2"
 ```
 
 The crate needs Rust 1.88 or later. What you do not use can be left out

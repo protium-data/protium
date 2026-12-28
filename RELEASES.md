@@ -27,6 +27,47 @@ properties separately.
   nulls, types, schema hashes and query results. Investigate any other change to the bytes.
   Keep the archived samples intact.
 
+## Moving from 0.1 to 0.2
+
+The file format is still version 1. Keep the existing files, schemas and catalogs.
+The Rust packages change together in 0.2.0. Python and DuckDB have separate versions.
+
+- **Rust library.** Keep `protium` and remove its `cli` and `datafusion` features.
+  Keep any format features you use, such as `schema-parquet`. If you use Arrow
+  directly, enable `arrow` and update your own Arrow dependency from 55 to 60.
+- **SQL.** Move from DataFusion 47 to 56 and replace
+  `use protium::sql::ProtiumTableProvider;` with
+  `use protium_datafusion::ProtiumTableProvider;`. The
+  [provider example](https://github.com/protium-data/protium-datafusion#run-a-query)
+  shows the dependencies to use before publication. Use its exact library revision
+  to avoid having two copies of `Schema` in one program.
+- **Command line.** Install the [CLI](https://github.com/protium-data/protium-cli)
+  separately. The executable is still called `protium`. SQL is on by default.
+  Add `--no-default-features` to install without SQL.
+
+After publication, a Rust application using the library and SQL can use these dependencies.
+
+```toml
+[dependencies]
+protium = { version = "0.2", features = ["arrow"] }
+protium-datafusion = "0.2"
+datafusion = "56"
+```
+
+Arrow can reject a union with too many variants. Both conversion functions now return
+a `Result`. In a function that returns `protium::Result`, propagate the error with `?`.
+
+```rust
+use protium::{LogicalType, Schema};
+use protium::arrow::{schema_to_arrow, schema::logical_type_to_arrow};
+
+fn check_arrow(schema: &Schema, column: &LogicalType) -> protium::Result<()> {
+    let _schema = schema_to_arrow(schema)?;
+    let _type = logical_type_to_arrow(column)?;
+    Ok(())
+}
+```
+
 ## Updating dependencies
 
 The CLI and provider exchange Rust values. They must resolve to one copy of `protium`,
