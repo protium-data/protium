@@ -1,4 +1,4 @@
-# Protium
+# <img src="https://raw.githubusercontent.com/protium-data/protium/main/website/github-avatar.svg" width="36" height="36" align="top" alt="">&nbsp;Protium
 
 [![CI](https://github.com/protium-data/protium/actions/workflows/ci.yml/badge.svg)](https://github.com/protium-data/protium/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/protium.svg)](https://crates.io/crates/protium)
