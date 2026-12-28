@@ -111,7 +111,8 @@ pub(crate) fn count_pages(column: &LogicalColumn, lt: &LogicalType, page_rows: u
     if rows <= 1 {
         return 1;
     }
-    let changes = count_changes(column);
+    // Even a short column needs one change to rule out a constant.
+    let changes = count_changes(column, (rows / ROWS_PER_CHANGE).max(1));
     if changes == 0 && rows <= MAX_RUN && can_group(lt) {
         return 0;
     }
@@ -138,8 +139,9 @@ pub(crate) fn changes<T: PartialEq>(values: &[T]) -> usize {
     values.windows(2).filter(|pair| pair[0] != pair[1]).count()
 }
 
-/// How often a value differs from the one before, in all leaves that are cut into pages.
-fn count_changes(column: &LogicalColumn) -> usize {
+/// Count changes across paged leaves. For strings and bytes, stop comparing once
+/// a leaf alone has reached the threshold for the whole column.
+fn count_changes(column: &LogicalColumn, limit: usize) -> usize {
     use LogicalColumn as LC;
     fn bits<T: Copy, B: PartialEq>(values: &[T], bits: impl Fn(T) -> B) -> usize {
         let differ = |pair: &&[T]| bits(pair[0]) != bits(pair[1]);
@@ -149,9 +151,9 @@ fn count_changes(column: &LogicalColumn) -> usize {
         let differ = |ends: &&[u32]| ends[1].wrapping_sub(ends[0]) != ends[2].wrapping_sub(ends[1]);
         offsets.windows(3).filter(differ).count()
     };
-    fn slices<T: Slice + ?Sized>(values: &SliceColumn<T>) -> usize {
+    fn slices<T: Slice + ?Sized>(values: &SliceColumn<T>, limit: usize) -> usize {
         let pairs = values.iter().zip(values.iter().skip(1));
-        pairs.filter(|(a, b)| a != b).count()
+        pairs.filter(|(a, b)| a != b).take(limit).count()
     }
     match column {
         LC::Primitive(values) => match values {
@@ -167,8 +169,8 @@ fn count_changes(column: &LogicalColumn) -> usize {
             ColumnData::F32(v) => bits(v, f32::to_bits),
             ColumnData::F64(v) => bits(v, f64::to_bits),
         },
-        LC::Utf8(v) => slices(v),
-        LC::Binary(v) => slices(v),
+        LC::Utf8(v) => slices(v, limit),
+        LC::Binary(v) => slices(v, limit),
         LC::Bool(v) => changes(v),
         LC::Decimal128 { values } => changes(values),
         LC::Decimal256 { values } => changes(values),
@@ -179,16 +181,21 @@ fn count_changes(column: &LogicalColumn) -> usize {
         | LC::Duration { values } => changes(values),
         LC::Uuid(v) => changes(v),
         LC::Dictionary { indices, .. } => changes(indices),
-        LC::Nullable { present, value } => changes(present) + count_changes(value),
-        LC::Struct { fields } => fields.iter().map(|(_, field)| count_changes(field)).sum(),
-        LC::List { offsets, values } => lengths(offsets) + count_changes(values),
+        LC::Nullable { present, value } => changes(present) + count_changes(value, limit),
+        LC::Struct { fields } => fields
+            .iter()
+            .map(|(_, field)| count_changes(field, limit))
+            .sum(),
+        LC::List { offsets, values } => lengths(offsets) + count_changes(values, limit),
         LC::Map {
             offsets,
             keys,
             values,
-        } => lengths(offsets) + count_changes(keys) + count_changes(values),
+        } => lengths(offsets) + count_changes(keys, limit) + count_changes(values, limit),
         LC::Union { tags, variants } => {
-            let variants = variants.iter().map(|(_, variant)| count_changes(variant));
+            let variants = variants
+                .iter()
+                .map(|(_, variant)| count_changes(variant, limit));
             changes(tags) + variants.sum::<usize>()
         }
     }
@@ -357,4 +364,17 @@ pub(crate) fn split(leaf: ColumnData, ends: &[usize]) -> Result<Vec<ColumnData>>
         page
     });
     pages.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_changes_stop_at_the_limit_for_the_whole_column() {
+        let strings = SliceColumn::from_values(["a", "a", "b", "c", "d"]).unwrap();
+        let column = LogicalColumn::Utf8(strings);
+        assert_eq!(count_changes(&column, 2), 2);
+        assert_eq!(count_changes(&column, 4), 3);
+    }
 }

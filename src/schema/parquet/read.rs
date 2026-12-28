@@ -315,14 +315,20 @@ fn assemble(
 ) -> Result<LogicalColumn> {
     match lt {
         LogicalType::Nullable { inner } => {
-            let present: Vec<bool> = leaves
-                .as_slice()
-                .first()
-                .ok_or_else(damaged)?
-                .levels()
-                .filter(|&(d, r)| r <= rep && d >= def)
-                .map(|(d, _)| d > def)
-                .collect();
+            let leaf = leaves.as_slice().first().ok_or_else(damaged)?;
+            let present: Vec<bool> = if def == 0 && leaf.max_rep == 0 && leaf.max_def == 1 {
+                // In a flat optional column every level describes one row.
+                // Keep the exact length so the conversion can process a slice at a time.
+                if leaf.def.iter().any(|&level| !(0..=1).contains(&level)) {
+                    return Err(damaged());
+                }
+                leaf.def.iter().map(|&level| level == 1).collect()
+            } else {
+                leaf.levels()
+                    .filter(|&(d, r)| r <= rep && d >= def)
+                    .map(|(d, _)| d > def)
+                    .collect()
+            };
             if present.len() != rows {
                 return Err(damaged());
             }
@@ -525,4 +531,23 @@ fn fixed<T, const N: usize>(
         .iter()
         .map(|b| Ok(from_bytes(b.data().try_into().map_err(|_| damaged())?)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flat_nullable_column_rejects_an_impossible_definition_level() {
+        let lt = LogicalType::Nullable {
+            inner: Box::new(LogicalType::Primitive {
+                data_type: DataType::I32,
+            }),
+        };
+        let mut leaves = Vec::new();
+        add_leaves(&lt, 0, 0, &mut 0, &mut leaves);
+        leaves[0].def = vec![1, 0, 2];
+        leaves[0].values = Values::I32(vec![7, 8]);
+        assert!(assemble(&lt, 3, 0, 0, &mut leaves.iter_mut()).is_err());
+    }
 }
