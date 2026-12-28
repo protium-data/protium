@@ -24,6 +24,10 @@ read_protium = _library.read_protium
 write_table = _library.write_table
 optimize_schema = _library.optimize_schema
 read_table = _library.read_table
+read_metadata = _library.read_metadata
+read_schema = _library.read_schema
+verify = _library.verify
+iter_batches = _library.iter_batches
 
 __all__ = [
     "compress",
@@ -33,4 +37,8 @@ __all__ = [
     "write_table",
     "optimize_schema",
     "read_table",
+    "read_metadata",
+    "read_schema",
+    "verify",
+    "iter_batches",
 ]

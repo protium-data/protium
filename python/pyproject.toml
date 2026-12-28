@@ -5,7 +5,7 @@ build-backend = "maturin"
 
 [project]
 name = "pyprotium"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python bindings for the Protium columnar compression library"
 readme = "README.md"
 license = "MIT"
@@ -19,8 +19,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-# Arrow / pandas interop (write_table / read_table). pyarrow is only needed at
-# runtime for those two functions; the numpy API works without it.
+# Only the table, batch and Arrow schema APIs need pyarrow at runtime.
 arrow = ["pyarrow>=16"]
 pandas = ["pyarrow>=16", "pandas>=1.5"]
 dev = ["pytest>=7.0", "pyarrow>=16", "pandas>=1.5"]

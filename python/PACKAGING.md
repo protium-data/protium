@@ -9,8 +9,8 @@ per platform works with every CPython from 3.9 on (`abi3`).
 each on x86-64 and ARM, and a source package. Push a `pyprotium-v*` tag to build for all four platforms.
 A manual run builds for both Linux platforms and Apple Silicon and does not publish.
 The settings are in `pyproject.toml`, under `[tool.cibuildwheel]`. The
-tests in `python/tests` run with every wheel. On pull requests, only the wheel for Linux on x86-64
-is built.
+tests in `python/tests` run with every wheel. The regular CI workflow also tests a Linux
+x86-64 build on pull requests that touch Python code.
 
 | Platform | Oldest version |
 |---|---|
@@ -25,22 +25,24 @@ AVX2, which reads about 20 % faster, more or less depending on the data. `import
 python build_avx2.py --release && maturin build --release
 ```
 
-The wheel is then in `target/wheels/`, and has 7 MB with both libraries.
+The wheel is then in `target/wheels/`. Repeat both steps after changing the Rust code.
+`maturin develop` alone leaves the AVX2 library from the previous build in place.
 
 ## Publish on PyPI
 
-`pyprotium` is not on PyPI yet. The job `publish` is there, but it fails until these steps are done:
+Follow the [release policy](../RELEASES.md). Run the wheels workflow manually and check
+the packages before pushing a release tag.
 
-1. On PyPI, add a [trusted publisher](https://docs.pypi.org/trusted-publishers/) for the project
-   `pyprotium`: this repository, the workflow `pyprotium-wheels.yml` and the environment `pypi`. No
-   password is needed then.
-2. Set the same version in `python/pyproject.toml` and `python/Cargo.toml`, and describe the changes
-   in the changelog.
-3. Push the tag, which starts the workflow:
+1. For the first release, add a [pending trusted publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+   on PyPI for `pyprotium`. Use the owner `protium-data`, repository `protium`,
+   workflow `pyprotium-wheels.yml` and environment `pypi`.
+2. Check the version in `python/pyproject.toml`, `python/Cargo.toml` and `python/Cargo.lock`.
+   Describe the changes in the changelog.
+3. Push the matching tag to start the release workflow.
 
    ```bash
-   git tag pyprotium-v0.1.0
-   git push origin pyprotium-v0.1.0
+   git tag pyprotium-v0.2.0
+   git push origin pyprotium-v0.2.0
    ```
 
 A version on PyPI cannot be replaced. To try the steps first, add

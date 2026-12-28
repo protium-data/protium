@@ -1,6 +1,6 @@
 //! `pyprotium` — Python bindings for the Protium columnar compression library.
 //!
-//! Two complementary APIs are exposed:
+//! File inspection without PyArrow: `read_metadata(path)` and `verify(path)`.
 //!
 //! Numeric / flat (no Arrow dependency on the Python side):
 //! - `compress(values, dtype=None) -> bytes`
@@ -11,6 +11,8 @@
 //! Arrow / pandas interop (full recursive type set — nullable, nested, semantic):
 //! - `write_table(path, table_or_df, optimize=True, stripe_rows=None, ...) -> None`
 //! - `optimize_schema(table_or_df) -> str`
+//! - `read_schema(path) -> pyarrow.Schema`
+//! - `iter_batches(path, ...)` yields `pyarrow.RecordBatch` values
 //! - `read_table(path, columns=None, stripe_range=None, row_range=None, threads=1) -> pyarrow.Table`
 //!
 //! The Arrow path reuses Protium's `arrow` bridge (`LogicalColumn` <-> `ArrayRef`),
@@ -20,15 +22,12 @@
 
 use std::fs::File;
 use std::io::BufReader;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::compute::concat;
-use arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
-};
+use arrow::datatypes::{DataType as ArrowDataType, FieldRef, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, FromPyArrowUnchecked, ToPyArrow};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyImportError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -36,16 +35,16 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
-use protium::arrow::{
-    decode_dictionaries, from_arrow_array, read_batches, schema_from_arrow, schema_to_arrow,
-};
+use protium::arrow::{decode_dictionaries, from_arrow_array, schema_from_arrow, schema_to_arrow};
 use protium::optimizer::{Optimizer, reshape_to_schema_type};
 use protium::{
     BytesColumn, CoderRegistry, CoderSpec, ColumnData, ColumnSpec, DEFAULT_STRIPE_ROWS, DataType,
     LogicalColumn, ProtiumReader, ProtiumWriter, Schema, StringColumn, f16,
 };
 
+mod inspect;
 mod output;
+mod reader;
 
 use output::Output;
 
@@ -518,7 +517,9 @@ fn read_protium(py: Python<'_>, path: PathBuf) -> PyResult<Py<PyAny>> {
     Ok(dict.into())
 }
 
-fn open_reader(path: &Path) -> PyResult<ProtiumReader<BufReader<File>>> {
+type Reader = ProtiumReader<BufReader<File>>;
+
+fn open_reader(path: &Path) -> PyResult<Reader> {
     let error = |e: &dyn std::fmt::Display| {
         PyValueError::new_err(format!("cannot read '{}': {e}", path.display()))
     };
@@ -1101,147 +1102,6 @@ fn plan_stripes(batches: &[RecordBatch], stripe_rows: Option<usize>) -> Vec<(usi
     plan
 }
 
-/// Read a ``.protium`` file into a pyarrow Table: all of it, or only some columns and rows.
-///
-/// Parameters
-/// ----------
-/// path : str | os.PathLike
-///     A ``.protium`` file. Its schema must be inside, not in a catalog.
-/// columns : list[str], optional
-///     When given, only these columns are decoded (column pruning — Protium
-///     reads only the bytes for the requested columns). Order is preserved.
-/// stripe_range : tuple[int, int], optional
-///     ``(start, end)`` half-open stripe index range. When given, only stripes
-///     ``start..end`` are read. Defaults to all stripes.
-/// row_range : tuple[int, int], optional
-///     ``(start, end)`` half-open range of rows, counted from the start of the file. Only
-///     the pages with these rows are decoded, so a few rows take far less time than a
-///     stripe. Not together with ``stripe_range``.
-/// threads : int, optional
-///     Use at most this many threads. The default is one.
-///
-/// Returns
-/// -------
-/// pyarrow.Table
-///     A table with one chunk per stripe. Nullable, nested, and semantic
-///     columns are reconstructed via Protium's Arrow bridge.
-#[pyfunction]
-#[pyo3(signature = (path, columns=None, stripe_range=None, row_range=None, threads=1))]
-fn read_table(
-    py: Python<'_>,
-    path: PathBuf,
-    columns: Option<Vec<String>>,
-    stripe_range: Option<(usize, usize)>,
-    row_range: Option<(u64, u64)>,
-    threads: usize,
-) -> PyResult<Py<PyAny>> {
-    let protium_reader = open_reader(&path)?;
-    let full_schema = protium_reader.schema();
-
-    // The projected columns, in the requested order.
-    let projected: Vec<usize> = match &columns {
-        None => (0..full_schema.columns.len()).collect(),
-        Some(names) => names
-            .iter()
-            .map(|name| {
-                let position = full_schema.columns.iter().position(|c| &c.name == name);
-                position.ok_or_else(|| {
-                    PyValueError::new_err(format!("column {name:?} not found in {path:?}"))
-                })
-            })
-            .collect::<PyResult<_>>()?,
-    };
-
-    // Build the Arrow schema for the projected set.
-    let specs = projected.iter().map(|&i| full_schema.columns[i].clone());
-    let proj_schema = Schema::new(specs.collect());
-    // Whether a column is stored as a dictionary is the optimizer's choice, so
-    // callers should not see it in the types they get back.
-    let arrow_schema = schema_to_arrow(&proj_schema).map_err(protium_err)?;
-    let arrow_schema = Arc::new(decode_dictionaries(&arrow_schema, |_| true));
-
-    let batch_rows = chosen_rows(&protium_reader.stripe_row_counts(), stripe_range, row_range)
-        .map_err(PyValueError::new_err)?;
-
-    let metadata = protium_reader.metadata();
-    // Other Python threads can run while this one works.
-    let batches = py
-        .detach(|| {
-            read_batches(
-                &metadata,
-                || File::open(&path).map(BufReader::new),
-                &projected,
-                &batch_rows,
-                &arrow_schema,
-                threads,
-            )
-        })
-        .map_err(protium_err)?;
-
-    // Assemble a pyarrow.Table from the batches (one chunk per stripe).
-    let pa = py.import("pyarrow")?;
-    let table_cls = pa.getattr("Table")?;
-    let py_schema = arrow_schema_to_py(py, &arrow_schema)?;
-
-    let py_batches = PyList::empty(py);
-    for b in &batches {
-        py_batches.append(b.to_pyarrow(py)?)?;
-    }
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("schema", py_schema)?;
-    let table = table_cls.call_method("from_batches", (py_batches,), Some(&kwargs))?;
-    Ok(table.into())
-}
-
-/// The rows to read from each stripe that has any, counted from the start of the file.
-fn chosen_rows(
-    stripe_rows: &[u64],
-    stripe_range: Option<(usize, usize)>,
-    row_range: Option<(u64, u64)>,
-) -> Result<Vec<Range<u64>>, String> {
-    let mut end = 0;
-    let stripes = stripe_rows.iter().map(|count| {
-        end += count;
-        end - count..end
-    });
-    let mut stripes: Vec<Range<u64>> = stripes.collect();
-    match (stripe_range, row_range) {
-        (Some(_), Some(_)) => return Err("give either stripe_range or row_range".into()),
-        (Some((s, e)), None) => {
-            stripes = stripes.get(s..e).map(<[_]>::to_vec).ok_or_else(|| {
-                let count = stripe_rows.len();
-                format!("stripe_range ({s}, {e}) out of bounds; file has {count} stripes")
-            })?;
-        }
-        (None, Some((s, e))) => {
-            if s > e || e > end {
-                return Err(format!(
-                    "row_range ({s}, {e}) out of bounds; file has {end} rows"
-                ));
-            }
-            for rows in &mut stripes {
-                *rows = rows.start.max(s)..rows.end.min(e);
-            }
-            stripes.retain(|rows| rows.start < rows.end);
-        }
-        (None, None) => {}
-    }
-    Ok(stripes)
-}
-
-/// Convert a Rust Arrow schema to a pyarrow Schema object.
-fn arrow_schema_to_py<'py>(py: Python<'py>, schema: &ArrowSchema) -> PyResult<Bound<'py, PyAny>> {
-    // Build a pyarrow.schema from fields; ToPyArrow is implemented for Field.
-    let pa = py.import("pyarrow")?;
-    let fields = PyList::empty(py);
-    for f in schema.fields() {
-        let arc_field: ArrowField = (**f).clone();
-        let py_field = arc_field.to_pyarrow(py)?;
-        fields.append(py_field)?;
-    }
-    pa.call_method1("schema", (fields,))
-}
-
 // ---------------------------------------------------------------------------
 // Module entry point
 // ---------------------------------------------------------------------------
@@ -1279,6 +1139,10 @@ fn _pyprotium(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_protium, m)?)?;
     m.add_function(wrap_pyfunction!(write_table, m)?)?;
     m.add_function(wrap_pyfunction!(optimize_schema, m)?)?;
-    m.add_function(wrap_pyfunction!(read_table, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect::read_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect::verify, m)?)?;
+    m.add_function(wrap_pyfunction!(reader::read_table, m)?)?;
+    m.add_function(wrap_pyfunction!(reader::read_schema, m)?)?;
+    m.add_function(wrap_pyfunction!(reader::iter_batches, m)?)?;
     Ok(())
 }
