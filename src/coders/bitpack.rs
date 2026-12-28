@@ -423,14 +423,16 @@ fn unpack<T: Packed>(block: &Block, coder: &'static str, out: &mut Vec<T>) -> Re
 /// Append the bits of `bytes` as values, the lowest one of every byte first. Returns all
 /// bits that a value has.
 fn unpack_flags<T: Packed>(bytes: &[u8], out: &mut Vec<T>) -> u64 {
-    out.extend(bytes.iter().flat_map(|&byte| {
+    for &byte in bytes {
         // Byte `i` keeps bit `i`, and the addition moves it to the highest one.
         let spread = (u64::from(byte) * 0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
         let flags = (spread + 0x7F7F_7F7F_7F7F_7F7F) >> 7 & 0x0101_0101_0101_0101;
-        flags
-            .to_le_bytes()
-            .map(|flag| T::from_bits(u64::from(flag)))
-    }));
+        out.extend_from_slice(
+            &flags
+                .to_le_bytes()
+                .map(|flag| T::from_bits(u64::from(flag))),
+        );
+    }
     1
 }
 
