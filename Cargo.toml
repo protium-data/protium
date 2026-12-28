@@ -100,6 +100,11 @@ name = "schema"
 harness = false
 required-features = ["schema-parquet"]
 
+[[bench]]
+name = "table_io"
+harness = false
+required-features = ["schema-parquet"]
+
 # These print tables.
 [[bench]]
 name = "avro_5g_mr_report"
