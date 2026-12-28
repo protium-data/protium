@@ -107,14 +107,14 @@ pyprotium.write_table("copy.protium", table)
 
 ## Rust
 
-For a local checkout, use `protium = { path = "../protium" }` from a sibling project.
-See the [migration guide](RELEASES.md#moving-from-01-to-02) for changes since 0.1.
-After 0.2 is published, use this dependency.
+Add the [current release](https://crates.io/crates/protium) to your project's `Cargo.toml`.
 
 ```toml
 [dependencies]
-protium = "0.2"
+protium = "0.1"
 ```
+
+This example writes three rows to a file and reads one column back.
 
 ```rust
 use protium::schema::encodings::default_encodings;
@@ -146,8 +146,9 @@ fn main() -> protium::Result<()> {
 }
 ```
 
-The [library guide](docs/LIBRARY.md) goes on with nulls, nested types, large files, threads, Arrow
-and SQL in your own program.
+The [library guide](docs/LIBRARY.md#add-it-to-a-project) shows how to try the 0.2 development
+version from Git and covers nulls, nested types, large files, threads, Arrow and SQL.
+See the [migration guide](RELEASES.md#moving-from-01-to-02) for changes since 0.1.
 
 ## DuckDB
 

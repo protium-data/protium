@@ -52,9 +52,6 @@ cargo test --all-features --test types
 cargo test --all-features --test types lists::
 ```
 
-Run `bash scripts/build-cli.sh --check-downstream` to test the provider and CLI with
-this library. The script needs Git and Python 3.11 or later.
-
 After a change of the library, also check the Python package and the DuckDB extension.
 [python/README.md](python/README.md) and [duckdb/README.md](duckdb/README.md) say what they need:
 
@@ -63,6 +60,17 @@ pip install pytest blake3 crc32c lz4 "pcodec>=1.1" python-snappy zstandard
 (cd python && maturin develop && pytest tests)
 bash duckdb/smoke.sh
 ```
+
+### Test local changes in another project
+
+To try this library in a Rust application, use `protium = { path = "<checkout>" }`
+in the application's `Cargo.toml`. Replace `<checkout>` with the directory containing
+the library's `Cargo.toml`. A relative path starts in the directory that contains
+the application's `Cargo.toml`.
+
+Run `bash scripts/build-cli.sh --check-downstream` from the library repository to test
+the provider and CLI with your changes. The script uses Git and Python 3.11 or later
+to fetch both projects into a temporary directory and build them with this checkout.
 
 ### Dependencies
 
@@ -214,8 +222,10 @@ cargo bench --all-features --bench compression_report
 
 See the [version and release policy](RELEASES.md) for the order of the three packages.
 
-Check the version in `Cargo.toml`, `Cargo.lock` and the changelog. Run `cargo publish --dry-run`
-before publishing the library. The [CLI release guide](https://github.com/protium-data/protium-cli/blob/main/CONTRIBUTING.md#make-a-release)
+Check the version in `Cargo.toml`, `Cargo.lock` and the changelog. Update the release examples
+in `README.md` and `docs/LIBRARY.md` for the version you are about to publish.
+Run `cargo publish --dry-run` before publishing the library.
+The [CLI release guide](https://github.com/protium-data/protium-cli/blob/main/CONTRIBUTING.md#make-a-release)
 describes the program archives.
 
 [python/PACKAGING.md](python/PACKAGING.md) says how the Python package gets to PyPI.
