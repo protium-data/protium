@@ -6,7 +6,10 @@ on [Keep a Changelog](https://keepachangelog.com/); the project follows
 **0.x minor releases may include breaking changes of the API and of the file format.** Files
 of stable releases, from 1.0 on, will stay readable for the long term.
 
-## [Unreleased]
+## [0.2.0] - Unreleased
+
+See the [migration guide](RELEASES.md#moving-from-01-to-02) for the new packages,
+the Arrow conversions and the command line.
 
 The CLI and SQL provider now have their own repositories. Install
 [protium-cli](https://github.com/protium-data/protium-cli) to get the `protium` program. For SQL, replace
@@ -30,14 +33,14 @@ and `cli` features from the `protium` dependency.
   `infer-schema` needs 12 instead of 879 MB of memory and a quarter less time. A JSON array is
   still loaded as a whole. In Rust, use `CsvInferrer::add_reader` and `JsonInferrer::add_reader`.
 - The CLI is smaller: 71 instead of 114 MB with SQL, and 8 MB without.
-- The crate uses Arrow 60 and DataFusion 56 instead of 55 and 47. A program that uses these
+- The library uses Arrow 60 and the SQL provider uses DataFusion 56. A program that uses these
   crates too needs the same main versions. SQL has `FILTER (WHERE …)` and `QUALIFY` now, UUIDs
   can be written as `X'…'`, and conditions such as `cell > 9.5` can skip stripes too. `0.0` and
   `-0.0` are equal, as in other databases. The guide lists some queries that
   [have wrong results](https://github.com/protium-data/protium-cli/blob/main/docs/CLI.md#queries-with-wrong-results) in this version. SQL needs Rust 1.95
   to compile, everything else still 1.88.
-- `protium::arrow::schema_to_arrow` returns a `Result`, because a union can have more variants
-  than Arrow allows.
+- Both `protium::arrow::schema_to_arrow` and `protium::arrow::schema::logical_type_to_arrow`
+  return a `Result` because a union can have more variants than Arrow allows.
 - Files with few rows are smaller: by half with 100 or 200 rows, and by 5 % with 1,000 rows (medians
   of 11 5G tables). The different values of a column are stored for filters only if there are 16
   rows for each. Files with many rows stay the same.

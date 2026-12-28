@@ -107,9 +107,13 @@ pyprotium.write_table("copy.protium", table)
 
 ## Rust
 
+For a local checkout, use `protium = { path = "../protium" }` from a sibling project.
+See the [migration guide](RELEASES.md#moving-from-01-to-02) for changes since 0.1.
+After 0.2 is published, use this dependency.
+
 ```toml
 [dependencies]
-protium = "0.1"
+protium = "0.2"
 ```
 
 ```rust
